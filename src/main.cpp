@@ -824,6 +824,71 @@ void setupDisplayAndFonts(bool seamless = false) {
   LOG_DBG("MAIN", "Fonts setup");
 }
 
+// Wi-Fi diagnostics (slow first HTTP after a fresh join). 0 = no GOT_IP seen yet.
+static uint32_t wifiGotIpMs = 0;
+
+static void formatWifiDiag(char* out, size_t n) {
+  wifi_ps_type_t ps = WIFI_PS_NONE;
+  uint8_t proto = 0;
+  wifi_bandwidth_t bw = WIFI_BW_HT20;
+  int8_t txp = 0;
+  const esp_err_t eps = esp_wifi_get_ps(&ps);
+  const esp_err_t epr = esp_wifi_get_protocol(WIFI_IF_STA, &proto);
+  const esp_err_t ebw = esp_wifi_get_bandwidth(WIFI_IF_STA, &bw);
+  const esp_err_t etx = esp_wifi_get_max_tx_power(&txp);
+  wifi_ap_record_t ap = {};
+  const esp_err_t eap = esp_wifi_sta_get_ap_info(&ap);
+  snprintf(out, n,
+           "ps=%d(e%d) proto=0x%02x(e%d) bw=%d(e%d) txpow=%d(e%d,0.25dBm) ap(e%d): ch=%u/%d rssi=%d b=%u g=%u n=%u "
+           "ax=%u bssid=%02x:%02x:%02x heapInt free=%u largest=%u",
+           (int)ps, (int)eps, (unsigned)proto, (int)epr, (int)bw, (int)ebw, (int)txp, (int)etx, (int)eap,
+           (unsigned)ap.primary, (int)ap.second, (int)ap.rssi, (unsigned)ap.phy_11b, (unsigned)ap.phy_11g,
+           (unsigned)ap.phy_11n, (unsigned)ap.phy_11ax, ap.bssid[0], ap.bssid[1], ap.bssid[2],
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+}
+
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+// Desired STA protocol mask set by CMD:WIFIPROTO; 0 = today's default behaviour.
+static uint8_t wifiProtoOverride = 0;
+
+#if defined(__has_include) && __has_include("ping/ping_sock.h")
+#include "ping/ping_sock.h"
+#define CROSSPOINT_HAVE_PING_SOCK 1
+#else
+#define CROSSPOINT_HAVE_PING_SOCK 0
+#endif
+
+#if CROSSPOINT_HAVE_PING_SOCK
+static esp_ping_handle_t wifiPingHandle = nullptr;
+static void wifiPingOnSuccess(esp_ping_handle_t hdl, void*) {
+  uint16_t seq = 0;
+  uint32_t size = 0, ms = 0;
+  uint8_t ttl = 0;
+  esp_ping_get_profile(hdl, ESP_PING_PROF_SEQNO, &seq, sizeof(seq));
+  esp_ping_get_profile(hdl, ESP_PING_PROF_TTL, &ttl, sizeof(ttl));
+  esp_ping_get_profile(hdl, ESP_PING_PROF_SIZE, &size, sizeof(size));
+  esp_ping_get_profile(hdl, ESP_PING_PROF_TIMEGAP, &ms, sizeof(ms));
+  LOG_INF("WIFIPING", "reply seq=%u bytes=%u ttl=%u time=%ums", (unsigned)seq, (unsigned)size, (unsigned)ttl,
+          (unsigned)ms);
+}
+static void wifiPingOnTimeout(esp_ping_handle_t hdl, void*) {
+  uint16_t seq = 0;
+  esp_ping_get_profile(hdl, ESP_PING_PROF_SEQNO, &seq, sizeof(seq));
+  LOG_INF("WIFIPING", "timeout seq=%u", (unsigned)seq);
+}
+static void wifiPingOnEnd(esp_ping_handle_t hdl, void*) {
+  uint32_t sent = 0, recv = 0, ms = 0;
+  esp_ping_get_profile(hdl, ESP_PING_PROF_REQUEST, &sent, sizeof(sent));
+  esp_ping_get_profile(hdl, ESP_PING_PROF_REPLY, &recv, sizeof(recv));
+  esp_ping_get_profile(hdl, ESP_PING_PROF_DURATION, &ms, sizeof(ms));
+  LOG_INF("WIFIPING", "end sent=%u received=%u duration=%ums", (unsigned)sent, (unsigned)recv, (unsigned)ms);
+  esp_ping_delete_session(hdl);
+  wifiPingHandle = nullptr;
+}
+#endif
+#endif  // CROSSPOINT_SERIAL_TEST_HOOKS
+
 void setup() {
   // inkbrowser fork: allocations >= 512 B prefer PSRAM (sdkconfig default is 4096). Must run before the display,
   // Wi-Fi and BLE start; the floor (extmem::kMinSafeThreshold) keeps EPDiy's ISR line buffer internal.
@@ -891,11 +956,40 @@ void setup() {
       [](arduino_event_id_t, arduino_event_info_t) {
         esp_err_t err = esp_wifi_set_ps(WIFI_PS_NONE);
         if (err != ESP_OK) LOG_ERR("WIFI", "Disabling power save failed: %d", err);
-        err = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+        const uint8_t protoMask = wifiProtoOverride ? wifiProtoOverride
+                                                    : static_cast<uint8_t>(WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
+                                                                           WIFI_PROTOCOL_11N);
+#else
+        const uint8_t protoMask = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
+#endif
+        err = esp_wifi_set_protocol(WIFI_IF_STA, protoMask);
         if (err != ESP_OK) LOG_ERR("WIFI", "Limiting to 802.11b/g/n failed: %d", err);
       },
       ARDUINO_EVENT_WIFI_STA_START);
 #endif
+
+  // Wi-Fi diagnostics for the slow-first-HTTP investigation (all boards).
+  WiFi.onEvent(
+      [](arduino_event_id_t, arduino_event_info_t info) {
+        LOG_INF("WIFI", "STA_CONNECTED ch=%u authmode=%u", (unsigned)info.wifi_sta_connected.channel,
+                (unsigned)info.wifi_sta_connected.authmode);
+      },
+      ARDUINO_EVENT_WIFI_STA_CONNECTED);
+  WiFi.onEvent(
+      [](arduino_event_id_t, arduino_event_info_t info) {
+        LOG_INF("WIFI", "STA_DISCONNECTED reason=%u rssi=%d", (unsigned)info.wifi_sta_disconnected.reason,
+                (int)info.wifi_sta_disconnected.rssi);
+      },
+      ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent(
+      [](arduino_event_id_t, arduino_event_info_t) {
+        wifiGotIpMs = millis() ? millis() : 1;
+        char info[320];
+        formatWifiDiag(info, sizeof(info));
+        LOG_INF("WIFI", "STA_GOT_IP %s", info);
+      },
+      ARDUINO_EVENT_WIFI_STA_GOT_IP);
 
   const auto wakeupReason = gpio.getWakeupReason();
   // Sample the wake hold now — a click wake is released within milliseconds of
@@ -1339,6 +1433,70 @@ void loop() {
                          (unsigned)info.free_blocks, (unsigned)(info.total_free_bytes + info.total_allocated_bytes));
         logSerial.printf("HEAP_8BIT_DMA free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
         logSerial.print("HEAP_END\n");
+      } else if (cmd == "WIFIINFO") {
+        // inkbrowser fork (test only): CMD:WIFIINFO prints the Wi-Fi diagnostics, time since GOT_IP and WiFi.status().
+        char info[320];
+        formatWifiDiag(info, sizeof(info));
+        logSerial.printf("WIFIINFO %s\n", info);
+        logSerial.printf("WIFIINFO status=%d msSinceGotIp=%ld (-1 = no GOT_IP yet)\n", (int)WiFi.status(),
+                         wifiGotIpMs ? (long)(millis() - wifiGotIpMs) : -1L);
+        logSerial.print("WIFIINFO_END\n");
+      } else if (cmd.startsWith("WIFIPROTO")) {
+        // inkbrowser fork (test only): CMD:WIFIPROTO <bg|bgn|b|g|n|default> sets and applies the STA protocol mask.
+        String arg = cmd.substring(9);
+        arg.trim();
+        arg.toLowerCase();
+        uint8_t mask = 0xFF;  // 0xFF = bad argument
+        if (arg == "bg") mask = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G;
+        else if (arg == "bgn") mask = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
+        else if (arg == "b") mask = WIFI_PROTOCOL_11B;
+        else if (arg == "g") mask = WIFI_PROTOCOL_11G;
+        else if (arg == "n") mask = WIFI_PROTOCOL_11N;
+        else if (arg == "default") mask = 0;
+        if (mask == 0xFF) {
+          logSerial.print("WIFIPROTO_ERR usage: bg|bgn|b|g|n|default\n");
+        } else {
+          wifiProtoOverride = mask;  // 0 = default (STA_START hook keeps its built-in mask)
+          const uint8_t applyMask =
+              mask ? mask : static_cast<uint8_t>(WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+          if ((WiFi.getMode() & WIFI_MODE_STA) == 0) {
+            logSerial.printf("WIFIPROTO_OK %u (stored, STA not started)\n", (unsigned)mask);
+          } else {
+            const esp_err_t err = esp_wifi_set_protocol(WIFI_IF_STA, applyMask);
+            if (err == ESP_OK) logSerial.printf("WIFIPROTO_OK %u\n", (unsigned)applyMask);
+            else logSerial.printf("WIFIPROTO_ERR %d\n", (int)err);
+          }
+        }
+      } else if (cmd == "WIFIPING") {
+        // inkbrowser fork (test only): CMD:WIFIPING pings the gateway 5x with 1000-byte payload, 200 ms apart.
+#if CROSSPOINT_HAVE_PING_SOCK
+        if (wifiPingHandle) {
+          logSerial.print("WIFIPING_BUSY\n");
+        } else if (WiFi.status() != WL_CONNECTED) {
+          logSerial.print("WIFIPING_ERR not connected\n");
+        } else {
+          esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
+          cfg.count = 5;
+          cfg.interval_ms = 200;
+          cfg.data_size = 1000;
+          ip_addr_set_ip4_u32(&cfg.target_addr, static_cast<uint32_t>(WiFi.gatewayIP()));
+          esp_ping_callbacks_t cbs = {};
+          cbs.on_ping_success = wifiPingOnSuccess;
+          cbs.on_ping_timeout = wifiPingOnTimeout;
+          cbs.on_ping_end = wifiPingOnEnd;
+          esp_err_t err = esp_ping_new_session(&cfg, &cbs, &wifiPingHandle);
+          if (err == ESP_OK) err = esp_ping_start(wifiPingHandle);
+          if (err != ESP_OK) {
+            if (wifiPingHandle) esp_ping_delete_session(wifiPingHandle);
+            wifiPingHandle = nullptr;
+            logSerial.printf("WIFIPING_ERR %d\n", (int)err);
+          } else {
+            logSerial.print("WIFIPING_STARTED (results follow as WIFIPING lines)\n");
+          }
+        }
+#else
+        logSerial.print("WIFIPING_ERR ping_sock.h not available in this build\n");
+#endif
       } else if (cmd.startsWith("OPDSOPEN ")) {
         // inkbrowser fork (test only): CMD:OPDSOPEN <server name> opens that OPDS catalog directly.
         const std::string wanted = cmd.substring(9).c_str();

@@ -158,6 +158,7 @@ Conversion runs the firmware repo's `lib/EpdFont/scripts/fontconvert_sdcard.py` 
 ## Documentation
 
 - [User Guide](./USER_GUIDE.md)
+- [Inkbrowser guide](./docs/INKBROWSER-GUIDE.md) - Web browser, News, companion apps and Wi-Fi behaviour of this fork
 - [Web server usage](./docs/webserver.md)
 - [Web server endpoints](./docs/webserver-endpoints.md)
 - [Project scope](./SCOPE.md)
