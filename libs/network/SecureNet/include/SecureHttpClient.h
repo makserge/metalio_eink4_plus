@@ -1,4 +1,7 @@
 #pragma once
+#if defined(ESP_PLATFORM)
+#include <esp_wifi.h>  // inkbrowser fork: before any namespace
+#endif
 
 // FreeInk SDK — minimal HTTPS client over SecureClient (wolfSSL TLS 1.3).
 //
@@ -49,6 +52,18 @@
 #include "SecureClient.h"
 
 namespace freeink {
+
+#if defined(ESP_PLATFORM)
+// inkbrowser fork: network timing diagnostics on the serial log.
+inline int netDiagRssi() {
+  wifi_ap_record_t ap;
+  return esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
+}
+#define NETDIAG(...) Serial.printf("[NetDiag] " __VA_ARGS__)
+#else
+inline int netDiagRssi() { return 0; }
+#define NETDIAG(...) ((void)0)
+#endif
 
 class SecureHttpClient {
  public:
@@ -241,12 +256,15 @@ class SecureHttpClient {
       if (!ensureConnected(shouldAbort)) return -1;
       // Read after ensureConnected(): if it had to reconnect, it cleared the flag.
       const bool reusing = _connKeptAlive;
+      const unsigned long tReq0 = millis();
+      NETDIAG("attempt %d reuse %d rssi %d\n", attempt, (int)reusing, netDiagRssi());
 
       if (!writeRequest(method, payload, payloadLen, reader, context, shouldAbort)) {
         closeConnection();
         if (reusing && attempt == 0 && !_aborted) continue;
         return -1;
       }
+      NETDIAG("request sent +%lu ms\n", millis() - tReq0);
       if (_reserveFullRecord && _connHttps) _secure.reserveFullRecord();
 
       const unsigned long headerDeadline = millis() + _timeoutMs;
@@ -254,12 +272,15 @@ class SecureHttpClient {
       size_t headerBytes = 0;
       bool skipped = false;
       if (!readHeaderLine(*_conn, line, headerDeadline, headerBytes, skipped, false, shouldAbort)) {
+        NETDIAG("NO status line after %lu ms (connected %d, avail %d, rssi %d)\n", millis() - tReq0,
+                (int)_conn->connected(), (int)_conn->available(), netDiagRssi());
         closeConnection();
         if (reusing && attempt == 0 && !_aborted) continue;
         return -1;
       }
       // "HTTP/1.1 200 OK" — the status code starts at offset 9.
       _status = line.size() >= 12 ? atoi(line.c_str() + 9) : 0;
+      NETDIAG("status line +%lu ms: %s rssi %d\n", millis() - tReq0, line.c_str(), netDiagRssi());
       // HTTP/1.0 peers default to connection-per-request; only an explicit
       // Connection: keep-alive header (below) overrides that.
       bool keepAlive = line.compare(0, 9, "HTTP/1.0 ") != 0;
@@ -299,6 +320,8 @@ class SecureHttpClient {
             keepAlive = true;
         }
       }
+      NETDIAG("headers %s +%lu ms (%u header bytes)\n", headersComplete ? "done" : "INCOMPLETE", millis() - tReq0,
+              (unsigned)headerBytes);
       if (_aborted || !headersComplete) {
         closeConnection();
         return -1;
@@ -585,7 +608,9 @@ class SecureHttpClient {
       req += "Authorization: Basic " + std::string(base64::encode(creds.c_str()).c_str()) + "\r\n";
     }
     for (const std::string& h : _headers) req += h;
-    if ((payload && payloadLen) || reader) req += "Content-Length: " + std::to_string(payloadLen) + "\r\n";
+    // inkbrowser fork: an empty POST/PUT/PATCH still needs "Content-Length: 0" (servers answer 411 otherwise).
+    const bool bodyMethod = strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0 || strcmp(method, "PATCH") == 0;
+    if ((payload && payloadLen) || reader || bodyMethod) req += "Content-Length: " + std::to_string(payloadLen) + "\r\n";
     req += "\r\n";
     if (_conn->write(reinterpret_cast<const uint8_t*>(req.data()), req.size()) != req.size()) return false;
     // Request headers are no longer needed while the upload source is read.
@@ -754,7 +779,7 @@ class SecureHttpClient {
   // body readers, so kept modest.
   static constexpr size_t READ_CHUNK = 2048;
   static constexpr size_t MAX_LINE = 4096;          // buffered line cap, including CR but excluding LF
-  static constexpr size_t MAX_HEADER_BYTES = 8192;  // status + headers, including all wire delimiters
+  static constexpr size_t MAX_HEADER_BYTES = 24576;  // status + headers, including all wire delimiters
   static constexpr size_t MAX_HEADER_COUNT = 64;
 
   // Kept-alive connection state. _conn points at _secure or _plain while a

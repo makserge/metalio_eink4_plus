@@ -85,13 +85,25 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   stop();
   const uint32_t timeoutMs = getTimeout();
   if (abortRequested()) return 0;
-  _transport.setConnectionTimeout(timeoutMs);
+  // inkbrowser fork: a lost first SYN costs the 3 s TCP retransmit timer (seen 3-9 s per connect).
+  // Give up after 2.5 s and send a fresh SYN instead, up to 3 times.
+  _transport.setConnectionTimeout(timeoutMs < 2500 ? timeoutMs : 2500);
   _tcpConnected = false;
-  if (!_transport.connect(host, port)) {
+  bool tcpOk = false;
+  for (int attempt = 0; attempt < 3 && !tcpOk && !abortRequested(); attempt++) {
+    if (attempt) {
+      _transport.stop();
+      if (Serial) Serial.printf("[SecureClient] TCP connect retry %d (%s) after %lu ms\n", attempt, label,
+                                (unsigned long)(millis() - started));
+    }
+    tcpOk = _transport.connect(host, port);
+  }
+  if (!tcpOk) {
     if (Serial) Serial.printf("[SecureClient] TCP connect failed (%s): %s:%u\n", label, host, port);
     return 0;
   }
   _tcpConnected = true;
+  const uint32_t tcpDone = millis();  // inkbrowser: DNS+TCP vs TLS split
   if (abortRequested()) {
     _transport.stop();
     return 0;
@@ -149,7 +161,9 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   // The recv callback is non-blocking (returns WANT_READ when no bytes are
   // buffered), so wolfSSL_connect must be retried across handshake round-trips
   // rather than called once.
-  const uint32_t deadline = millis() + timeoutMs;
+  // inkbrowser fork: right after a Wi-Fi join a ClientHello can go unanswered; waiting out the full
+  // timeout cost 75 s, while a new attempt completes in under a second. Handshakes take 0.2-3 s.
+  const uint32_t deadline = millis() + (timeoutMs < 5000 ? timeoutMs : 5000);
   int ret;
   while ((ret = wolfSSL_connect(ssl)) != WOLFSSL_SUCCESS) {
     const int err = wolfSSL_get_error(ssl, ret);
@@ -175,8 +189,9 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   }
   _connected = true;
   if (Serial) {
-    Serial.printf("[SecureClient] handshake ok (%s): %s / %s in %lu ms\n", label, wolfSSL_get_version(ssl),
-                  wolfSSL_get_cipher(ssl), (unsigned long)(millis() - started));
+    Serial.printf("[SecureClient] handshake ok (%s): %s / %s in %lu ms (dns+tcp %lu ms, tls %lu ms)\n", label,
+                  wolfSSL_get_version(ssl), wolfSSL_get_cipher(ssl), (unsigned long)(millis() - started),
+                  (unsigned long)(tcpDone - started), (unsigned long)(millis() - tcpDone));
   }
   return 1;
 }
@@ -220,15 +235,13 @@ int SecureClient::connect(const char* host, uint16_t port) {
   // self-hosted / Let's Encrypt nginx often tops out at TLS 1.2, and a 1.3-only
   // client fails those handshakes outright. v23 still selects 1.3 when the peer
   // offers it (WOLFSSL_TLS13 is enabled) and falls back to 1.2 otherwise.
-  if (connectWithMethod(host, port, wolfSSLv23_client_method(), "auto")) return 1;
+  // inkbrowser fork: try TLS 1.2 first. On some networks the TLS 1.3 handshake hangs for ~23 s
+  // before failing, while TLS 1.2 completes in about 1 s. Servers that need TLS 1.3 fall back below.
+  if (connectWithMethod(host, port, wolfTLSv1_2_client_method(), "tls1.2")) return 1;
   // Only a failed handshake can be a TLS version problem; don't retry a dead host.
   if (_aborted || !_tcpConnected) return 0;
-
-  // Some TLS 1.2-only servers are intolerant of a TLS 1.3-capable ClientHello
-  // and abort with a fatal handshake_failure alert. Retry with an explicit
-  // TLS 1.2 ClientHello before giving up.
-  if (Serial) Serial.println("[SecureClient] retrying with TLS 1.2-only handshake");
-  return connectWithMethod(host, port, wolfTLSv1_2_client_method(), "tls1.2");
+  if (Serial) Serial.println("[SecureClient] TLS 1.2 failed, retrying with auto (TLS 1.3)");
+  return connectWithMethod(host, port, wolfSSLv23_client_method(), "auto");
 }
 
 int SecureClient::connect(IPAddress ip, uint16_t port) {

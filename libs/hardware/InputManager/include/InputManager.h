@@ -173,6 +173,15 @@ class InputManager {
   bool isTouchHeldAt(float& nx, float& ny) const;
   // Duration (ms) of the last touch contact, latched on release.
   unsigned long lastTouchHeldMs() const;
+  // inkbrowser fork: called on the touch task the moment a finger lands (before any redraw), for instant haptics.
+  // Must be short and thread-safe. nullptr = off.
+  void setTouchDownHook(void (*hook)()) { touchDownHook = hook; }
+
+ private:
+  void (*touchDownHook)() = nullptr;
+  bool touchDownSeen = false;
+
+ public:
   // Swipe gesture on release. Returns start/end positions normalized in the
   // panel's native frame; callers map orientation and check this before tap.
   bool wasSwipe(float& nxStart, float& nyStart, float& nxEnd, float& nyEnd) const;

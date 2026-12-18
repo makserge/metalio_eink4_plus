@@ -446,6 +446,9 @@ void InputManager::captureTouchSample() {
   sample.ok = ft5x06ReadReg(0x02, sample.data, BoardConfig::isMetalioEInk4Plus() ? 11 : 5);
   sample.atMs = millis();
   if (sample.ok && (sample.data[0] & 0x0F)) lastCapturedContactAt = sample.atMs;
+  const bool contactNow = sample.ok && (sample.data[0] & 0x0F);
+  if (contactNow && !touchDownSeen && touchDownHook) touchDownHook();
+  if (sample.ok) touchDownSeen = contactNow;
   if (xQueueSend(touchQueue, &sample, 0) != pdTRUE) touchQueueOverflow = true;
 }
 
