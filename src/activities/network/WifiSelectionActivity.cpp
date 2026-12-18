@@ -9,6 +9,7 @@
 #include <esp_mac.h>
 
 #include <algorithm>
+#include <cstring>
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
@@ -24,7 +25,38 @@ namespace {
 constexpr fui::ActionId ACTION_ROW = 1;
 constexpr fui::ActionId ACTION_SCAN = 2;
 constexpr fui::ActionId ACTION_PROMPT = 3;
+
+// Copies scan entry i's BSSID and channel so a later WiFi.begin() can target
+// that AP directly. Must run before WiFi.scanDelete(). Idea from
+// Sichroteph/YACP WifiSelectionActivity.cpp (MIT).
+void copyScanApHint(const int i, WifiNetworkInfo& network) {
+  const uint8_t* bssid = WiFi.BSSID(static_cast<uint8_t>(i));
+  const int32_t channel = WiFi.channel(static_cast<uint8_t>(i));
+  if (bssid != nullptr && channel > 0) {
+    memcpy(network.bssid, bssid, sizeof(network.bssid));
+    network.channel = channel;
+  } else {
+    memset(network.bssid, 0, sizeof(network.bssid));
+    network.channel = 0;
+  }
+}
 }  // namespace
+
+void WifiSelectionActivity::clearApHint() {
+  useApHint = false;
+  memset(selectedBssid, 0, sizeof(selectedBssid));
+  selectedChannel = 0;
+}
+
+void WifiSelectionActivity::setApHint(const WifiNetworkInfo& network) {
+  if (network.isHiddenPlaceholder || network.channel <= 0) {
+    clearApHint();
+    return;
+  }
+  memcpy(selectedBssid, network.bssid, sizeof(selectedBssid));
+  selectedChannel = network.channel;
+  useApHint = true;
+}
 
 WifiSelectionActivity::WifiSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                              const bool autoConnect)
@@ -105,6 +137,7 @@ void WifiSelectionActivity::onEnter() {
   realNetworkCount = 0;
   state = WifiSelectionState::SCANNING;
   selectedSSID.clear();
+  clearApHint();
   connectedIP.clear();
   connectionError.clear();
   enteredPassword.clear();
@@ -182,6 +215,7 @@ void WifiSelectionActivity::onExit() {
 void WifiSelectionActivity::startWifiScan(const bool autoScan) {
   autoConnecting = autoScan;
   manualNetworkListRequested = false;
+  clearApHint();  // the old scan's BSSID/channel are stale once we rescan
   listNav.reset();
   state = WifiSelectionState::SCANNING;
   networks.clear();
@@ -241,10 +275,13 @@ void WifiSelectionActivity::processWifiScanResults() {
       network.rssi = rssi;
       network.isEncrypted = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
       network.hasSavedPassword = WIFI_STORE.hasSavedCredential(network.ssid);
+      copyScanApHint(i, network);
       networks.push_back(std::move(network));
     } else if (rssi > it->rssi) {
+      // Same SSID on several APs: keep the strongest AP's values.
       it->rssi = rssi;
       it->isEncrypted = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+      copyScanApHint(i, *it);
     }
   }
 
@@ -323,6 +360,7 @@ void WifiSelectionActivity::selectNetwork(const int index) {
   usedSavedPassword = false;
   enteredPassword.clear();
   autoConnecting = false;
+  setApHint(network);  // picked from the fresh scan list
 
   // Check if we have saved credentials for this network
   const auto savedCred = WIFI_STORE.findCredential(selectedSSID);
@@ -363,6 +401,7 @@ void WifiSelectionActivity::promptPasswordEntry() {
 
 void WifiSelectionActivity::promptHiddenSsid() {
   selectedSSID.clear();
+  clearApHint();  // hidden SSIDs have no scan entry to target
   selectedRequiresPassword = true;  // Hidden networks are usually encrypted; empty password still joins open APs
   usedSavedPassword = false;
   enteredPassword.clear();
@@ -391,13 +430,19 @@ bool WifiSelectionActivity::hasAttemptedAutoSsid(const std::string& ssid) const 
   return std::find(autoAttemptedSsids.begin(), autoAttemptedSsids.end(), ssid) != autoAttemptedSsids.end();
 }
 
-bool WifiSelectionActivity::tryAutoConnectCredential(const WifiCredential& cred) {
+bool WifiSelectionActivity::tryAutoConnectCredential(const WifiCredential& cred, const WifiNetworkInfo* scanHint) {
   if (hasAttemptedAutoSsid(cred.ssid)) {
     return false;
   }
 
   LOG_DBG("WIFI", "Attempting saved network: %s", cred.ssid.c_str());
   autoAttemptedSsids.push_back(cred.ssid);
+  // Last-SSID path passes no scanHint (no fresh scan yet): plain join.
+  if (scanHint != nullptr) {
+    setApHint(*scanHint);
+  } else {
+    clearApHint();
+  }
   selectedSSID = cred.ssid;
   enteredPassword = cred.password;
   selectedRequiresPassword = !cred.password.empty();
@@ -416,7 +461,7 @@ bool WifiSelectionActivity::tryNextSavedNetworkFromScan() {
     }
 
     const auto cred = WIFI_STORE.findCredential(network.ssid);
-    if (cred && tryAutoConnectCredential(*cred)) {
+    if (cred && tryAutoConnectCredential(*cred, &network)) {
       return true;
     }
   }
@@ -487,8 +532,18 @@ void WifiSelectionActivity::attemptConnection() {
     LOG_ERR("WIFI", "Failed to read station MAC for hostname (err=%d)", static_cast<int>(macResult));
   }
 
-  if (selectedRequiresPassword && !enteredPassword.empty()) {
-    WiFi.begin(selectedSSID.c_str(), enteredPassword.c_str());
+  const char* password = (selectedRequiresPassword && !enteredPassword.empty()) ? enteredPassword.c_str() : nullptr;
+  if (useApHint) {
+    // Target the AP from the scan list so the driver skips a second scan
+    // (idea from Sichroteph/YACP WifiSelectionActivity.cpp, MIT).
+    LOG_DBG("WIFI", "Joining with scan hint: channel %d, BSSID %02x:%02x:%02x:%02x:%02x:%02x",
+            static_cast<int>(selectedChannel), static_cast<unsigned>(selectedBssid[0]),
+            static_cast<unsigned>(selectedBssid[1]), static_cast<unsigned>(selectedBssid[2]),
+            static_cast<unsigned>(selectedBssid[3]), static_cast<unsigned>(selectedBssid[4]),
+            static_cast<unsigned>(selectedBssid[5]));
+    WiFi.begin(selectedSSID.c_str(), password, selectedChannel, selectedBssid);
+  } else if (password != nullptr) {
+    WiFi.begin(selectedSSID.c_str(), password);
   } else {
     WiFi.begin(selectedSSID.c_str());
   }
@@ -562,6 +617,14 @@ void WifiSelectionActivity::checkConnectionStatus() {
   }
 
   if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL) {
+    if (useApHint) {
+      // The hinted AP may have moved channel or gone; retry ONCE with a normal
+      // driver scan (clearApHint() makes the next failure final).
+      LOG_DBG("WIFI", "Hinted join failed (status %d), retrying without hint", static_cast<int>(status));
+      clearApHint();
+      attemptConnection();
+      return;
+    }
     connectionError = tr(STR_ERROR_GENERAL_FAILURE);
     if (status == WL_NO_SSID_AVAIL) {
       connectionError = tr(STR_ERROR_NETWORK_NOT_FOUND);
@@ -578,6 +641,12 @@ void WifiSelectionActivity::checkConnectionStatus() {
   // Check for timeout
   const unsigned long timeoutMs = autoConnecting ? AUTO_CONNECTION_TIMEOUT_MS : CONNECTION_TIMEOUT_MS;
   if (millis() - connectionStartTime > timeoutMs) {
+    if (useApHint) {
+      LOG_DBG("WIFI", "Hinted join timed out, retrying without hint");
+      clearApHint();
+      attemptConnection();  // disconnects and restarts the timeout itself
+      return;
+    }
     WiFi.disconnect();
     connectionError = tr(STR_ERROR_CONNECTION_TIMEOUT);
     if (autoConnecting) {

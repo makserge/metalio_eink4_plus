@@ -57,9 +57,28 @@ struct WebPageStats {
   std::vector<WebImageRef> imageList;  // images worth showing, numbered [image 1].. in the text
   uint32_t internalFreeBefore = 0, internalMinDuring = 0, internalFreeAfter = 0;
   uint32_t internalMaxBlockAfter = 0;
+  bool setCookie = false;     // the answer set a cookie (such pages are not put into NavCache)
+  bool fromCache = false;     // restored from NavCache instead of fetched
+  std::string readerInfo;     // reader mode result for the stats screen ("main content, 2 parts", "link list", ...)
 };
 
+namespace NavCache {
+class BlobWriter;
+}
+
 namespace WebPageProbe {
+// Reader mode: Readability-style main-content detection (WebReadability.h) picks the article and skips menus,
+// comments and the like. Link lists (Hacker News), small pages and undecidable pages keep the full-page output.
+// Default on.
+void setReaderMode(bool on);
+bool readerMode();
+
+// NavCache payload of a loaded page (stats, links, images, forms, readable text). packForCache() returns false
+// (nothing to cache) when the page has a password form or the writer ran out of PSRAM. unpackFromCache() fills
+// `out` and `readable` (out.fromCache = true); false on a foreign/corrupt payload (out is then reset).
+bool packForCache(const WebPageStats& s, const std::string& readable, NavCache::BlobWriter& w);
+bool unpackFromCache(const uint8_t* data, size_t size, WebPageStats& out, std::string& readable);
+
 // Hard limits (see phase1-design.md).
 constexpr size_t MAX_HTML_BYTES = 2 * 1024 * 1024;
 constexpr size_t MAX_READABLE_BYTES = 256 * 1024;

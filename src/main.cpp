@@ -69,6 +69,7 @@
 #include "platform/UsbSerialJtagHandoff.h"
 #include "sync/SyncEngine.h"
 #include "util/ButtonNavigator.h"
+#include "util/ExtMem.h"
 #include "util/Gray16Tuning.h"
 #include "util/PluginEvents.h"
 #include "util/ScreenshotUtil.h"
@@ -754,6 +755,9 @@ void setupDisplayAndFonts(bool seamless = false) {
 }
 
 void setup() {
+  // inkbrowser fork: allocations >= 512 B prefer PSRAM (sdkconfig default is 4096). Must run before the display,
+  // Wi-Fi and BLE start; the floor (extmem::kMinSafeThreshold) keeps EPDiy's ISR line buffer internal.
+  heap_caps_malloc_extmem_enable(extmem::kBootThreshold);
   BoardConfig::holdPowerRails();
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
   // A deep-sleep wake is the power-off fallback (the Plus's only deep sleep),
@@ -1093,14 +1097,10 @@ static bool parseSerialNumber(const char* start, const char* end, long& value) {
 #endif
 
 // inkbrowser fork: the network is not usable for about 45 s after a Wi-Fi join (see phase1-status.md).
-// When the web browser is set up (an OPDS server named "web"), join the last Wi-Fi network a few
-// seconds after boot so that time has passed by the time the browser is opened.
+// The web browser is always on Home (its own entry, not an OPDS server any more), so join the last
+// Wi-Fi network a few seconds after boot so that time has passed by the time the browser is opened.
 static void startEarlyWifiJoin() {
-  bool browserConfigured = false;
-  for (const auto& server : OPDS_STORE.getServers()) {
-    if (server.name == "web") browserConfigured = true;
-  }
-  if (!browserConfigured || WiFi.getMode() != WIFI_MODE_NULL) return;
+  if (WiFi.getMode() != WIFI_MODE_NULL) return;
   if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 90000) return;  // not enough room for Wi-Fi
   WIFI_STORE.loadFromFile();
   const auto credential = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
@@ -1244,18 +1244,9 @@ void loop() {
           logSerial.printf("OPDS_SERVER name=[%s] url=[%s]\n", s.name.c_str(), s.url.c_str());
         logSerial.print("OPDSLIST_END\n");
       } else if (cmd == "OPDSWEB") {
-        // inkbrowser fork (test only): CMD:OPDSWEB adds the "web" entry that opens the web browser.
-        bool have = false;
-        for (const auto& s : OPDS_STORE.getServers()) have = have || s.name == "web";
-        if (have) {
-          logSerial.print("OPDS_EXISTS\n");
-        } else {
-          OpdsServer server;
-          server.name = "web";
-          server.url = "https://news.ycombinator.com";
-          logSerial.printf("OPDS_ADD=%d servers=%u\n", (int)OPDS_STORE.addServer(server),
-                           (unsigned)OPDS_STORE.getServers().size());
-        }
+        // inkbrowser fork (test only): the web browser is its own Home entry now, so CMD:OPDSWEB
+        // adds nothing; it still answers OPDS_EXISTS so older test scripts keep working.
+        logSerial.print("OPDSWEB_BUILTIN\nOPDS_EXISTS\n");
       } else if (cmd == "HEAP") {
         // inkbrowser fork (test only): CMD:HEAP lists tasks (stack high-water marks) and the internal heap.
         static char taskBuf[1400];

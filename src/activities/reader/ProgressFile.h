@@ -23,6 +23,8 @@ namespace ProgressFile {
 // two separate directory operations, so a crash between them can leave neither
 // file -- which simply reads as "no saved progress" on next launch, never a
 // corrupt or unclearable file. The point is that progress.bin is never torn.
+// Loaders call recover() first, which renames a complete leftover temp file into
+// place, so that window does not lose the save either.
 //
 // Note: this prevents corruption on a healthy card going forward. It cannot
 // repair an already-corrupted progress.bin -- removing the stale file may itself
@@ -59,6 +61,35 @@ inline bool writeAtomic(const std::string& cachePath, const uint8_t* data, size_
     return false;
   }
   return true;
+}
+
+// Completes a writeAtomic() that was interrupted between its remove and rename:
+// if progress.bin is missing but progress.bin.tmp exists and has a valid progress
+// size (4 = XTC, 6 or 10 = EPUB), the temp file is complete and is renamed into
+// place. Call before reading progress.bin. Safe to call when nothing needs doing.
+inline void recover(const std::string& cachePath) {
+  const std::string finalPath = cachePath + "/progress.bin";
+  const std::string tmpPath = cachePath + "/progress.bin.tmp";
+  if (Storage.exists(finalPath.c_str()) || !Storage.exists(tmpPath.c_str())) {
+    return;
+  }
+  size_t size = 0;
+  {
+    HalFile f;
+    if (!Storage.openFileForRead("PRG", tmpPath, f)) {
+      return;
+    }
+    size = f.size();
+    // f is closed at scope exit before the rename below.
+  }
+  if (size != 4 && size != 6 && size != 10) {
+    return;
+  }
+  if (Storage.rename(tmpPath.c_str(), finalPath.c_str())) {
+    LOG_INF("PRG", "Recovered interrupted progress save: %s", finalPath.c_str());
+  } else {
+    LOG_ERR("PRG", "Failed to recover temp progress file: %s", tmpPath.c_str());
+  }
 }
 
 }  // namespace ProgressFile

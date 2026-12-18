@@ -39,6 +39,12 @@ class WebTextViewActivity final : public Activity {
   // A tap on the header (the address line) runs `action`, then the viewer closes.
   void setAddressAction(std::function<void()> action) { addressAction = std::move(action); }
 
+  // Page to open at (0 = first). Set before the viewer starts; a page past the end shows the last page.
+  void setInitialPage(int page) { currentPage = page > 0 ? page : 0; }
+  // Runs with the new page index (from 0) after every page turn; the web browser keeps it for NavCache.
+  void setPageObserver(std::function<void(int)> observer) { pageObserver = std::move(observer); }
+  int pageIndex() const { return currentPage; }
+
   void onEnter() override;
   void loop() override;
   void render(RenderLock&&) override;
@@ -82,6 +88,7 @@ class WebTextViewActivity final : public Activity {
   void collectLinkHits(const BodyArea& body);
   std::function<void(int)> linkAction;
   std::function<void()> addressAction;
+  std::function<void(int)> pageObserver;
   std::vector<LinkHit> linkHits;
 
   std::string confirmLabel;

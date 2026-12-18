@@ -8,6 +8,7 @@
 #include <functional>
 #include <string>
 
+#include "SdWriteBehind.h"
 #include "WifiPowerSaveGuard.h"
 
 extern "C" void wolfSSL_Arduino_Serial_Print(const char* const msg) { LOG_DBG("WOLFSSL", "%s", msg); }
@@ -241,6 +242,9 @@ HttpDownloader::DownloadError HttpDownloader::postToFile(const std::string& url,
   applyCommonClientSetup(http);
   http.addHeader("Content-Type", contentType);
 
+  SdWriteBehind wb;  // declared after `file`: destroyed (and stopped) before the file handle
+  wb.begin(file);    // falls back to direct writes if PSRAM/task unavailable
+
   size_t downloaded = 0;
   bool writeFailed = false;
   const int status = http.sendRequest(
@@ -248,7 +252,7 @@ HttpDownloader::DownloadError HttpDownloader::postToFile(const std::string& url,
       [&](const uint8_t* data, size_t len) {
         const int st = http.getStatus();
         if (st < 200 || st >= 300) return true;  // drain the error body
-        if (file.write(data, len) != len) {
+        if (!wb.write(data, len)) {
           writeFailed = true;
           return false;
         }
@@ -257,6 +261,13 @@ HttpDownloader::DownloadError HttpDownloader::postToFile(const std::string& url,
         return true;
       },
       [cancelFlag] { return cancelFlag && *cancelFlag; });
+  // Flush the write-behind tail (or discard it on failure) BEFORE closing the file.
+  if (writeFailed || http.aborted()) {
+    wb.abort();
+  } else if (!wb.finish()) {
+    LOG_ERR("HTTP", "SD write failed");
+    writeFailed = true;
+  }
   // Close before any remove() on the same path; DESTRUCTOR_CLOSES_FILE would
   // otherwise close only after the remove.
   if (file.isOpen()) file.close();
@@ -306,18 +317,36 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
     return FILE_ERROR;
   }
 
+  SdWriteBehind wb;  // declared after `file`: destroyed (and stopped) before the file handle
+  wb.begin(file);    // falls back to direct writes if PSRAM/task unavailable
+
   freeink::FetchSink sink;
-  sink.write = [&file](const uint8_t* data, size_t len) { return file.write(data, len) == len; };
+  sink.write = [&wb](const uint8_t* data, size_t len) { return wb.write(data, len); };
   // Reopening for write truncates: the server restarted the body from byte 0.
-  sink.rewind = [&file, &partPath] {
+  // The writer must be idle (drained) before the handle is closed/reopened.
+  sink.rewind = [&file, &partPath, &wb] {
+    if (!wb.drain()) {
+      wb.abort();
+      if (file.isOpen()) file.close();
+      return false;
+    }
     file.close();
     return Storage.openFileForWrite("HTTP", partPath.c_str(), file);
   };
   sink.progress = progress;
 
   size_t downloaded = 0;
-  const DownloadError result =
+  DownloadError result =
       runGetSecure(url, username, password, headers, sink, cancelFlag, &downloaded, downgradeRedirectsToHttp);
+  // Flush the write-behind tail (or discard it on failure) BEFORE closing the file.
+  if (result == OK) {
+    if (!wb.finish()) {
+      LOG_ERR("HTTP", "SD write failed");
+      result = FILE_ERROR;
+    }
+  } else {
+    wb.abort();
+  }
   // Close before any remove() on the same path; DESTRUCTOR_CLOSES_FILE would
   // otherwise close only after the remove. A failed rewind leaves no open handle.
   if (file.isOpen()) file.close();

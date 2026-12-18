@@ -51,8 +51,9 @@ freeink::ui::KeyboardLayoutId startingLayout() {
   return next(preferred);
 }
 
-freeink::ui::KeyboardLayoutId next(const freeink::ui::KeyboardLayoutId current) {
-  const uint16_t mask = enabled();
+freeink::ui::KeyboardLayoutId next(const freeink::ui::KeyboardLayoutId current, const bool includeEn) {
+  const uint16_t mask = static_cast<uint16_t>(
+      enabled() | (includeEn ? layoutBit(freeink::ui::KeyboardLayoutId::QwertyEn) : uint16_t{0}));
   const uint8_t from = indexOf(current);
   // A current layout the table does not list still has to lead somewhere.
   const uint8_t start = from < COUNT ? from : 0;

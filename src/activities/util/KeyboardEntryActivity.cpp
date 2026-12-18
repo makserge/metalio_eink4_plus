@@ -83,6 +83,15 @@ const fui::KeyboardKey URL_BOTTOM[] = {UKS("?123", fui::KeyKind::Mode, fui::QWER
                                        UKW("URL", nullptr, URL_PANEL_VALUE, 3),
                                        UKS("OK", fui::KeyKind::Ok, fui::QWERTY_KEY_ENTER, 2)};
 
+// Same row with a language key (shown when 2+ keyboard layouts are enabled): the URL key gives up half its width.
+const fui::KeyboardKey URL_BOTTOM_LANG[] = {UKS("?123", fui::KeyKind::Mode, fui::QWERTY_KEY_MODE, 2),
+                                            UK(":", ":", ':'),
+                                            UK("/", "/", '/'),
+                                            UK(".", ".", '.'),
+                                            UKW("URL", nullptr, URL_PANEL_VALUE, 2),
+                                            UKS(nullptr, fui::KeyKind::Lang, fui::QWERTY_KEY_LANG, 1),
+                                            UKS("OK", fui::KeyKind::Ok, fui::QWERTY_KEY_ENTER, 2)};
+
 const fui::KeyboardKey URL_SHIFT_ROW1[] = {UK("Q", "Q", 'Q'), UK("W", "W", 'W'), UK("E", "E", 'E'), UK("R", "R", 'R'),
                                            UK("T", "T", 'T'), UK("Y", "Y", 'Y'), UK("U", "U", 'U'), UK("I", "I", 'I'),
                                            UK("O", "O", 'O'), UK("P", "P", 'P')};
@@ -122,11 +131,20 @@ const fui::KeyboardRow URL_ROWS[] = {
     {URL_NUM_ROW, 10, 0}, {URL_ROW1, 10, 0}, {URL_ROW2, 9, 1}, {URL_ROW3, 9, 0}, {URL_BOTTOM, 6, 0}};
 const fui::KeyboardRow URL_SHIFT_ROWS[] = {
     {URL_NUM_ROW, 10, 0}, {URL_SHIFT_ROW1, 10, 0}, {URL_SHIFT_ROW2, 9, 1}, {URL_SHIFT_ROW3, 9, 0}, {URL_BOTTOM, 6, 0}};
+const fui::KeyboardRow URL_ROWS_LANG[] = {
+    {URL_NUM_ROW, 10, 0}, {URL_ROW1, 10, 0}, {URL_ROW2, 9, 1}, {URL_ROW3, 9, 0}, {URL_BOTTOM_LANG, 7, 0}};
+const fui::KeyboardRow URL_SHIFT_ROWS_LANG[] = {{URL_NUM_ROW, 10, 0},
+                                                {URL_SHIFT_ROW1, 10, 0},
+                                                {URL_SHIFT_ROW2, 9, 1},
+                                                {URL_SHIFT_ROW3, 9, 0},
+                                                {URL_BOTTOM_LANG, 7, 0}};
 const fui::KeyboardRow URL_SNIP_ROWS[] = {
     {URL_SNIP_ROW1, 3, 0}, {URL_SNIP_ROW2, 3, 0}, {URL_SNIP_ROW3, 3, 0}, {URL_SNIP_BOTTOM, 4, 0}};
 
 const fui::KeyboardLayout URL_LAYOUT{URL_ROWS, 5};
 const fui::KeyboardLayout URL_SHIFT_LAYOUT{URL_SHIFT_ROWS, 5};
+const fui::KeyboardLayout URL_LAYOUT_LANG{URL_ROWS_LANG, 5};
+const fui::KeyboardLayout URL_SHIFT_LAYOUT_LANG{URL_SHIFT_ROWS_LANG, 5};
 const fui::KeyboardLayout URL_SNIPPET_LAYOUT{URL_SNIP_ROWS, 4};
 
 }  // namespace
@@ -170,8 +188,11 @@ void KeyboardEntryActivity::onExit() {
 
 const fui::KeyboardLayout& KeyboardEntryActivity::currentLayout() const {
   if (symbols) return fui::builtinKeyboardLayout(layoutId, shifted, true);
-  if (inputType == InputType::Url) {
+  // inkbrowser fork: the URL keyboard is EN-arranged; the language key switches to the built-in layouts (RU, DE, ...)
+  // for non-Latin or accented characters in the address line.
+  if (inputType == InputType::Url && layoutId == fui::KeyboardLayoutId::QwertyEn) {
     if (urlPanel) return URL_SNIPPET_LAYOUT;
+    if (showLangKey) return shifted ? URL_SHIFT_LAYOUT_LANG : URL_LAYOUT_LANG;
     return shifted ? URL_SHIFT_LAYOUT : URL_LAYOUT;
   }
   return fui::builtinKeyboardLayout(layoutId, shifted, false, /*numberRow=*/true, showLangKey);
@@ -298,7 +319,8 @@ bool KeyboardEntryActivity::activateValue(const int16_t value, const bool longPr
     case fui::QWERTY_KEY_LANG: {
       delPressCount = 0;
       hintVisible = false;
-      const fui::KeyboardLayoutId nextId = keyboard_layouts::next(layoutId);
+      // URL mode keeps EN in the cycle, even when EN is switched off, so the URL keys stay reachable.
+      const fui::KeyboardLayoutId nextId = keyboard_layouts::next(layoutId, inputType == InputType::Url);
       // The non-Latin tables draw the key even with one layout enabled; a
       // full-screen e-ink repaint for an unchanged keyboard costs a second.
       if (nextId == layoutId) return false;
@@ -975,8 +997,10 @@ void KeyboardEntryActivity::render(RenderLock&&) {
   const int underlineBottom = inputStartY + inputHeight + lineHeight + metrics.verticalSpacing + 4;
   auto drawTip = [&](const char* tip, int y) { renderer.drawCenteredText(SMALL_FONT_ID, y, tip, true); };
 
+  // The URL tips only apply while the EN URL layers are showing (same test as currentLayout()).
+  const bool urlLayer = inputType == InputType::Url && layoutId == fui::KeyboardLayoutId::QwertyEn;
   // Reserve the Clear Text row even when the entry is empty.
-  const int tipCount = cursorMode ? 1 : urlPanel ? 3 : symbols ? 2 : 3 + (inputType == InputType::Url ? 1 : 0);
+  const int tipCount = cursorMode ? 1 : urlPanel ? 3 : symbols ? 2 : 3 + (urlLayer ? 1 : 0);
   const int tipsHeight = (tipCount + 1) * tipsLh;
   // Reserve cursor instructions even for an empty field; passwords need a second row.
   const int tipsTop = underlineBottom + (cursorMode ? (isPassword ? 2 : 1) * tipsLh : 0);
@@ -1003,7 +1027,7 @@ void KeyboardEntryActivity::render(RenderLock&&) {
       }
     } else {
       const char* altCharTip;
-      if (inputType == InputType::Url) {
+      if (urlLayer) {
         altCharTip = tr(STR_KB_HINT_SECONDARY_CHAR);
       } else if (shifted) {
         altCharTip = tr(STR_KB_HINT_LOWER_SECONDARY);
@@ -1012,7 +1036,7 @@ void KeyboardEntryActivity::render(RenderLock&&) {
       }
       drawTip(altCharTip, y);
       y += tipsLh;
-      if (inputType == InputType::Url) {
+      if (urlLayer) {
         drawTip(tr(STR_KB_HINT_URL_SNIPPETS), y);
         y += tipsLh;
       }

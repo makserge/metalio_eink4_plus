@@ -4,6 +4,8 @@
 // opens the readable text in the paged viewer (first row). The second row lists
 // the page's links; picking one opens that page on top of this one.
 // Address forms: https://..., http://..., or sd:/web/page.html (file on SD).
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,8 +66,10 @@ class WebBrowserActivity final : public CatalogActivity {
   // Bookmarks / history (WebBookmarks, WebBookmarksActivity). Menu rows of the link list: row 0 "Go to
   // address", 1 "Bookmarks", 2 "History", 3 "Add bookmark", 4 "Read later", 5 "Add to read later";
   // the page's links follow from row kMenuRows. Hold a link row: add that link to Read later.
-  // Row 6 is "Proxy" (editProxy()), so the links follow from row 7.
-  static constexpr int kMenuRows = 7;
+  // Row 6 is "Proxy" (editProxy()), row 7 is "Reload" (fetch again, skipping the cache), so the links follow
+  // from row 8.
+  static constexpr int kMenuRows = 8;
+  bool bypassCache = false;  // set by "Reload": the next startBrowse() does not consult the cache
   void editProxy();
   std::string readLaterNote;  // result of the last "add to read later" (shown in its row)
   void openReadLater();
@@ -79,4 +83,13 @@ class WebBrowserActivity final : public CatalogActivity {
   bool rowsReleased = false;
   void releaseRows();
   void restoreRows();
+
+  // NavCache (Ns::Web): a GET page is stored after its load and restored instead of fetched when it is opened
+  // again within the TTL (or offered when the network fails). The text viewer's page index is kept with it.
+  static constexpr uint32_t kCacheTtlSec = 15 * 60;
+  std::string cacheKey;  // the url when this page is in the cache (stored or restored), else ""
+  int viewerPage = 0;    // last page shown in the text viewer
+  bool restoreFromCache(const uint8_t* payload, size_t size, int page);
+  void storeInCache();
+  void saveViewState();  // NavCache::updateView() with viewerPage
 };

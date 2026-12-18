@@ -332,8 +332,8 @@ void XtcReaderActivity::onReturnFromEndOfBook() {
   }
 }
 
-void XtcReaderActivity::saveProgress() const {
-  if (!xtc) return;
+void XtcReaderActivity::saveProgress() {
+  if (!xtc || static_cast<int64_t>(currentPage) == lastSavedPage) return;
   uint8_t data[4];
   data[0] = currentPage & 0xFF;
   data[1] = (currentPage >> 8) & 0xFF;
@@ -341,11 +341,14 @@ void XtcReaderActivity::saveProgress() const {
   data[3] = (currentPage >> 24) & 0xFF;
   if (!ProgressFile::writeAtomic(xtc->getCachePath(), data, sizeof(data))) {
     LOG_ERR("XTC", "Failed to save progress: page %lu", currentPage);
+    return;
   }
+  lastSavedPage = currentPage;
 }
 
 void XtcReaderActivity::loadProgress() {
   if (!xtc) return;
+  ProgressFile::recover(xtc->getCachePath());
   HalFile f;
   if (Storage.openFileForRead("XTC", xtc->getCachePath() + "/progress.bin", f)) {
     uint8_t data[4];

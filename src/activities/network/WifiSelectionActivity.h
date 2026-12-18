@@ -21,6 +21,10 @@ struct WifiNetworkInfo {
   bool isEncrypted;
   bool hasSavedPassword;             // Whether we have saved credentials for this network
   bool isHiddenPlaceholder = false;  // Synthetic "Add hidden network..." list entry
+  // Strongest AP seen for this SSID in the scan (copied before scanDelete()).
+  // channel == 0 means "no hint" (placeholder or unknown).
+  uint8_t bssid[6] = {};
+  int32_t channel = 0;
 };
 
 // WiFi selection states
@@ -68,6 +72,16 @@ class WifiSelectionActivity final : public Activity, private UiAppHost {
   // Selected network for connection
   std::string selectedSSID;
   bool selectedRequiresPassword = false;
+
+  // Optional AP hint (BSSID + channel) from the fresh scan list, passed to
+  // WiFi.begin() so the driver skips its own second scan. Only set for list
+  // picks and scan-driven auto joins; cleared for the last-SSID path, hidden
+  // SSIDs and on rescan. A failed hinted join retries once without it.
+  bool useApHint = false;
+  uint8_t selectedBssid[6] = {};
+  int32_t selectedChannel = 0;
+  void clearApHint();
+  void setApHint(const WifiNetworkInfo& network);
 
   // Connection result
   std::string connectedIP;
@@ -131,7 +145,7 @@ class WifiSelectionActivity final : public Activity, private UiAppHost {
   void promptPasswordEntry();
   void attemptConnection();
   void checkConnectionStatus();
-  bool tryAutoConnectCredential(const WifiCredential& cred);
+  bool tryAutoConnectCredential(const WifiCredential& cred, const WifiNetworkInfo* scanHint = nullptr);
   bool tryNextSavedNetworkFromScan();
   void handleAutoConnectFailure();
   void showNetworkListFromAutoConnect();

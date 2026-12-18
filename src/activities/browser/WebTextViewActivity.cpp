@@ -162,6 +162,7 @@ void WebTextViewActivity::loop() {
       if (page.load() <= 0) return false;
       page--;
     }
+    if (pageObserver) pageObserver(page.load());
     requestUpdate();
     return true;
   };
@@ -277,8 +278,12 @@ void WebTextViewActivity::drawBody(const BodyArea& body) const {
 }
 
 void WebTextViewActivity::render(RenderLock&&) {
-  const int page = std::atomic_ref(currentPage).load();
-  ensurePage(static_cast<size_t>(page));
+  int page = std::atomic_ref(currentPage).load();
+  if (!ensurePage(static_cast<size_t>(page)) && static_cast<size_t>(page) >= starts.size()) {
+    // A restored page index (setInitialPage) past the end of the text: show the last page.
+    page = static_cast<int>(starts.size()) - 1;
+    std::atomic_ref(currentPage).store(page);
+  }
   const size_t index = std::min<size_t>(static_cast<size_t>(page), starts.size() - 1);
   layoutAt(index);
   collectLinkHits(area);

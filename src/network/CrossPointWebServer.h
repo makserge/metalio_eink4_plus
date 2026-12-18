@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "SdWriteBehind.h"
+
 // Structure to hold file information
 struct FileInfo {
   String name;
@@ -44,12 +46,8 @@ class CrossPointWebServer {
     // the file only after the whole upload is written.
     bool staged = false;
 
-    // Upload write buffer - batches small writes into larger SD card operations
-    // 4KB is a good balance: large enough to reduce syscall overhead, small enough
-    // to keep individual write times short and avoid watchdog issues
-    static constexpr size_t UPLOAD_BUFFER_SIZE = 4096;  // 4KB buffer
-    std::unique_ptr<uint8_t[]> buffer;
-    size_t bufferPos = 0;
+    // Double-buffered SD writer (declared after `file`, so it is destroyed first).
+    SdWriteBehind wb;
   } upload;
 
   CrossPointWebServer();

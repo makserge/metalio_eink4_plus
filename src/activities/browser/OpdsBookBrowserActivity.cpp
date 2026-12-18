@@ -19,6 +19,7 @@
 #include <Util.h>
 #include <WolfsslCrypto.h>
 
+#include <algorithm>
 #include <iterator>
 
 #include "BookKey.h"
@@ -30,9 +31,13 @@
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "components/icons/opdsIcons.h"
+#include "network/CoverCache.h"
 #include "network/HttpDownloader.h"
 #include "network/LcpDevice.h"
+#include "network/NavCache.h"
+#include "network/NavCacheBlob.h"
 #include "util/BookCacheUtils.h"
+#include "util/ExtMem.h"
 #include "util/OpdsFeedError.h"
 #include "util/OpdsFilename.h"
 #include "util/UrlUtils.h"
@@ -77,6 +82,55 @@ StrId feedFailureMessage() {
   }
   return StrId::STR_FETCH_FEED_FAILED;
 }
+
+// inkbrowser fork (CoverCache): list thumbnail box. The cache keys covers by (url, w, h).
+constexpr uint16_t COVER_W = 48;
+constexpr uint16_t COVER_H = 64;
+// Blank icon of the cover size (no ink): book rows keep their layout while their cover loads.
+const uint8_t COVER_BLANK[((COVER_W + 7) / 8) * COVER_H] = {};
+// Temp file of the details page cover (the only cover file this activity may delete).
+constexpr const char* DETAIL_COVER_TMP = "/.crosspoint/opds_cover";
+
+fui::BitmapRef coverBitmap(const uint8_t* data, const uint16_t w, const uint16_t h, const bool progmem) {
+  fui::BitmapRef ref;
+  ref.data = data;
+  ref.width = w;
+  ref.height = h;
+  ref.format = fui::BitmapFormat::BW1;  // set bit = ink (readBw1 with inkIsOne = true)
+  ref.progmem = progmem;
+  return ref;
+}
+
+// inkbrowser fork (NavCache): parsed-feed payload. Bump the version when the layout changes.
+constexpr uint8_t FEED_BLOB_VERSION = 1;
+constexpr uint32_t FEED_CACHE_TTL_SEC = 600;
+constexpr uint32_t FEED_CACHE_MAX_ENTRIES = 256;  // sanity bound when reading a payload back
+
+void writeFeedEntry(NavCache::BlobWriter& w, const OpdsEntry& e) {
+  w.u8(e.type == OpdsEntryType::BOOK ? 1 : 0);
+  w.u8(static_cast<uint8_t>((e.purchase ? 1 : 0) | (e.indirect ? 2 : 0) | (e.lcpLicense ? 4 : 0)));
+  w.str(e.title);
+  w.str(e.author);
+  w.str(e.href);
+  w.str(e.id);
+  w.str(e.heading);
+  w.str(e.detail);
+  w.str(e.selfHref);
+  w.str(e.description);
+  w.str(e.coverHref);
+}
+
+bool readFeedEntry(NavCache::BlobReader& r, OpdsEntry& e) {
+  const uint8_t type = r.u8();
+  const uint8_t flags = r.u8();
+  if (!r.ok() || type > 1) return false;
+  e.type = type == 1 ? OpdsEntryType::BOOK : OpdsEntryType::NAVIGATION;
+  e.purchase = (flags & 1) != 0;
+  e.indirect = (flags & 2) != 0;
+  e.lcpLicense = (flags & 4) != 0;
+  return r.str(e.title) && r.str(e.author) && r.str(e.href) && r.str(e.id) && r.str(e.heading) && r.str(e.detail) &&
+         r.str(e.selfHref) && r.str(e.description) && r.str(e.coverHref);
+}
 }  // namespace
 
 OpdsBookBrowserActivity::OpdsBookBrowserActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
@@ -100,19 +154,203 @@ void OpdsBookBrowserActivity::onEnter() {
   opdsClient.setAcceptLanguage(uiAcceptLanguage());
   opdsClient.onStatus(&OpdsBookBrowserActivity::onClientStatus, this);
 
+  // inkbrowser fork: back-navigation feed cache (idempotent, shared with other activities; never
+  // deinitialized here) and the cover thumbnail worker with the catalog's own credentials.
+  NavCache::init();
+  CoverCache::begin();
+  updateCoverAuth();
+  coverGenSeen = CoverCache::generation();
+
   state = State::CHECK_WIFI;
   statusMessage = tr(STR_CHECKING_WIFI);
   checkAndConnectWifi();
 }
 
 void OpdsBookBrowserActivity::onExit() {
+  CoverCache::cancelAll();
+  CoverCache::end();  // stops the worker, saves the index, wipes the credentials
   releaseEntries();
   navigationHistory.clear();
-  if (!detailCoverPath.empty()) {
-    if (Storage.exists(detailCoverPath.c_str())) Storage.remove(detailCoverPath.c_str());
-    detailCoverPath.clear();
-  }
+  removeDetailCoverTemp();
   CatalogActivity::onExit();
+}
+
+void OpdsBookBrowserActivity::loop() {
+  CatalogActivity::loop();
+  // New covers landed on the SD card: load their icons and repaint, at most about once per second.
+  if (state != State::BROWSING || coverUrls.empty()) return;
+  const uint32_t gen = CoverCache::generation();
+  if (gen == coverGenSeen) return;
+  const unsigned long now = millis();
+  if (now - coverRefreshMs < 1000) return;
+  coverGenSeen = gen;
+  coverRefreshMs = now;
+  if (refreshCoverIcons()) requestUpdate();
+}
+
+// Cover requests carry the same credentials the client negotiated, for the catalog's own origin only.
+void OpdsBookBrowserActivity::updateCoverAuth() {
+  const std::string serverUrl = server.url.empty() ? std::string() : UrlUtils::ensureProtocol(server.url);
+  CoverCache::Auth auth;
+  if (!serverUrl.empty()) {
+    freeink::opds::HttpAuth httpAuth = opdsClient.downloadAuth(serverUrl);
+    auth.origin = freeink::fetchOrigin(serverUrl);
+    auth.username = std::move(httpAuth.username);
+    auth.password = std::move(httpAuth.password);
+    auth.bearer = std::move(httpAuth.bearer);
+    auth.headers = std::move(httpAuth.headers);
+  }
+  CoverCache::setAuth(auth);
+}
+
+// Deletes the details page's temp cover only, never a file of the cover cache.
+void OpdsBookBrowserActivity::removeDetailCoverTemp() {
+  if (detailCoverPath.empty()) return;
+  if (detailCoverPath.rfind(DETAIL_COVER_TMP, 0) == 0 && Storage.exists(detailCoverPath.c_str())) {
+    Storage.remove(detailCoverPath.c_str());
+  }
+  detailCoverPath.clear();
+}
+
+void OpdsBookBrowserActivity::freeCoverIcons() {
+  for (uint8_t* p : coverBufs) {
+    if (p) heap_caps_free(p);
+  }
+  std::vector<uint8_t*>().swap(coverBufs);
+}
+
+// Loads the icons of covers that reached the cache since the rows were built. SD reads happen
+// outside the render lock; only the pointer swap into rowItems runs under it.
+bool OpdsBookBrowserActivity::refreshCoverIcons() {
+  struct Loaded {
+    size_t index;
+    uint8_t* data;
+    uint16_t w, h;
+  };
+  std::vector<Loaded> loaded;
+  const size_t n = std::min(coverUrls.size(), std::min(coverBufs.size(), rowItems.size()));
+  for (size_t i = 0; i < n; i++) {
+    if (coverUrls[i].empty() || coverBufs[i]) continue;
+    std::string path;
+    if (!CoverCache::lookup(coverUrls[i], COVER_W, COVER_H, path)) continue;
+    uint8_t* bits = nullptr;
+    uint16_t w = 0, h = 0;
+    if (!CoverCache::readBw1(path, &bits, &w, &h, true)) {
+      CoverCache::invalidate(coverUrls[i], COVER_W, COVER_H);
+      continue;
+    }
+    loaded.push_back({i, bits, w, h});
+  }
+  if (loaded.empty()) return false;
+  RenderLock lock;
+  for (const Loaded& l : loaded) {
+    coverBufs[l.index] = l.data;
+    rowItems[l.index].icon = coverBitmap(l.data, l.w, l.h, false);
+  }
+  return true;
+}
+
+// Queues every book cover of the current feed (Background); the rows on screen are raised by
+// buildBrowsingScreen() through setVisible().
+void OpdsBookBrowserActivity::requestCovers() {
+  for (size_t i = 0; i < coverUrls.size() && i < coverBufs.size(); i++) {
+    if (!coverUrls[i].empty() && !coverBufs[i]) {
+      CoverCache::request(coverUrls[i], COVER_W, COVER_H, CoverCache::Priority::Background);
+    }
+  }
+}
+
+// Key of a feed in the NavCache: the feed URL plus the account, so two accounts on one server do not
+// share cached shelves (\x1f cannot appear in either field).
+std::string OpdsBookBrowserActivity::feedCacheKey(const std::string& url) const {
+  return server.username.empty() ? url : url + '\x1f' + server.username;
+}
+
+// Saves the selection of the feed on screen, so Back (or closing a details page) returns to it.
+void OpdsBookBrowserActivity::rememberFeedView() {
+  if (entries.empty() || server.url.empty()) return;
+  NavCache::ViewState view;
+  view.selected = nav.selected.load();
+  view.scroll = nav.top;
+  NavCache::updateView(NavCache::Ns::Opds, feedCacheKey(UrlUtils::buildUrl(server.url, currentPath)).c_str(), view);
+}
+
+void OpdsBookBrowserActivity::retryBrowse() {
+  bypassFeedCache = true;  // explicit refresh: revalidate over the network
+  startBrowse();
+}
+
+// Rebuilds the feed from a NavCache payload (see storeFeedInCache()). Everything is parsed into locals
+// first, so a damaged payload leaves the current state untouched (returns false).
+bool OpdsBookBrowserActivity::applyCachedFeed(const uint8_t* data, const size_t size, const int selected) {
+  if (!data || size == 0) return false;
+  NavCache::BlobReader r(data, size);
+  if (r.u8() != FEED_BLOB_VERSION) return false;
+  std::string title, tmpl, descUrl, nextHref, prevHref, firstHref, lastHref;
+  r.str(title);
+  r.str(tmpl);
+  r.str(descUrl);
+  r.str(nextHref);
+  r.str(prevHref);
+  r.str(firstHref);
+  r.str(lastHref);
+  const int32_t current = r.i32();
+  const int32_t total = r.i32();
+  const uint32_t count = r.u32();
+  if (!r.ok() || count == 0 || count > FEED_CACHE_MAX_ENTRIES) return false;
+  std::vector<OpdsEntry> loaded;
+  loaded.reserve(count);
+  for (uint32_t i = 0; i < count; i++) {
+    OpdsEntry e;
+    if (!readFeedEntry(r, e)) return false;
+    loaded.push_back(std::move(e));
+  }
+  if (!r.ok() || !r.atEnd()) return false;
+
+  CoverCache::cancelAll();
+  RenderLock lock;
+  searchTemplate = std::move(tmpl);
+  searchDescriptionUrl = std::move(descUrl);
+  searchTemplateBase = "";  // the stored template is the feed-inline one
+  feedTitle = std::move(title);
+  pageNextHref = std::move(nextHref);
+  pagePrevHref = std::move(prevHref);
+  pageFirstHref = std::move(firstHref);
+  pageLastHref = std::move(lastHref);
+  pageCurrent = current;
+  pageTotal = total;
+  nav.reset(selected >= 0 && selected < static_cast<int>(loaded.size()) ? selected : 0);
+  entries = std::move(loaded);
+  rebuildRowItems();
+  state = State::BROWSING;
+  lock.unlock();
+  requestUpdate();
+  requestCovers();
+  return true;
+}
+
+// Stores the feed just fetched (state as fetchFeed() left it) for back navigation. No validators:
+// HttpDownloader does not expose ETag / Last-Modified, so the entry only carries a TTL.
+void OpdsBookBrowserActivity::storeFeedInCache(const std::string& key) {
+  if (entries.empty()) return;
+  NavCache::BlobWriter w;
+  w.u8(FEED_BLOB_VERSION);
+  w.str(feedTitle);
+  w.str(searchTemplate);
+  w.str(searchDescriptionUrl);
+  w.str(pageNextHref);
+  w.str(pagePrevHref);
+  w.str(pageFirstHref);
+  w.str(pageLastHref);
+  w.i32(pageCurrent);
+  w.i32(pageTotal);
+  w.u32(static_cast<uint32_t>(entries.size()));
+  for (const auto& e : entries) writeFeedEntry(w, e);
+  if (!w.ok()) return;
+  NavCache::ViewState view;
+  NavCache::PutInfo info;
+  info.ttlSec = FEED_CACHE_TTL_SEC;
+  NavCache::put(NavCache::Ns::Opds, key.c_str(), w.data(), w.size(), view, info);
 }
 
 void OpdsBookBrowserActivity::activateIndex(const int index) {
@@ -272,8 +510,27 @@ void OpdsBookBrowserActivity::buildBrowsingScreen(UiScreen& screen) {
   props.action = ACTION_ROW;
   props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
   props.valueInset = 8;               // air between the nav chevron and the row edge
+  props.iconSize = static_cast<int16_t>(COVER_H);  // cover thumbnails (book rows only carry an icon)
   syncListViewport(screen, props);
   screen.list(props);
+
+  // inkbrowser fork: the rows on screen get their covers first. Only when the viewport moved.
+  if (!coverUrls.empty()) {
+    const int count = static_cast<int>(rowItems.size());
+    const int top = nav.top;
+    const int rows = nav.pageRowsFor(count) + 1;  // plus the partly visible next row
+    if (top != coverVisibleTop || rows != coverVisibleRows) {
+      coverVisibleTop = top;
+      coverVisibleRows = rows;
+      std::vector<std::string> visible;
+      for (int i = top < 0 ? 0 : top; i < top + rows && i < static_cast<int>(coverUrls.size()) &&
+                                      i < static_cast<int>(coverBufs.size());
+           i++) {
+        if (!coverUrls[i].empty() && !coverBufs[i]) visible.push_back(coverUrls[i]);
+      }
+      if (!visible.empty()) CoverCache::setVisible(visible, COVER_W, COVER_H);
+    }
+  }
 }
 
 void OpdsBookBrowserActivity::drawFooter() {
@@ -324,31 +581,63 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   }
 
   const std::string url = UrlUtils::buildUrl(server.url, path);
-  OpdsFeedParser parser;
-  // inkbrowser fork: while a feed loads, allocations of 256 bytes and more go to PSRAM (the default limit is 4096).
-  // The parser and the TLS session make thousands of small allocations that otherwise fragment the ~50 KB of
-  // internal RAM left with Wi-Fi on, until no 17 KB block is left for a TLS record and the connection dies.
+  // inkbrowser fork: while a feed loads, allocations of 320 bytes and more go to PSRAM (extmem::kMinSafeThreshold);
+  // otherwise the boot limit set in setup() applies (extmem::kBootThreshold, 512). The parser and the TLS session
+  // make thousands of small allocations that otherwise fragment the ~50 KB of internal RAM left with Wi-Fi on,
+  // until no 17 KB block is left for a TLS record and the connection dies. The limit is global (all tasks): it must
+  // not go below the floor (EPDiy's ISR line buffer) and must go back to the boot value, not the sdkconfig 4096.
   struct PsramPreferred {
-    PsramPreferred() { heap_caps_malloc_extmem_enable(256); }
-    ~PsramPreferred() { heap_caps_malloc_extmem_enable(4096); }  // CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL
+    PsramPreferred() { heap_caps_malloc_extmem_enable(extmem::kMinSafeThreshold); }
+    ~PsramPreferred() { heap_caps_malloc_extmem_enable(extmem::kBootThreshold); }
   } psramPreferred;
+
+  // inkbrowser fork (NavCache): a cached copy of this feed is shown at once, even when stale
+  // (stale-while-revalidate without blocking: Retry bypasses the cache). The PSRAM preference above
+  // also covers the entry strings rebuilt here.
+  const std::string cacheKey = feedCacheKey(url);
+  const bool useFeedCache = !bypassFeedCache;
+  bypassFeedCache = false;
+  if (useFeedCache) {
+    NavCache::Entry cached;
+    if (NavCache::get(NavCache::Ns::Opds, cacheKey.c_str(), cached) != NavCache::Source::Miss) {
+      if (applyCachedFeed(cached.payload(), cached.payloadSize(), cached.view.selected)) {
+        if (cached.stale) LOG_INF("OPDS", "feed from cache (stale)");
+        return;
+      }
+      LOG_ERR("OPDS", "cached feed unreadable: dropped");
+      NavCache::invalidate(NavCache::Ns::Opds, cacheKey.c_str());
+    }
+  }
+
+  OpdsFeedParser parser;
   // The first requests after a Wi-Fi join stall or end early (see phase1-status.md), which shows
   // up as a failed fetch or a truncated feed. Try again a few times before giving up.
-  auto status = opdsClient.fetchFeed(url, parser);
-  for (int retry = 0; retry < 3 && (status == freeink::opds::OpdsClient::FetchStatus::ParseFailed ||
-                                    status == freeink::opds::OpdsClient::FetchStatus::FetchFailed);
-       retry++) {
-    LOG_INF("OPDS", "feed failed (%d), retry %d", static_cast<int>(status), retry + 1);
-    for (int i = 0; i < 60; i++) {  // 3 s pause; Back cancels
-      if (mappedInput.isPressed(MappedInputManager::Button::Back)) break;
-      delay(50);
-    }
-    parser.reset();
+  auto status = freeink::opds::OpdsClient::FetchStatus::FetchFailed;
+  {
+    CoverCachePause coverPause;  // the cover worker closes its TLS session while the feed loads
     status = opdsClient.fetchFeed(url, parser);
+    for (int retry = 0; retry < 3 && (status == freeink::opds::OpdsClient::FetchStatus::ParseFailed ||
+                                      status == freeink::opds::OpdsClient::FetchStatus::FetchFailed);
+         retry++) {
+      LOG_INF("OPDS", "feed failed (%d), retry %d", static_cast<int>(status), retry + 1);
+      for (int i = 0; i < 60; i++) {  // 3 s pause; Back cancels
+        if (mappedInput.isPressed(MappedInputManager::Button::Back)) break;
+        delay(50);
+      }
+      parser.reset();
+      status = opdsClient.fetchFeed(url, parser);
+    }
   }
+  // Never cache a feed that needed an auth handshake (token/login requests, possibly POSTs) or that
+  // was answered by another origin after a redirect.
+  const bool authHandshake = opdsClient.tokensDirty();
+  const bool redirected = HttpDownloader::lastAnswerRedirected();
   // The token state may have changed (renewed, or cleared on failure); persist
   // only when an auth handshake actually ran.
-  if (opdsClient.tokensDirty()) persistTokens();
+  if (authHandshake) {
+    persistTokens();
+    updateCoverAuth();  // covers use the renewed credentials
+  }
   if (status != freeink::opds::OpdsClient::FetchStatus::Ok) {
     switch (status) {
       case freeink::opds::OpdsClient::FetchStatus::CredentialsMissing:
@@ -393,6 +682,7 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   // entry under only an empty() guard, and the new feed can be shorter than
   // the old selection.
   nav.reset();
+  CoverCache::cancelAll();  // covers of the previous feed are not wanted any more
   entries = parser.takeEntries();
 
   // Pagination is a bottom tab bar (buildPaginationBar), not list rows.
@@ -441,6 +731,8 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   if (entries.empty()) errorMessage = tr(STR_NO_ENTRIES);
   lock.unlock();
   requestUpdate();
+  requestCovers();
+  if (!authHandshake && !redirected) storeFeedInCache(cacheKey);
 }
 
 // Derives rowItems from entries. Called whenever entries changes
@@ -449,6 +741,17 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
 void OpdsBookBrowserActivity::rebuildRowItems() {
   rowItems.clear();
   rowItems.reserve(entries.size());
+  // inkbrowser fork (CoverCache): resolved cover URL and icon buffer per row. Covers already in the
+  // cache are loaded here; the others show a blank box until loop() picks them up.
+  const fui::BitmapRef blank = coverBitmap(COVER_BLANK, COVER_W, COVER_H, true);
+  freeCoverIcons();
+  coverUrls.clear();
+  coverUrls.reserve(entries.size());
+  coverBufs.assign(entries.size(), nullptr);
+  coverVisibleTop = -1;
+  coverVisibleRows = -1;
+  coverGenSeen = CoverCache::generation();
+  const std::string feedUrl = UrlUtils::buildUrl(server.url, currentPath);
   for (const auto& entry : entries) {
     fui::ListItem item;
     // A group's "see all" self link carries no title of its own; the UI
@@ -460,6 +763,27 @@ void OpdsBookBrowserActivity::rebuildRowItems() {
     // Purchases show their price in the value column.
     if (entry.type == OpdsEntryType::BOOK && entry.purchase && !entry.detail.empty()) item.value = entry.detail.c_str();
     item.actionValue = static_cast<int16_t>(rowItems.size());
+    std::string coverUrl;
+    if (entry.type == OpdsEntryType::BOOK && !entry.coverHref.empty()) {
+      coverUrl = UrlUtils::buildUrl(feedUrl, entry.coverHref);
+      // data: URIs and other schemes are not fetched by the cover worker.
+      if (coverUrl.rfind("http://", 0) != 0 && coverUrl.rfind("https://", 0) != 0) coverUrl.clear();
+    }
+    if (!coverUrl.empty()) {
+      item.icon = blank;
+      std::string path;
+      uint8_t* bits = nullptr;
+      uint16_t w = 0, h = 0;
+      if (CoverCache::lookup(coverUrl, COVER_W, COVER_H, path)) {
+        if (CoverCache::readBw1(path, &bits, &w, &h, true)) {
+          coverBufs[rowItems.size()] = bits;
+          item.icon = coverBitmap(bits, w, h, false);
+        } else {
+          CoverCache::invalidate(coverUrl, COVER_W, COVER_H);  // unreadable file: fetch it again
+        }
+      }
+    }
+    coverUrls.push_back(std::move(coverUrl));
     rowItems.push_back(item);
   }
 }
@@ -472,9 +796,17 @@ void OpdsBookBrowserActivity::releaseEntries() {
   closeRouting();
   std::vector<OpdsEntry>().swap(entries);
   std::vector<fui::ListItem>().swap(rowItems);
+  // inkbrowser fork: the icon buffers go with the rows that point at them; queued covers of these
+  // rows are not wanted any more.
+  freeCoverIcons();
+  std::vector<std::string>().swap(coverUrls);
+  coverVisibleTop = -1;
+  coverVisibleRows = -1;
+  CoverCache::cancelAll();
 }
 
 void OpdsBookBrowserActivity::navigateToEntry(const OpdsEntry& entry) {
+  rememberFeedView();  // Back restores this selection from the NavCache
   navigationHistory.push_back(currentPath);
   searchQueryHistory.push_back(searchQuery);
   // Following a results page (first/previous/next/last) stays within the
@@ -550,6 +882,7 @@ bool OpdsBookBrowserActivity::verifyAndRegisterEpub(const std::string& filename)
 }
 
 void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
+  CoverCachePause coverPause;  // the cover worker gives the TLS heap to the download
   if (book.lcpLicense) {
     downloadLcpBook(book);
     return;
@@ -627,6 +960,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
 // From there the standard protected-read path opens it; the reader itself
 // carries no LCP knowledge.
 void OpdsBookBrowserActivity::downloadLcpBook(const OpdsEntry& book) {
+  CoverCachePause coverPause;
   beginDownload(book.title);
 
   const std::string feedUrl = UrlUtils::buildUrl(server.url, currentPath);
@@ -864,6 +1198,8 @@ bool OpdsBookBrowserActivity::parseUnlockResponse(const std::string& response, L
 // catalog list and SD font caches are released first (rebuilt on Back) to keep
 // the most heap free for the TLS fetch, exactly like a download.
 void OpdsBookBrowserActivity::openPublicationDetail(const OpdsEntry& entry) {
+  CoverCachePause coverPause;  // publication document and cover fetch below
+  rememberFeedView();          // closing the page rebuilds the list from the cache at this row
   detailBook = entry;
   OpdsPublication publication;
 
@@ -936,10 +1272,7 @@ void OpdsBookBrowserActivity::openPublicationDetail(const OpdsEntry& entry) {
     return;
   }
   startActivityForResult(std::move(details), [this](const ActivityResult& result) {
-    if (!detailCoverPath.empty()) {
-      if (Storage.exists(detailCoverPath.c_str())) Storage.remove(detailCoverPath.c_str());
-      detailCoverPath.clear();
-    }
+    removeDetailCoverTemp();
     if (result.isCancelled) {
       startBrowse();  // entries were released for heap; rebuild the catalog we came from
     } else {
@@ -952,13 +1285,19 @@ void OpdsBookBrowserActivity::openPublicationDetail(const OpdsEntry& entry) {
 // A cover is optional chrome: any failure just leaves the placeholder, never
 // blocks the page.
 void OpdsBookBrowserActivity::loadDetailCover(const std::string& docUrl, const std::string& coverHref) {
-  if (!detailCoverPath.empty()) {
-    if (Storage.exists(detailCoverPath.c_str())) Storage.remove(detailCoverPath.c_str());
-    detailCoverPath.clear();
-  }
+  removeDetailCoverTemp();
   if (coverHref.empty()) return;
 
   const std::string url = UrlUtils::buildUrl(docUrl, coverHref);
+  // inkbrowser fork: a CoverCache file is NOT used here. The cache holds list-size (48x64) 1-bit/gray
+  // .bmp thumbnails, while DetailsActivity decodes only .jpg/.png/.gif (ImageDecoderFactory picks by
+  // extension) at the page's cover box size; a cached path would draw nothing. The lookup only logs.
+  {
+    std::string cachedPath;
+    if (CoverCache::lookup(url, COVER_W, COVER_H, cachedPath)) {
+      LOG_DBG("OPDS", "cover cached as list thumbnail (%s); details page fetches its own", cachedPath.c_str());
+    }
+  }
   // The decoder factory picks JPEG vs PNG by file extension; name the temp to
   // match. Default to JPEG (the common case, and content-negotiated URLs with
   // no extension).
@@ -1076,6 +1415,8 @@ void OpdsBookBrowserActivity::performSearch(const std::string& query) {
     return;
   }
 
+  CoverCachePause coverPause;  // OpenSearch description fetch and the results feed
+  rememberFeedView();
   beginLoading();
 
   if (!ensureSearchTemplate()) {

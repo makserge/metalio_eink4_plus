@@ -36,6 +36,7 @@ inline constexpr uint16_t LATIN_BITS = bitAt(0) | bitAt(1) | bitAt(2) | bitAt(3)
 
 uint16_t enabled();
 freeink::ui::KeyboardLayoutId startingLayout();
-freeink::ui::KeyboardLayoutId next(freeink::ui::KeyboardLayoutId current);
+// includeEn: always keep English in the cycle (the URL keyboard is EN-arranged, so it must stay reachable).
+freeink::ui::KeyboardLayoutId next(freeink::ui::KeyboardLayoutId current, bool includeEn = false);
 
 }  // namespace keyboard_layouts

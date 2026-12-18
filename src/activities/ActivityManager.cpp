@@ -20,6 +20,7 @@
 #include "boot_sleep/SleepActivity.h"
 #include "browser/OpdsBookBrowserActivity.h"
 #include "browser/WebBrowserActivity.h"
+#include "rss/RssFeedListActivity.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/UiAppHelpers.h"
 #include "home/CrashActivity.h"
@@ -339,16 +340,21 @@ void ActivityManager::goToLibrary() {
 void ActivityManager::goToBrowser() {
   const auto& servers = OPDS_STORE.getServers();
   // Skip the server picker when there's only one server configured
-  if (servers.size() == 1) {
-    if (servers[0].name == "web") {  // inkbrowser fork: web test entry (server name "web")
-      replaceActivity(std::make_unique<WebBrowserActivity>(
-          renderer, mappedInput, WebBrowserActivity::kDefaultStartPage));
-    } else {
-      replaceActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInput, servers[0]));
-    }
+  // inkbrowser fork: an old "web" entry (the browser used to live here) is not an OPDS catalog,
+  // so it is never opened directly; the picker lists it but ignores it.
+  if (servers.size() == 1 && servers[0].name != "web") {
+    replaceActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInput, servers[0]));
   } else {
     replaceActivity(std::make_unique<OpdsServerListActivity>(renderer, mappedInput, true));
   }
+}
+
+// inkbrowser fork: the web browser is its own Home entry, independent of the OPDS servers.
+void ActivityManager::goToNews() { replaceActivity(std::make_unique<RssFeedListActivity>(renderer, mappedInput)); }
+
+void ActivityManager::goToWebBrowser() {
+  replaceActivity(
+      std::make_unique<WebBrowserActivity>(renderer, mappedInput, WebBrowserActivity::kDefaultStartPage));
 }
 
 void ActivityManager::goToPlugins() {
@@ -400,6 +406,10 @@ void ActivityManager::goHome(HomeMenuItem initialMenuItem, bool cleanInitialRefr
       initialMenuItem = HomeMenuItem::PLUGINS;
     } else if (activityName == "OpdsBookBrowser") {
       initialMenuItem = HomeMenuItem::OPDS_BROWSER;
+    } else if (activityName == "WebBrowser") {
+      initialMenuItem = HomeMenuItem::WEB_BROWSER;
+    } else if (activityName == "RssFeedList" || activityName == "RssArticleList") {
+      initialMenuItem = HomeMenuItem::NEWS;
     } else if (activityName == "CrossPointWebServer") {
       initialMenuItem = HomeMenuItem::FILE_TRANSFER;
     } else if (activityName == "Settings" || activityName == "SettingsList") {

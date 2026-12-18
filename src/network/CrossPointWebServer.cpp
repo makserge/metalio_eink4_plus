@@ -131,6 +131,7 @@ CrossPointWebServer* wsInstance = nullptr;
 
 // WebSocket upload state
 HalFile wsUploadFile;
+SdWriteBehind wsWriter;
 String wsUploadFileName;
 String wsUploadPath;
 size_t wsUploadSize = 0;
@@ -528,6 +529,7 @@ bool CrossPointWebServer::dropUploadIfCancelled() const {
 }
 
 void CrossPointWebServer::abortWsUpload(const char* tag) {
+  wsWriter.abort();  // stop the writer task BEFORE closing the file it writes to
   // Explicit close() required: file-scope global persists beyond function scope
   wsUploadFile.close();
   String filePath = wsUploadPath;
@@ -979,29 +981,7 @@ void CrossPointWebServer::handleDownload() const {
   file.close();
 }
 
-// Diagnostic counters for upload performance analysis
 static unsigned long uploadStartTime = 0;
-static unsigned long totalWriteTime = 0;
-static size_t writeCount = 0;
-
-static bool flushUploadBuffer(CrossPointWebServer::UploadState& state) {
-  if (state.bufferPos > 0 && state.file) {
-    resetTaskWatchdogIfSubscribed();  // Reset watchdog before potentially slow SD write
-    const unsigned long writeStart = millis();
-    const size_t written = state.file.write(state.buffer.get(), state.bufferPos);
-    totalWriteTime += millis() - writeStart;
-    writeCount++;
-    resetTaskWatchdogIfSubscribed();  // Reset watchdog after SD write
-
-    if (written != state.bufferPos) {
-      LOG_DBG("WEB", "[UPLOAD] Buffer flush failed: expected %d, wrote %d", state.bufferPos, written);
-      state.bufferPos = 0;
-      return false;
-    }
-    state.bufferPos = 0;
-  }
-  return true;
-}
 
 static String uploadDestPath(const CrossPointWebServer::UploadState& state) {
   String filePath = state.path;
@@ -1046,10 +1026,7 @@ void CrossPointWebServer::handleUpload(UploadState& state) const {
     state.staged = false;
     uploadStartTime = millis();
     lastLoggedSize = 0;
-    state.bufferPos = 0;
-    totalWriteTime = 0;
-    writeCount = 0;
-    state.buffer.reset();
+    state.wb.abort();  // defensive: drop a stale session from a previous upload
 
     if (!FsHelpers::isSafePathComponent(state.fileName)) {
       state.error = "Invalid file name";
@@ -1096,52 +1073,30 @@ void CrossPointWebServer::handleUpload(UploadState& state) const {
       state.staged = true;
     }
 
-    // The buffer spans upload callbacks; keep it off the task stack and release it at the end.
-    state.buffer = makeUniqueNoThrow<uint8_t[]>(UploadState::UPLOAD_BUFFER_SIZE);
-    if (!state.buffer) {
-      state.error = tr(STR_MEMORY_ERROR);
-      LOG_ERR("WEB", "OOM: upload buffer");
-      return;
-    }
-
     // Open file for writing - this can be slow due to FAT cluster allocation
     resetTaskWatchdogIfSubscribed();
     if (!Storage.openFileForWrite("WEB", uploadWritePath(state), state.file)) {
       state.error = "Failed to create file on SD card";
       LOG_DBG("WEB", "[UPLOAD] FAILED to create file: %s", uploadWritePath(state).c_str());
-      state.buffer.reset();
       return;
     }
     resetTaskWatchdogIfSubscribed();
+    state.wb.begin(state.file);  // falls back to direct writes if PSRAM/task unavailable
 
     LOG_DBG("WEB", "[UPLOAD] File created successfully: %s", uploadWritePath(state).c_str());
   } else if (upload.status == UPLOAD_FILE_WRITE) {
     if (dropUploadIfCancelled()) return;
     if (state.file && state.error.isEmpty()) {
-      // Buffer incoming data and flush when buffer is full
-      // This reduces SD card write operations and improves throughput
-      const uint8_t* data = upload.buf;
-      size_t remaining = upload.currentSize;
-
-      while (remaining > 0) {
-        const size_t space = UploadState::UPLOAD_BUFFER_SIZE - state.bufferPos;
-        const size_t toCopy = (remaining < space) ? remaining : space;
-
-        memcpy(state.buffer.get() + state.bufferPos, data, toCopy);
-        state.bufferPos += toCopy;
-        data += toCopy;
-        remaining -= toCopy;
-
-        // Flush buffer when full
-        if (state.bufferPos >= UploadState::UPLOAD_BUFFER_SIZE) {
-          if (!flushUploadBuffer(state)) {
-            state.error = "Failed to write to SD card - disk may be full";
-            state.file.close();
-            state.buffer.reset();
-            removeUploadedFile(state);
-            return;
-          }
-        }
+      // Hand the data to the write-behind task; write() can block while both buffers are busy
+      resetTaskWatchdogIfSubscribed();
+      const bool queued = state.wb.write(upload.buf, upload.currentSize);
+      resetTaskWatchdogIfSubscribed();
+      if (!queued) {
+        state.error = "Failed to write to SD card - disk may be full";
+        state.wb.abort();  // stop the writer BEFORE closing the file
+        state.file.close();
+        removeUploadedFile(state);
+        return;
       }
 
       state.size += upload.currentSize;
@@ -1150,18 +1105,20 @@ void CrossPointWebServer::handleUpload(UploadState& state) const {
       if (state.size - lastLoggedSize >= 102400) {
         const unsigned long elapsed = millis() - uploadStartTime;
         const float kbps = (elapsed > 0) ? (state.size / 1024.0) / (elapsed / 1000.0) : 0;
-        LOG_DBG("WEB", "[UPLOAD] %d bytes (%.1f KB), %.1f KB/s, %d writes", state.size, state.size / 1024.0, kbps,
-                writeCount);
+        LOG_DBG("WEB", "[UPLOAD] %d bytes (%.1f KB), %.1f KB/s", state.size, state.size / 1024.0, kbps);
         lastLoggedSize = state.size;
       }
     }
   } else if (upload.status == UPLOAD_FILE_END) {
     if (!server->client().connected()) return;
     if (state.file) {
-      // Flush any remaining buffered data
-      if (!flushUploadBuffer(state)) {
+      // Flush any remaining buffered data and stop the writer before close()
+      resetTaskWatchdogIfSubscribed();
+      if (!state.wb.finish()) {
+        state.wb.abort();
         state.error = "Failed to write final data to SD card";
       }
+      resetTaskWatchdogIfSubscribed();
       // close() writes the final size: a failed close must not replace the original.
       if (!state.file.close() && state.error.isEmpty()) state.error = "Failed to write final data to SD card";
       bool keepStaged = false;
@@ -1188,11 +1145,8 @@ void CrossPointWebServer::handleUpload(UploadState& state) const {
         state.success = true;
         const unsigned long elapsed = millis() - uploadStartTime;
         const float avgKbps = (elapsed > 0) ? (state.size / 1024.0) / (elapsed / 1000.0) : 0;
-        const float writePercent = (elapsed > 0) ? (totalWriteTime * 100.0 / elapsed) : 0;
         LOG_DBG("WEB", "[UPLOAD] Complete: %s (%d bytes in %lu ms, avg %.1f KB/s)", state.fileName.c_str(), state.size,
                 elapsed, avgKbps);
-        LOG_DBG("WEB", "[UPLOAD] Diagnostics: %d writes, total write time: %lu ms (%.1f%%)", writeCount, totalWriteTime,
-                writePercent);
 
         // Clear epub cache after uploading the file
         String filePath = state.path;
@@ -1203,10 +1157,8 @@ void CrossPointWebServer::handleUpload(UploadState& state) const {
         if (library::isLibraryBookFile(filePath.c_str())) library::markLibraryIndexDirty();
       }
     }
-    state.buffer.reset();
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
-    state.bufferPos = 0;  // Discard buffered data
-    state.buffer.reset();
+    state.wb.abort();  // discard buffered data; stop the writer BEFORE closing the file
     if (state.file) {
       state.file.close();
       removeUploadedFile(state);
@@ -3169,6 +3121,8 @@ void CrossPointWebServer::onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* 
           }
           resetTaskWatchdogIfSubscribed();
 
+          if (wsUploadSize > 0) wsWriter.begin(wsUploadFile, "WsSdWrite");  // falls back to direct writes
+
           // Zero-byte upload: complete immediately without waiting for BIN frames
           if (wsUploadSize == 0) {
             // Explicit close() required: file-scope global persists beyond function scope
@@ -3208,16 +3162,16 @@ void CrossPointWebServer::onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* 
         return;
       }
       resetTaskWatchdogIfSubscribed();
-      size_t written = wsUploadFile.write(payload, length);
+      const bool wsWritten = wsWriter.write(payload, length);  // may block while both buffers are busy
       resetTaskWatchdogIfSubscribed();
 
-      if (written != length) {
+      if (!wsWritten) {
         abortWsUpload("WS");
         wsServer->sendTXT(num, "ERROR:Write failed - disk full?");
         return;
       }
 
-      wsUploadReceived += written;
+      wsUploadReceived += length;
 
       // Send progress update (every 64KB or at end)
       if (wsUploadReceived - wsLastProgressSent >= 65536 || wsUploadReceived >= wsUploadSize) {
@@ -3228,6 +3182,15 @@ void CrossPointWebServer::onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* 
 
       // Check if upload complete
       if (wsUploadReceived >= wsUploadSize) {
+        // Flush the write-behind tail before closing (close() writes the final size)
+        resetTaskWatchdogIfSubscribed();
+        const bool wsFinished = wsWriter.finish();
+        resetTaskWatchdogIfSubscribed();
+        if (!wsFinished) {
+          abortWsUpload("WS");
+          wsServer->sendTXT(num, "ERROR:Write failed - disk full?");
+          return;
+        }
         // Explicit close() required: file-scope global persists beyond function scope
         wsUploadFile.close();
         wsUploadInProgress = false;

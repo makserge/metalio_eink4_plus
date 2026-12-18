@@ -13,7 +13,6 @@
 #include "OpdsSettingsActivity.h"
 #include "activities/ActivityManager.h"
 #include "activities/browser/OpdsBookBrowserActivity.h"
-#include "activities/browser/WebBrowserActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "util/OpdsFilename.h"
@@ -135,9 +134,10 @@ void OpdsServerListActivity::handleSelection() {
     if (nav.selected < serverCount) {
       const auto* server = OPDS_STORE.getServer(static_cast<size_t>(nav.selected));
       if (server) {
-        if (server->name == "web") {  // inkbrowser fork: web test entry (server name "web")
-          activityManager.replaceActivity(std::make_unique<WebBrowserActivity>(
-              renderer, mappedInput, WebBrowserActivity::kDefaultStartPage));
+        if (server->name == "web") {
+          // inkbrowser fork: an old "web" entry; the web browser is its own Home entry now, so it
+          // is ignored here (it can still be deleted in Settings).
+          LOG_INF("OPS", "Ignoring old \"web\" entry; open Web browser from Home");
         } else {
           activityManager.replaceActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInput, *server));
         }

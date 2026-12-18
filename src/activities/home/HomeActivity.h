@@ -22,6 +22,7 @@ class HomeActivity final : public Activity {
   // The home "library" slot (index 2) shows Plugins while the plugin system is
   // enabled, otherwise OPDS when a server is configured. NONE hides the slot.
   // NetworkModeSelectionActivity lists OPDS in exactly the other cases.
+  // inkbrowser fork: "Web browser" is a separate entry right after the slot, always shown.
   HomeMenuItem slotItem() const {
     if (hasPlugins) return HomeMenuItem::PLUGINS;
     return hasOpdsServers ? HomeMenuItem::OPDS_BROWSER : HomeMenuItem::NONE;
@@ -55,6 +56,11 @@ class HomeActivity final : public Activity {
     if (slot != HomeMenuItem::NONE && item == slot) return i;
     if (item == HomeMenuItem::PLUGINS) return 0;
     if (slot != HomeMenuItem::NONE) ++i;
+    // inkbrowser fork: the web browser always follows the slot, independent of OPDS/Plugins.
+    if (item == HomeMenuItem::WEB_BROWSER) return i;
+    ++i;
+    if (item == HomeMenuItem::NEWS) return i;
+    ++i;
     // File Transfer also opens the OPDS browser, so it returns there without its slot.
     if (item == HomeMenuItem::FILE_TRANSFER || item == HomeMenuItem::OPDS_BROWSER) return i;
     ++i;
@@ -68,6 +74,8 @@ class HomeActivity final : public Activity {
     if (idx == i++) return HomeMenuItem::FILE_BROWSER;
     if (idx == i++) return HomeMenuItem::LIBRARY;
     if (slot != HomeMenuItem::NONE && idx == i++) return slot;
+    if (idx == i++) return HomeMenuItem::WEB_BROWSER;
+    if (idx == i++) return HomeMenuItem::NEWS;
     if (idx == i++) return HomeMenuItem::FILE_TRANSFER;
     if (idx == i) return HomeMenuItem::SETTINGS_MENU;
     return HomeMenuItem::NONE;
@@ -78,6 +86,8 @@ class HomeActivity final : public Activity {
   void onSettingsOpen();
   void onFileTransferOpen();
   void onOpdsBrowserOpen();
+  void onWebBrowserOpen();
+  void onNewsOpen();
   void onPluginsOpen();
 
   int getMenuItemCount() const;

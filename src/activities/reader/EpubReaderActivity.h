@@ -142,6 +142,28 @@ class EpubReaderActivity final : public ReaderActivity {
   int lastSavedSpineIndex = -1;
   int lastSavedPage = -1;
   int lastSavedPageCount = -1;
+  // Debounced page-turn progress save: renderBook() queues the position here and
+  // it reaches the SD card after PROGRESS_SAVE_DEBOUNCE_MS (loop()) or after
+  // PROGRESS_SAVE_MAX_TURNS queued positions, whichever comes first. Every exit
+  // (onExit, prepareForSleep, destructor) flushes it. Guarded by the RenderLock.
+  // Atomic only so loop() may peek at it before taking the lock.
+  std::atomic<bool> progressSavePending{false};
+  int pendingSaveSpine = 0;
+  int pendingSavePage = 0;
+  int pendingSavePageCount = 0;
+  std::optional<uint32_t> pendingSaveOffset;
+  unsigned long progressPendingSinceMs = 0;
+  uint8_t progressPendingTurns = 0;
+  static constexpr unsigned long PROGRESS_SAVE_DEBOUNCE_MS = 3000;
+  static constexpr uint8_t PROGRESS_SAVE_MAX_TURNS = 5;
+  // Text offset saved with a position (needs the live section for the current spine).
+  std::optional<uint32_t> progressOffsetFor(int spineIndex, int currentPage) const;
+  void queueProgressSave(int spineIndex, int currentPage, int pageCount);
+  // Writes the queued position now. Caller holds the RenderLock (or runs on an
+  // exit path where ActivityManager already holds it). True if nothing was pending.
+  bool flushPendingProgress();
+  // Explicit saves overwrite whatever was queued.
+  void clearPendingProgress() { progressSavePending = false; }
   // Chapter title shown in the status bar, cached per spine item.
   mutable int statusTitleSpine = -1;
   mutable std::string statusTitle;
@@ -283,6 +305,7 @@ class EpubReaderActivity final : public ReaderActivity {
   ~EpubReaderActivity() override;
 
   void loop() override;
+  void onExit() override;
   void prepareForSleep() override;
   void render(RenderLock&& lock) override;
 

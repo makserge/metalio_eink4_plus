@@ -249,6 +249,8 @@ EpubReaderActivity::~EpubReaderActivity() {
   if (radioReleasedForBuild.load()) bleturner::afterPaint();
 
   if (footnoteDepth > 0 && epub) saveLinkStack();
+  // Safety net: onExit() normally flushed it already (then this is a no-op).
+  flushPendingProgress();
 
   section.reset();
   CLIPPINGS.unload();
@@ -306,6 +308,7 @@ bool EpubReaderActivity::loadBook() {
   epub->setupCacheDir();
 
   bool progressLoaded = false;
+  ProgressFile::recover(epub->getCachePath());
   HalFile f;
   if (Storage.openFileForRead("ERS", epub->getCachePath() + "/progress.bin", f)) {
     uint8_t data[10];
@@ -787,6 +790,15 @@ void EpubReaderActivity::loop() {
   }
 
   rememberBookOnceRendered();
+
+  // Debounced page-turn progress save (see queueProgressSave): due after a short pause.
+  if (progressSavePending) {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock() && progressSavePending &&
+        (SETTINGS.ble.enabled || millis() - progressPendingSinceMs >= PROGRESS_SAVE_DEBOUNCE_MS)) {
+      flushPendingProgress();
+    }
+  }
 
   // The radio stopped for a chapter build: once the render task has let go of the lock, that page
   // is on screen; once the build tick below has finished the chapter, no parser is left alive and
@@ -2100,11 +2112,11 @@ void EpubReaderActivity::renderBook() {
   const int estimatedTotalPages = section->estimatedTotalPages();
   if (currentSpineIndex != lastSavedSpineIndex || section->currentPage != lastSavedPage ||
       estimatedTotalPages != lastSavedPageCount) {
-    if (saveProgress(currentSpineIndex, section->currentPage, estimatedTotalPages)) {
-      lastSavedSpineIndex = currentSpineIndex;
-      lastSavedPage = section->currentPage;
-      lastSavedPageCount = estimatedTotalPages;
-    }
+    // Debounced: written from loop() after a short pause, or by any exit path.
+    queueProgressSave(currentSpineIndex, section->currentPage, estimatedTotalPages);
+  } else if (progressSavePending) {
+    // Back on the position the card already holds: drop the newer queued one.
+    clearPendingProgress();
   }
 
   showPendingSyncSaveError();
@@ -2199,14 +2211,62 @@ void EpubReaderActivity::clearDeferredReposition() {
   cachedVisibleTextOffset.reset();
 }
 
-bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {
+std::optional<uint32_t> EpubReaderActivity::progressOffsetFor(int spineIndex, int currentPage) const {
   std::optional<uint32_t> offset;
   if (section && spineIndex == currentSpineIndex && currentPage >= 0 && currentPage < section->pageCount) {
     offset = (currentPage == section->currentPage && currentPageVisibleOffset.has_value())
                  ? currentPageVisibleOffset
                  : section->getVisibleTextOffsetForPage(static_cast<uint16_t>(currentPage));
   }
-  return EpubReaderUtils::saveProgress(*epub, spineIndex, currentPage, pageCount, offset);
+  return offset;
+}
+
+bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {
+  // An explicit save supersedes any queued page-turn save.
+  clearPendingProgress();
+  return EpubReaderUtils::saveProgress(*epub, spineIndex, currentPage, pageCount,
+                                       progressOffsetFor(spineIndex, currentPage));
+}
+
+void EpubReaderActivity::queueProgressSave(int spineIndex, int currentPage, int pageCount) {
+  // The offset is captured now: the section may be gone by the time the save is flushed.
+  const std::optional<uint32_t> offset = progressOffsetFor(spineIndex, currentPage);
+  if (progressSavePending && pendingSaveSpine == spineIndex && pendingSavePage == currentPage &&
+      pendingSavePageCount == pageCount && pendingSaveOffset == offset) {
+    return;  // a repaint of the queued position
+  }
+  if (!progressSavePending) {
+    progressPendingSinceMs = millis();
+    progressPendingTurns = 0;
+  }
+  progressSavePending = true;
+  pendingSaveSpine = spineIndex;
+  pendingSavePage = currentPage;
+  pendingSavePageCount = pageCount;
+  pendingSaveOffset = offset;
+  if (progressPendingTurns < UINT8_MAX) ++progressPendingTurns;
+
+  // The Bluetooth page turner can restart the device into the book (heap in pieces,
+  // main.cpp restartIntoBook) without passing an exit hook. While it is enabled,
+  // write at once as before.
+  if (SETTINGS.ble.enabled || progressPendingTurns >= PROGRESS_SAVE_MAX_TURNS) {
+    flushPendingProgress();  // renderBook() runs with the RenderLock held
+  }
+}
+
+bool EpubReaderActivity::flushPendingProgress() {
+  if (!progressSavePending) return true;
+  progressSavePending = false;
+  if (!epub) return false;
+  if (!EpubReaderUtils::saveProgress(*epub, pendingSaveSpine, pendingSavePage, pendingSavePageCount,
+                                     pendingSaveOffset)) {
+    // lastSaved* stay as they were, so the next render queues the position again.
+    return false;
+  }
+  lastSavedSpineIndex = pendingSaveSpine;
+  lastSavedPage = pendingSavePage;
+  lastSavedPageCount = pendingSavePageCount;
+  return true;
 }
 
 void EpubReaderActivity::rememberCurrentContentOffset() {
@@ -3583,7 +3643,17 @@ void EpubReaderActivity::restoreSavedPosition() {
   requestUpdate();
 }
 
+void EpubReaderActivity::onExit() {
+  // Every way out (Back, Home, book switch, USB drive, file transfer, sleep, KOReader
+  // sync without a server) passes here. ActivityManager already holds the render lock.
+  flushPendingProgress();
+  ReaderActivity::onExit();
+}
+
 void EpubReaderActivity::prepareForSleep() {
+  // ActivityManager::prepareForSleep holds the render lock; also covers a reader that
+  // sits under a child screen on the stack when the device goes to sleep.
+  flushPendingProgress();
   ReaderActivity::prepareForSleep();
   if (!epub || !KOREADER_STORE.getSyncOnSleep() || !KOREADER_STORE.hasCredentials()) return;
   // Sync On Sleep runs after this activity is gone, so hand over the position now.

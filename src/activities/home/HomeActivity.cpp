@@ -29,7 +29,7 @@
 #include "util/BookProgress.h"
 
 int HomeActivity::getMenuItemCount() const {
-  int count = 4;  // File Browser, Library, File transfer, Settings
+  int count = 6;  // File Browser, Library, Web browser, News, File transfer, Settings
   if (!recentBooks.empty()) {
     count += recentBooks.size();
   }
@@ -389,6 +389,12 @@ void HomeActivity::loop() {
       case HomeMenuItem::OPDS_BROWSER:
         onOpdsBrowserOpen();
         break;
+      case HomeMenuItem::WEB_BROWSER:
+        onWebBrowserOpen();
+        break;
+      case HomeMenuItem::NEWS:
+        onNewsOpen();
+        break;
       case HomeMenuItem::FILE_TRANSFER:
         onFileTransferOpen();
         break;
@@ -614,15 +620,14 @@ void HomeActivity::render(RenderLock&&) {
                           std::bind(&HomeActivity::storeCoverBuffer, this), continueReadingProgress);
 
   // Build menu items dynamically
-  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_FILE_TRANSFER),
-                                        tr(STR_SETTINGS_TITLE)};
-  std::vector<UIIcon> menuIcons = {Folder, Library, Transfer, Settings};
+  // inkbrowser fork: "Web browser" is its own entry (index 2, after the slot when one is shown);
+  // the order must match indexToMenuItem().
+  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), "Web browser", "News",
+                                        tr(STR_FILE_TRANSFER), tr(STR_SETTINGS_TITLE)};
+  std::vector<UIIcon> menuIcons = {Folder, Library, Wifi, Book, Transfer, Settings};
 
   if (slotItem() != HomeMenuItem::NONE) {
-    // inkbrowser fork: a single OPDS server named "web" is the web browser; label it that way
-    const bool webBrowserOnly = OPDS_STORE.getServers().size() == 1 && OPDS_STORE.getServers()[0].name == "web";
-    menuItems.insert(menuItems.begin() + 2,
-                     hasPlugins ? tr(STR_PLUGINS) : webBrowserOnly ? "Web browser" : tr(STR_OPDS_BROWSER));
+    menuItems.insert(menuItems.begin() + 2, hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));
     menuIcons.insert(menuIcons.begin() + 2, hasPlugins ? Plugins : Book);
   }
 
@@ -667,5 +672,9 @@ void HomeActivity::onSettingsOpen() { activityManager.goToSettings(); }
 void HomeActivity::onFileTransferOpen() { activityManager.goToFileTransfer(); }
 
 void HomeActivity::onOpdsBrowserOpen() { activityManager.goToBrowser(); }
+
+void HomeActivity::onWebBrowserOpen() { activityManager.goToWebBrowser(); }
+
+void HomeActivity::onNewsOpen() { activityManager.goToNews(); }
 
 void HomeActivity::onPluginsOpen() { activityManager.goToPlugins(); }

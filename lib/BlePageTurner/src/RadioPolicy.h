@@ -46,13 +46,17 @@ inline constexpr size_t kS3StackLargestDrop = 45056;
 // such requests and 4,096 B at most in one (HugeBookSection.S3InternalCensusOfTheHeaviestBuild), counting
 // operator new only. Malloc and task stacks are not in that census, so the room kept contiguous after the stack
 // is six of the largest request (24,576 B), wider than the four the census alone would justify.
+// setup() now lowers that limit at boot to extmem::kBootThreshold (512 B, src/util/ExtMem.h; the OPDS feed load
+// drops it to 320 B for a while), so internal requests are smaller than this and 4,096 B is only an upper bound:
+// the sizes below were measured with the 4,096 B limit and are conservative, not re-measured with 512 B.
 inline constexpr size_t kS3InternalAllocMax = 4096;
 inline constexpr size_t kS3MinimumLargest = 6 * kS3InternalAllocMax;
 // S31 (Metalio Plus, FREEINK_BLE_STACK_S31): ESP-IDF's prebuilt host and the controller blocks it marks
 // safe go to PSRAM (src/platform/S31NimbleMemory.cpp). Measured 02/11/2026 on the Bluetooth screen: free
 // 126,904 / largest 94,196 before the stack, 91,564 / 61,428 after, so it took 35,340 B of internal RAM
 // and 32,768 B of the largest block. Malloc and new above 4,096 B go to PSRAM as on the S3 (the same
-// CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL), so the reader keeps the S3's room.
+// CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL; since setup() lowers it to 512 B, 4,096 B is an upper bound), so the
+// reader keeps the S3's room. These numbers were measured with the 4,096 B limit.
 inline constexpr size_t kS31StackBytes = 35340 + 4096;  // measured, plus a margin of one allocator page
 inline constexpr size_t kS31StackLargestDrop = 32768;
 // A chapter build next to a running stack (S31 only): the build's internal requests fit in the reader's
@@ -73,7 +77,8 @@ constexpr bool buildFitsBesideRadio(const Heap& heap, const Profile& profile) {
 }
 // C61 (OnePage, FREEINK_BLE_PROFILE_C61), measured 18/11/2026 on the settings screen: the stack took 36,620 to
 // 37,244 B of internal RAM, most of it from IDF's 64 KiB internal pool (CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL).
-// Malloc and new take internal RAM for requests up to 4,096 B and fall back to PSRAM once it runs out, so the
+// Malloc and new take internal RAM for requests up to 4,096 B (512 B once setup() applies
+// extmem::kBootThreshold, if it does on this chip; measured with 4,096 B) and fall back to PSRAM once it runs out, so the
 // reader needs no internal block of its own. The block kept after the start is for two more 4 KiB task stacks
 // or DMA buffers.
 inline constexpr size_t kC61StackBytes = 37244 + 4096;  // measured, plus a margin of one allocator page

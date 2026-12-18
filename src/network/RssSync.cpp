@@ -1,0 +1,514 @@
+#include "RssSync.h"
+
+#include <Arduino.h>
+#include <HalStorage.h>
+#include <Logging.h>
+#include <Memory.h>
+#include <ResumableFetch.h>  // freeink::fetchOrigin
+#include <SecureHttpClient.h>
+#include <WiFi.h>
+#include <esp_heap_caps.h>
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+#include <freertos/idf_additions.h>
+#define RSSSYNC_PSRAM_STACK 1
+#else
+#define RSSSYNC_PSRAM_STACK 0
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <new>
+#include <string>
+
+#include "HttpDownloader.h"
+#include "RssParser.h"
+#include "RssStore.h"
+#include "WifiPowerSaveGuard.h"
+
+namespace rss {
+namespace RssSync {
+
+namespace {
+constexpr uint32_t STACK_BYTES = 12 * 1024;  // as CoverCache (wolfSSL handshake + expat + SD)
+constexpr UBaseType_t TASK_PRIORITY = 1;
+constexpr size_t MAX_ITEMS_PARSED = 300;     // items looked at per feed (new or known)
+constexpr size_t DRAIN_AFTER_STOP = 256 * 1024;  // keep reading a stopped feed this far to keep the socket
+constexpr size_t SNIPPET_BYTES = 140;
+
+bool tlsHeapOk() {
+  return heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= HttpDownloader::MIN_TLS_FREE_HEAP &&
+         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) >= HttpDownloader::MIN_TLS_MAX_ALLOC;
+}
+
+bool wifiUp() { return WiFi.status() == WL_CONNECTED; }
+
+std::string hostOf(const std::string& url) {
+  size_t p = url.find("://");
+  p = p == std::string::npos ? 0 : p + 3;
+  size_t e = p;
+  while (e < url.size() && url[e] != '/' && url[e] != '?' && url[e] != '#' && url[e] != ':') e++;
+  return url.substr(p, e - p);
+}
+
+void setLabel(Progress& p, const char* s) {
+  const size_t n = utf8Prefix(s, std::strlen(s), sizeof(p.label) - 1);
+  std::memcpy(p.label, s, n);
+  p.label[n] = '\0';
+}
+
+void configure(freeink::SecureHttpClient& http, const Options& opt) {
+  http.setTimeout(opt.requestTimeoutMs);
+  http.setInsecure();  // as HttpDownloader / CoverCache: wolfSSL has no CA bundle wired (see SecureHttpClient.h)
+  http.setUserAgent("CrossPoint-ESP32-" CROSSPOINT_VERSION);
+  http.setFollowRedirects(5);
+  http.setReuse(true);
+}
+
+struct FeedContext {
+  freeink::SecureHttpClient& http;
+  const FeedJob& job;
+  const Options& opt;
+  Progress& progress;
+  const ProgressFn& onProgress;
+};
+
+// Saves the linked page of an article as raw HTML (<hash>.html) for WebPageProbe to extract on opening.
+uint32_t savePage(FeedContext& c, const std::string& link, const uint32_t itemHash,
+                  const std::function<bool()>& abortFn) {
+  const std::string path = RssPaths::pagePath(c.job.hash, itemHash);
+  const std::string part = path + ".part";
+  if (Storage.exists(part.c_str())) Storage.remove(part.c_str());
+  HalFile file;
+  if (!Storage.openFileForWrite("RSS", part, file)) return 0;
+  if (!c.http.begin(link)) {
+    file.close();
+    Storage.remove(part.c_str());
+    return 0;
+  }
+  c.http.addHeader("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.3");
+  size_t got = 0;
+  bool fileError = false;
+  const int status = c.http.GET(
+      [&](const uint8_t* d, const size_t n) {
+        if (got + n > MAX_PAGE_BYTES) return false;
+        if (file.write(d, n) != n) {
+          fileError = true;
+          return false;
+        }
+        got += n;
+        return true;
+      },
+      abortFn);
+  file.close();
+  const std::string type = c.http.getHeader("content-type");
+  const bool html = type.empty() || type.find("html") != std::string::npos;
+  if (status >= 200 && status < 300 && c.http.responseComplete() && !fileError && got > 0 && html &&
+      Storage.replaceFile(part.c_str(), path.c_str())) {
+    return static_cast<uint32_t>(got);
+  }
+  LOG_INF("RSS", "page not saved (HTTP %d, %u B, %s): %s", status, (unsigned)got, type.c_str(), link.c_str());
+  if (Storage.exists(part.c_str())) Storage.remove(part.c_str());
+  return 0;
+}
+
+FeedResult syncFeed(FeedContext& c) {
+  FeedResult r;
+  r.hash = c.job.hash;
+  const std::string url(c.job.url.c_str());
+  const uint32_t t0 = millis();
+  bool timedOut = false;
+  const std::function<bool()> abortFn = [&]() {
+    if (c.opt.shouldAbort && c.opt.shouldAbort()) return true;
+    if (millis() - t0 > c.opt.perFeedTimeMs) {
+      timedOut = true;
+      return true;
+    }
+    return false;
+  };
+
+  RssIndex index;
+  if (!index.load(c.job.hash)) LOG_ERR("RSS", "index of %08lx damaged: starting fresh", (unsigned long)c.job.hash);
+  r.unread = index.unreadCount();
+  r.total = static_cast<uint16_t>(index.size());
+
+  if (!wifiUp()) {
+    r.error = "Wi-Fi not connected";
+    return r;
+  }
+  if (url.rfind("https://", 0) == 0 && !tlsHeapOk()) {
+    // The kept-alive session of another host may hold the memory: drop it and look again.
+    c.http.end();
+    if (!tlsHeapOk()) {
+      LOG_ERR("RSS", "heap too low for https: free=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      r.error = "not enough memory";
+      return r;
+    }
+  }
+  Storage.mkdir(RssPaths::feedDir(c.job.hash).c_str());
+
+  PsBuffer readable(MAX_ARTICLE_BYTES);
+  PsVector<uint32_t> pageWanted;
+  bool writeFailed = false;
+  bool capHit = false;  // more new articles than maxNewItemsPerFeed: keep no validators, fetch the rest next time
+
+  const auto onItem = [&](const RssItem& it) -> bool {
+    if (r.newItems >= c.opt.maxNewItemsPerFeed) {
+      capHit = true;
+      return false;  // feeds list newest first: the rest is older
+    }
+    const uint32_t h = it.identityHash();
+    if (h == 0 || index.contains(h)) return true;
+
+    RssArticle a;
+    a.hash = h;
+    assignClean(a.title, it.title.data(), it.title.size(), 300);
+    if (!it.link.empty()) {
+      std::string link(it.link.c_str());
+      if (link.rfind("http://", 0) != 0 && link.rfind("https://", 0) != 0) {
+        std::string abs;
+        if (freeink::SecureHttpClient::resolveUrl(url, link, abs)) link = abs;
+      }
+      a.link.assign(link.data(), std::min(link.size(), static_cast<size_t>(1024)));
+    }
+    a.published = it.published;
+    a.fetched = nowUnix();
+    if (a.title.empty()) a.title = a.link.empty() ? PsString("(untitled)") : a.link;
+
+    // Article text: a small header line, then the feed's own body.
+    readable.clear();
+    char date[11];
+    RssText::formatDate(a.published, date);
+    const std::string host = a.link.empty() ? std::string() : hostOf(std::string(a.link.c_str()));
+    if (date[0] || !host.empty()) {
+      readable.append("<p>");
+      RssText::appendEscaped(readable, date, std::strlen(date));
+      if (date[0] && !host.empty()) readable.append(" - ");
+      RssText::appendEscaped(readable, host.data(), host.size());
+      readable.append("</p>\n");
+    }
+    const size_t headerBytes = readable.size();
+    const PsBuffer& body = it.body();
+    const bool isHtml = it.bodyKind() == BodyKind::Html;
+    RssText::toReadable(body.data(), body.size(), isHtml, readable);
+    const size_t textBytes = readable.size() - headerBytes;
+    if (textBytes == 0) readable.append("<p>(The feed has no text for this article. Hold the article to fetch the web page.)</p>\n");
+    RssText::toPlain(body.data(), body.size(), isHtml, a.snippet, SNIPPET_BYTES);
+
+    if (!writeFileAtomic("RSS", RssPaths::articlePath(c.job.hash, h), readable.data(), readable.size())) {
+      writeFailed = true;
+      return false;  // SD full or gone: stop this feed
+    }
+    a.bodyBytes = static_cast<uint32_t>(readable.size());
+    const bool wantPage = !a.link.empty() &&
+                          (c.job.fullPages || (c.opt.pageWhenBodyBelow && textBytes < c.opt.pageWhenBodyBelow));
+    if (wantPage && pageWanted.size() < c.opt.maxPagesPerFeed) pageWanted.push_back(h);
+    index.insert(std::move(a));
+    r.newItems++;
+    c.progress.newArticles++;
+    if (c.onProgress) c.onProgress(c.progress);
+    return true;
+  };
+
+  RssParser parser(onItem, MAX_ITEMS_PARSED);
+  if (parser.failed()) {
+    r.error = "out of memory";
+    return r;
+  }
+  if (!c.http.begin(url)) {
+    r.error = "bad address";
+    return r;
+  }
+  c.http.addHeader("Accept",
+                   "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5");
+  if (!c.job.etag.empty()) c.http.addHeader("If-None-Match", c.job.etag.c_str());
+  if (!c.job.lastModified.empty()) c.http.addHeader("If-Modified-Since", c.job.lastModified.c_str());
+
+  size_t bytes = 0;
+  size_t drained = 0;
+  bool tooBig = false;
+  const int status = c.http.GET(
+      [&](const uint8_t* d, const size_t n) {
+        bytes += n;
+        if (bytes > MAX_FEED_BYTES) {
+          tooBig = true;
+          return false;
+        }
+        if (parser.stopped() || parser.failed()) {
+          drained += n;  // keep the connection reusable for a while
+          return drained < DRAIN_AFTER_STOP;
+        }
+        parser.write(d, n);
+        return true;
+      },
+      abortFn);
+  r.status = static_cast<int16_t>(status < 0 ? 0 : status);
+
+  if (status == 304) {
+    r.ok = true;
+    r.notModified = true;
+    r.etag = c.job.etag;
+    r.lastModified = c.job.lastModified;
+  } else if (status >= 200 && status < 300) {
+    // Validators belong to this answer; keep them only when the whole feed was read.
+    const std::string etag = c.http.getHeader("etag");
+    const std::string lastMod = c.http.getHeader("last-modified");
+    const bool complete = !tooBig && !timedOut && (c.http.responseComplete() || parser.stopped());
+    if (complete && !parser.stopped()) parser.finish();
+    const bool parsed = !parser.failed() || parser.itemCount() > 0;
+    // Articles saved before a time limit / cancel stay in the index (saved below), but the feed counts as
+    // not synced and keeps no validators, so the next sync reads it again.
+    r.ok = complete && parsed && !writeFailed && parser.format() != FeedFormat::Unknown;
+    if (r.ok && !parser.failed() && !capHit) {
+      r.etag.assign(etag.data(), std::min(etag.size(), static_cast<size_t>(200)));
+      r.lastModified.assign(lastMod.data(), std::min(lastMod.size(), static_cast<size_t>(64)));
+    }
+    assignClean(r.title, parser.feedTitle().data(), parser.feedTitle().size(), RssStore::MAX_TITLE_BYTES);
+    assignClean(r.siteLink, parser.siteLink().data(), parser.siteLink().size(), RssStore::MAX_URL_BYTES);
+    if (!r.ok) {
+      r.error = writeFailed                              ? "SD card write failed"
+                : tooBig                                 ? "feed too large"
+                : timedOut                               ? "time limit (partly synced)"
+                : !complete                              ? (c.opt.shouldAbort && c.opt.shouldAbort() ? "cancelled"
+                                                                                                     : "connection lost")
+                : parser.format() == FeedFormat::Unknown ? "not a feed"
+                                                         : parser.errorText();
+      if (r.error.empty()) r.error = "unreadable feed";
+    }
+  } else if (status > 0) {
+    char e[24];
+    std::snprintf(e, sizeof(e), "HTTP %d", status);
+    r.error = e;
+  } else {
+    r.error = timedOut ? "time limit" : (c.opt.shouldAbort && c.opt.shouldAbort()) ? "cancelled" : "no answer";
+  }
+  if (tooBig) r.error = "feed too large";
+  if (timedOut && r.error.empty()) r.error = "time limit (partly synced)";
+
+  // Full pages of the new articles (same client: a page on the feed's host reuses the connection).
+  for (const uint32_t h : pageWanted) {
+    if (abortFn()) break;
+    const int i = index.indexOfHash(h);
+    if (i < 0) continue;
+    RssArticle& a = index.at(static_cast<size_t>(i));
+    const std::string link(a.link.c_str());
+    if (link.rfind("https://", 0) == 0 && freeink::fetchOrigin(link) != freeink::fetchOrigin(url) && !tlsHeapOk()) {
+      c.http.end();
+      if (!tlsHeapOk()) break;
+    }
+    a.pageBytes = savePage(c, link, h, abortFn);
+    if (a.pageBytes) r.pages++;
+  }
+
+  if (r.newItems > 0 || r.pages > 0) {
+    index.trim();
+    if (!index.save()) {
+      r.ok = false;
+      r.error = "SD card write failed";
+    }
+  }
+  r.unread = index.unreadCount();
+  r.total = static_cast<uint16_t>(index.size());
+  LOG_INF("RSS", "%s: HTTP %d, %u B, %u new, %u pages, %u ms%s%s", url.c_str(), status, (unsigned)bytes,
+          (unsigned)r.newItems, (unsigned)r.pages, (unsigned)(millis() - t0), r.error.empty() ? "" : ", ",
+          r.error.c_str());
+  return r;
+}
+
+}  // namespace
+
+// ---- UI-side helpers -----------------------------------------------------------------------------------------
+
+Jobs jobsFrom(const RssStore& store) {
+  Jobs jobs;
+  jobs.reserve(store.size());
+  for (size_t i = 0; i < store.size(); i++) {
+    const RssFeed& f = store.at(i);
+    FeedJob j;
+    j.url = f.url;
+    j.etag = f.etag;
+    j.lastModified = f.lastModified;
+    j.hash = f.hash;
+    j.fullPages = f.fullPages;
+    jobs.push_back(std::move(j));
+  }
+  return jobs;
+}
+
+bool applyResults(RssStore& store, const Results& results) {
+  for (const FeedResult& r : results) {
+    const int i = store.indexOfHash(r.hash);
+    if (i < 0) continue;  // removed meanwhile
+    RssFeed& f = store.at(static_cast<size_t>(i));
+    f.lastStatus = r.status;
+    f.unread = r.unread;
+    f.total = r.total;
+    if (r.ok) {
+      f.error.clear();
+      f.lastSync = nowUnix();
+      if (!r.notModified) {
+        f.etag = r.etag;
+        f.lastModified = r.lastModified;
+      }
+      if (!r.title.empty()) f.title = r.title;
+      if (!r.siteLink.empty()) f.siteLink = r.siteLink;
+    } else {
+      f.error = r.error.empty() ? PsString("failed") : r.error;
+    }
+  }
+  return store.save();
+}
+
+// ---- blocking sync ---------------------------------------------------------------------------------------------
+
+bool syncAll(const Jobs& jobs, Results& out, const Options& options, const ProgressFn& onProgress) {
+  out.clear();
+  out.resize(jobs.size());
+  for (size_t i = 0; i < jobs.size(); i++) out[i].hash = jobs[i].hash;
+  if (jobs.empty()) return true;
+
+  // Visit feeds grouped by origin (first appearance order) so the kept-alive connection is reused.
+  PsVector<std::string> origins;
+  PsVector<uint16_t> order;
+  order.reserve(jobs.size());
+  for (size_t i = 0; i < jobs.size(); i++) {
+    const std::string o = freeink::fetchOrigin(std::string(jobs[i].url.c_str()));
+    if (std::find(origins.begin(), origins.end(), o) == origins.end()) origins.push_back(o);
+  }
+  for (const std::string& o : origins) {
+    for (size_t i = 0; i < jobs.size(); i++)
+      if (freeink::fetchOrigin(std::string(jobs[i].url.c_str())) == o) order.push_back(static_cast<uint16_t>(i));
+  }
+  origins.clear();
+  origins.shrink_to_fit();
+
+  WifiPowerSaveGuard psGuard;
+  // The client object lives in PSRAM (its TLS session buffers are wolfSSL's own business).
+  void* mem = heap_caps_malloc(sizeof(freeink::SecureHttpClient), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!mem) {
+    for (FeedResult& r : out) r.error = "out of memory";
+    return false;
+  }
+  auto* http = new (mem) freeink::SecureHttpClient();
+  configure(*http, options);
+
+  Progress progress;
+  progress.feedCount = static_cast<uint16_t>(jobs.size());
+  bool aborted = false;
+  uint16_t step = 0;
+  for (const uint16_t i : order) {
+    if (options.shouldAbort && options.shouldAbort()) {
+      aborted = true;
+      break;
+    }
+    progress.feedIndex = ++step;
+    setLabel(progress, hostOf(std::string(jobs[i].url.c_str())).c_str());
+    if (onProgress) onProgress(progress);
+    FeedContext ctx{*http, jobs[i], options, progress, onProgress};
+    out[i] = syncFeed(ctx);
+    if (!out[i].ok) progress.failedFeeds++;
+    if (onProgress) onProgress(progress);
+  }
+  if (aborted) {
+    for (FeedResult& r : out)
+      if (!r.ok && r.error.empty()) r.error = "cancelled";
+  }
+  http->end();
+  http->~SecureHttpClient();
+  heap_caps_free(mem);
+  return !aborted && !(options.shouldAbort && options.shouldAbort());
+}
+
+// ---- Runner ---------------------------------------------------------------------------------------------------
+
+bool Runner::start(Jobs&& jobs, const Options& options, const BaseType_t core) {
+  if (task_) return false;
+  jobs_ = std::move(jobs);
+  results_.clear();
+  options_ = options;
+  const std::function<bool()> user = options.shouldAbort;
+  options_.shouldAbort = [this, user]() { return abort_.load() || (user && user()); };
+  abort_.store(false);
+  done_.store(false);
+  completed_ = false;
+  progress_ = Progress{};
+  progress_.feedCount = static_cast<uint16_t>(jobs_.size());
+
+  BaseType_t ok = pdFAIL;
+#if RSSSYNC_PSRAM_STACK
+  ok = xTaskCreatePinnedToCoreWithCaps(&Runner::taskMain, "rssSync", STACK_BYTES, this, TASK_PRIORITY, &task_, core,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  stackInPsram_ = ok == pdPASS;
+#endif
+  if (ok != pdPASS) {
+    ok = xTaskCreatePinnedToCore(&Runner::taskMain, "rssSync", STACK_BYTES, this, TASK_PRIORITY, &task_, core);
+    stackInPsram_ = false;
+  }
+  if (ok != pdPASS) {
+    task_ = nullptr;
+    jobs_.clear();
+    LOG_ERR("RSS", "sync task not created");
+    return false;
+  }
+  return true;
+}
+
+void Runner::taskMain(void* arg) {
+  auto* self = static_cast<Runner*>(arg);
+  const ProgressFn report = [self](const Progress& p) {
+    portENTER_CRITICAL(&self->lock_);
+    self->progress_ = p;
+    portEXIT_CRITICAL(&self->lock_);
+  };
+  self->completed_ = syncAll(self->jobs_, self->results_, self->options_, report);
+  self->done_.store(true);
+  vTaskSuspend(nullptr);  // collect() deletes the task (a WithCaps task cannot delete itself)
+}
+
+Progress Runner::progress() const {
+  portENTER_CRITICAL(&lock_);
+  const Progress p = progress_;
+  portEXIT_CRITICAL(&lock_);
+  return p;
+}
+
+void Runner::reap() {
+  if (!task_) return;
+  for (int i = 0; i < 200 && eTaskGetState(task_) != eSuspended; i++) vTaskDelay(pdMS_TO_TICKS(5));
+#if RSSSYNC_PSRAM_STACK
+  if (stackInPsram_)
+    vTaskDeleteWithCaps(task_);
+  else
+    vTaskDelete(task_);
+#else
+  vTaskDelete(task_);
+#endif
+  task_ = nullptr;
+}
+
+bool Runner::collect(Results& out) {
+  if (!finished()) return false;
+  reap();
+  out = std::move(results_);
+  results_ = Results{};
+  jobs_.clear();
+  jobs_.shrink_to_fit();
+  return completed_;
+}
+
+Runner::~Runner() {
+  if (!task_) return;
+  abort();
+  // Every wait inside the sync polls the abort flag; socket operations end within requestTimeoutMs.
+  uint32_t waited = 0;
+  while (!done_.load()) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+    waited += 20;
+    if (waited % 5000 == 0) LOG_ERR("RSS", "waiting for the sync task to stop (%u s)", (unsigned)(waited / 1000));
+  }
+  reap();
+}
+
+}  // namespace RssSync
+}  // namespace rss

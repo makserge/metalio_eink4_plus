@@ -16,7 +16,9 @@
 #include "WebCookies.h"
 #include "WebImageCache.h"
 #include "WebProxy.h"
+#include "WebReadability.h"
 #include "network/HttpDownloader.h"
+#include "network/NavCacheBlob.h"
 
 extern "C" {
 #include <lexbor/core/base.h>
@@ -91,7 +93,8 @@ const char* blockTag(const lxb_char_t* n, size_t len) {
 // True when the element carries a class word or attribute that marks it as not part of the readable page.
 bool isHiddenOrChrome(lxb_dom_element_t* el) {
   size_t n = 0;
-  if (lxb_dom_element_get_attribute(el, (const lxb_char_t*)"hidden", 6, &n)) return true;
+  // has_attribute: a bare <div hidden> has no value in Lexbor, so get_attribute returns NULL for it.
+  if (lxb_dom_element_has_attribute(el, (const lxb_char_t*)"hidden", 6)) return true;
   const lxb_char_t* v = lxb_dom_element_get_attribute(el, (const lxb_char_t*)"aria-hidden", 11, &n);
   if (v && n == 4 && memcmp(v, "true", 4) == 0) return true;
   v = lxb_dom_element_get_attribute(el, (const lxb_char_t*)"class", 5, &n);
@@ -149,6 +152,7 @@ struct Extract {
   int linkDepth = 0;  // > 0 while walking the children of a listed <a>
   std::string base;
   size_t flushes = 0;
+  bool reader = false;  // walking roots chosen by WebReadability: clutter (share bars, comments) inside is skipped
 
   void flush() {
     flushes++;
@@ -291,9 +295,10 @@ void addImage(lxb_dom_element_t* el, Extract& ex) {
   }
 }
 
-void walk(lxb_dom_node_t* n, Extract& ex, int depth) {
+// single: walk only `n` itself (a root chosen by WebReadability), not the siblings that follow it.
+void walk(lxb_dom_node_t* n, Extract& ex, int depth, bool single = false) {
   WebPageStats& s = *ex.stats;
-  for (; n; n = lxb_dom_node_next(n)) {
+  for (; n; n = single ? nullptr : lxb_dom_node_next(n)) {
     s.nodes++;
     if (n->type == LXB_DOM_NODE_TYPE_ELEMENT) {
       s.elems++;
@@ -309,6 +314,7 @@ void walk(lxb_dom_node_t* n, Extract& ex, int depth) {
         if (hrefAttr) s.links++;
       }
       if (isSkipped(name, len) || isHiddenOrChrome(el)) continue;
+      if (ex.reader && depth > 0 && WebReadability::isClutter(el)) continue;  // never on the fallback path
       if (nameIs(name, len, "br")) {
         ex.spacePending = true;
         continue;
@@ -371,9 +377,10 @@ std::string attrOf(lxb_dom_element_t* el, const char* name) {
   return v ? std::string(reinterpret_cast<const char*>(v), n) : std::string();
 }
 
+// has_attribute: bare boolean attributes (<input checked>, <option selected>, disabled) have no value in Lexbor,
+// so get_attribute() returned NULL for them and they were missed.
 bool hasAttr(lxb_dom_element_t* el, const char* name) {
-  size_t n = 0;
-  return lxb_dom_element_get_attribute(el, reinterpret_cast<const lxb_char_t*>(name), strlen(name), &n) != nullptr;
+  return lxb_dom_element_has_attribute(el, reinterpret_cast<const lxb_char_t*>(name), strlen(name));
 }
 
 std::string lowerOf(std::string s) {
@@ -856,6 +863,7 @@ ProxyOutcome runViaProxy(const std::string& url, WebPageStats& out, std::string*
   out.internalMinDuring = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
   out.internalFreeAfter = out.internalMinDuring;
   out.internalMaxBlockAfter = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  out.readerInfo = "by proxy";
   out.ok = true;
   LOG_INF("WEB",
           "proxy ok: %s http %d, %u B json, readable %u B, links %u, images %u, forms %u, total %lu ms (parse %lu ms), "
@@ -998,7 +1006,8 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     opt.cookieProvider = [](const std::string& u) {
       return WebCookies::jar().cookieHeader(u, WebCookies::nowSeconds());
     };
-    opt.onSetCookie = [](const std::string& u, const std::string& setCookie) {
+    opt.onSetCookie = [&out](const std::string& u, const std::string& setCookie) {
+      out.setCookie = true;  // a page that changes the session is never cached (NavCache)
       WebCookies::jar().setFromHeader(u, setCookie, WebCookies::nowSeconds());
     };
     if (request && request->method == "POST") {
@@ -1052,13 +1061,32 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     ex.images = &images;
     ex.base = out.finalUrl.empty() ? url : out.finalUrl;  // relative links: against the answering address
     lxb_dom_node_t* top = lxb_dom_node_first_child(lxb_dom_interface_node(doc));
-    lxb_dom_node_t* root = findTag(top, "main", 0);
-    if (!root) root = findTag(top, "article", 0);
-    if (root) {
-      ex.tag = "p";
-      walk(lxb_dom_node_first_child(root), ex, 0);  // only the main content area
+    // Reader mode: main content by Readability scoring. Fallback (link lists such as Hacker News, small or
+    // undecidable pages, switch off) keeps the old <main>/<article>/whole-page walk unchanged.
+    const WebReadability::Result rd =
+        WebReadability::analyze(lxb_dom_interface_node(lxb_html_document_body_element(doc)));
+    LOG_INF("WEB", "readability: %s, score %d, link density %d%%, nodes %u, candidates %u, roots %u, text %u B",
+            WebReadability::reasonName(rd.reason), static_cast<int>(rd.bestScore),
+            static_cast<int>(rd.pageLinkDensity * 100.0f), (unsigned)rd.nodesVisited, (unsigned)rd.candidates,
+            (unsigned)rd.rootCount, (unsigned)rd.textBytes);
+    if (!rd.fallback && rd.rootCount > 0) {
+      out.readerInfo = "main content, " + std::to_string(rd.rootCount) + (rd.rootCount == 1 ? " part" : " parts");
+      ex.reader = true;
+      for (uint8_t i = 0; i < rd.rootCount && ex.out.size() < MAX_READABLE_BYTES; i++) {
+        ex.tag = "p";
+        walk(rd.roots[i], ex, 0, /*single=*/true);  // the root element itself, not its siblings
+        ex.flush();
+      }
     } else {
-      walk(top, ex, 0);
+      out.readerInfo = std::string("whole page (") + WebReadability::reasonName(rd.reason) + ")";
+      lxb_dom_node_t* root = findTag(top, "main", 0);
+      if (!root) root = findTag(top, "article", 0);
+      if (root) {
+        ex.tag = "p";
+        walk(lxb_dom_node_first_child(root), ex, 0);  // only the main content area
+      } else {
+        walk(top, ex, 0);
+      }
     }
     ex.flush();
     {
@@ -1088,4 +1116,217 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
           (unsigned)out.imageList.size(), (unsigned)out.forms.size(), (unsigned)out.paragraphs,
           (unsigned)out.headings, out.title.c_str());
   return out.ok;
+}
+
+void WebPageProbe::setReaderMode(const bool on) { WebReadability::setEnabled(on); }
+bool WebPageProbe::readerMode() { return WebReadability::enabled(); }
+
+// ---- NavCache payload (inkbrowser fork) ----------------------------------------------------------------------
+// Layout: magic, version, strings and counters of WebPageStats, links, images, forms (decoded with
+// WebFormSet::get, packed again on restore), readable XHTML. Little-endian, this firmware only.
+namespace {
+constexpr uint8_t kCacheMagic = 0x57;  // 'W'
+constexpr uint8_t kCacheVersion = 1;   // bump on any layout change
+
+struct StrRef {
+  const char* p;
+  size_t n;
+};
+}  // namespace
+
+bool WebPageProbe::packForCache(const WebPageStats& s, const std::string& readable, NavCache::BlobWriter& w) {
+  const auto u = [&w](const size_t v) { w.u32(static_cast<uint32_t>(v)); };
+  w.u8(kCacheMagic);
+  w.u8(kCacheVersion);
+  w.str(s.title);
+  w.str(s.finalUrl);
+  w.str(s.readerInfo);
+  w.i32(s.httpStatus);
+  u(s.htmlBytes);
+  u(s.fetchMs);
+  u(s.parseMs);
+  u(s.extractMs);
+  u(s.domPeakBytes);
+  u(s.nodes);
+  u(s.elems);
+  u(s.paragraphs);
+  u(s.headings);
+  u(s.links);
+  u(s.textBytes);
+  u(s.linkList.size());
+  for (const auto& l : s.linkList) {
+    w.str(l.url);
+    w.str(l.text);
+  }
+  u(s.imageList.size());
+  for (const auto& im : s.imageList) {
+    w.str(im.url);
+    w.str(im.alt);
+  }
+  u(s.forms.size());
+  for (size_t i = 0; i < s.forms.size(); i++) {
+    WebForm f;
+    if (!s.forms.get(i, f)) return false;
+    if (f.hasPassword()) {  // login pages are never cached (session-bound, and the SD copy would outlive a logout)
+      f.wipe();
+      return false;
+    }
+    for (const auto& ff : f.fields) {  // CSRF tokens and the like must not be written to RAM/SD cache: refuse the page
+      if (ff.type == WebFieldType::Hidden && !ff.value.empty()) {
+        f.wipe();
+        return false;
+      }
+    }
+    w.str(f.action);
+    w.u8(f.post ? 1 : 0);
+    w.str(f.title);
+    u(f.fields.size());
+    for (const auto& ff : f.fields) {
+      w.u8(static_cast<uint8_t>(ff.type));
+      w.str(ff.name);
+      w.str(ff.label);
+      w.str(ff.value);
+      w.u8(ff.checked ? 1 : 0);
+      w.i32(ff.selected);
+      u(ff.maxLength);
+      u(ff.options.size());
+      for (const auto& o : ff.options) {
+        w.str(o.value);
+        w.str(o.label);
+      }
+    }
+  }
+  w.str(readable);
+  return w.ok();
+}
+
+bool WebPageProbe::unpackFromCache(const uint8_t* data, const size_t size, WebPageStats& out, std::string& readable) {
+  out = WebPageStats{};
+  readable.clear();
+  const auto fail = [&out, &readable]() {
+    out = WebPageStats{};
+    readable.clear();
+    return false;
+  };
+  if (!data || size < 2) return false;
+  NavCache::BlobReader r(data, size);
+  if (r.u8() != kCacheMagic || r.u8() != kCacheVersion) return false;
+  r.str(out.title);
+  r.str(out.finalUrl);
+  r.str(out.readerInfo);
+  out.httpStatus = r.i32();
+  out.htmlBytes = r.u32();
+  out.fetchMs = r.u32();
+  out.parseMs = r.u32();
+  out.extractMs = r.u32();
+  out.domPeakBytes = r.u32();
+  out.nodes = r.u32();
+  out.elems = r.u32();
+  out.paragraphs = r.u32();
+  out.headings = r.u32();
+  out.links = r.u32();
+  out.textBytes = r.u32();
+
+  // Links and images: views into the payload first, then one arena (PSRAM) like packArena().
+  std::vector<StrRef> refs;
+  size_t arenaBytes = 0;
+  const auto view = [&r, &refs, &arenaBytes]() {
+    StrRef v{"", 0};
+    r.strView(v.p, v.n);
+    arenaBytes += v.n + 1;
+    refs.push_back(v);
+  };
+  const uint32_t linkCount = r.u32();
+  if (!r.ok() || linkCount > MAX_LINKS) return fail();
+  refs.reserve(2u * linkCount);
+  for (uint32_t i = 0; i < linkCount; i++) {
+    view();
+    view();
+  }
+  const uint32_t imageCount = r.u32();
+  if (!r.ok() || imageCount > WebImageLogic::MAX_PAGE_IMAGES) return fail();
+  for (uint32_t i = 0; i < imageCount; i++) {
+    view();
+    view();
+  }
+  if (!r.ok()) return fail();
+  if (arenaBytes > 0) {
+    char* arena = static_cast<char*>(heap_caps_malloc(arenaBytes, MALLOC_CAP_SPIRAM));
+    if (!arena) arena = static_cast<char*>(heap_caps_malloc(arenaBytes, MALLOC_CAP_8BIT));
+    if (!arena) return fail();
+    out.linkArena.reset(arena, [](char* p) { heap_caps_free(p); });
+    char* p = arena;
+    std::vector<const char*> ptrs;
+    ptrs.reserve(refs.size());
+    for (const StrRef& v : refs) {
+      memcpy(p, v.p, v.n);
+      p[v.n] = 0;
+      ptrs.push_back(p);
+      p += v.n + 1;
+    }
+    out.linkList.reserve(linkCount);
+    for (uint32_t i = 0; i < linkCount; i++) {
+      WebLinkRef ref;
+      ref.url = ptrs[2 * i];
+      ref.text = ptrs[2 * i + 1];
+      out.linkList.push_back(ref);
+    }
+    out.imageList.reserve(imageCount);
+    for (uint32_t i = 0; i < imageCount; i++) {
+      WebImageRef ref;
+      ref.url = ptrs[2 * (linkCount + i)];
+      ref.alt = ptrs[2 * (linkCount + i) + 1];
+      out.imageList.push_back(ref);
+    }
+  }
+  refs.clear();
+  refs.shrink_to_fit();
+
+  const uint32_t formCount = r.u32();
+  if (!r.ok() || formCount > WebForm::MAX_FORMS) return fail();
+  {
+    std::vector<WebForm> forms;
+    forms.reserve(formCount);
+    for (uint32_t i = 0; i < formCount && r.ok(); i++) {
+      WebForm f;
+      r.str(f.action);
+      f.post = r.u8() != 0;
+      r.str(f.title);
+      const uint32_t fieldCount = r.u32();
+      if (!r.ok() || fieldCount > WebForm::MAX_FIELDS) return fail();
+      for (uint32_t k = 0; k < fieldCount && r.ok(); k++) {
+        WebFormField ff;
+        const uint8_t t = r.u8();
+        if (t > static_cast<uint8_t>(WebFieldType::Submit)) return fail();
+        ff.type = static_cast<WebFieldType>(t);
+        r.str(ff.name);
+        r.str(ff.label);
+        r.str(ff.value);
+        ff.checked = r.u8() != 0;
+        ff.selected = r.i32();
+        ff.maxLength = static_cast<uint16_t>(r.u32());
+        const uint32_t optionCount = r.u32();
+        if (!r.ok() || optionCount > WebForm::MAX_OPTIONS) return fail();
+        for (uint32_t o = 0; o < optionCount && r.ok(); o++) {
+          WebFormOption opt;
+          r.str(opt.value);
+          r.str(opt.label);
+          ff.options.push_back(std::move(opt));
+        }
+        f.fields.push_back(std::move(ff));
+      }
+      forms.push_back(std::move(f));
+    }
+    if (!r.ok()) return fail();
+    out.forms = WebFormSet::pack(forms);
+  }
+  r.str(readable);
+  if (!r.ok() || !r.atEnd()) return fail();
+  out.readableBytes = readable.size();
+  out.internalFreeBefore = out.internalMinDuring = out.internalFreeAfter =
+      heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  out.internalMaxBlockAfter = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  out.fromCache = true;
+  out.ok = true;
+  return true;
 }

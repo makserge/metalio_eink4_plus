@@ -9,6 +9,8 @@
 
 #include <algorithm>
 
+#include "activities/reader/ProgressFile.h"
+
 namespace {
 uint32_t readLe32(const uint8_t* p) {
   return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
@@ -24,6 +26,7 @@ int loadBookProgress(const std::string& path) {
       LOG_ERR("HOME", "OOM: progress metadata");
       return -1;
     }
+    ProgressFile::recover(epub->getCachePath());
     HalFile file;
     if (!Storage.openFileForRead("HOME", epub->getCachePath() + "/progress.bin", file)) return -1;
     const int size = file.read(data, sizeof(data));
@@ -45,6 +48,7 @@ int loadBookProgress(const std::string& path) {
       LOG_ERR("HOME", "OOM: XTC progress metadata");
       return -1;
     }
+    ProgressFile::recover(xtc->getCachePath());
     HalFile file;
     if (!Storage.openFileForRead("HOME", xtc->getCachePath() + "/progress.bin", file) || file.read(data, 4) != 4)
       return -1;

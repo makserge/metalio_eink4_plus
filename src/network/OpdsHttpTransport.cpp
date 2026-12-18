@@ -17,7 +17,10 @@ fo::HttpResult OpdsHttpTransport::get(const std::string& url, const fo::HttpAuth
   if (accept) options.accept = accept;
   if (acceptLanguage) options.acceptLanguage = acceptLanguage;
   options.captureErrorBody = captureErrorBody;
-  options.timeoutMs = 15000;  // inkbrowser fork: the feed fetch is retried by the activity
+  // inkbrowser fork: the feed fetch is retried by the activity. 6 s (was 15 s): a server that accepts the
+  // connection but never answers froze the UI for 15 s, while the retry usually answers in well under 1 s.
+  // Also the idle limit between body chunks; slowest good first reply seen so far was 3.2 s.
+  options.timeoutMs = 6000;
 
   options.statusOut = &result.status;
   if (captureErrorBody) options.wwwAuthenticateOut = &result.wwwAuthenticate;

@@ -4,6 +4,8 @@
 #include <OpdsEntry.h>
 #include <OpdsPublicationDoc.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +26,8 @@ class OpdsBookBrowserActivity final : public CatalogActivity {
 
   void onEnter() override;
   void onExit() override;
+  // inkbrowser fork: repaints the list when the cover cache has stored new covers.
+  void loop() override;
 
  private:
   // Subclass actions after the base's ACTION_SEARCH/ACTION_CANCEL.
@@ -35,6 +39,27 @@ class OpdsBookBrowserActivity final : public CatalogActivity {
   // a ListItem vector per render.
   std::vector<freeink::ui::ListItem> rowItems;
   void rebuildRowItems();
+  // inkbrowser fork (CoverCache): per row (parallel to rowItems) the resolved cover URL ("" = none) and
+  // the 1-bit icon buffer from CoverCache::readBw1 (PSRAM, nullptr = not loaded yet). Changed only on the
+  // activity thread, under the RenderLock (the render task reads them).
+  std::vector<std::string> coverUrls;
+  std::vector<uint8_t*> coverBufs;
+  uint32_t coverGenSeen = 0;          // CoverCache::generation() the icons were last refreshed at
+  unsigned long coverRefreshMs = 0;   // millis() of the last refresh repaint (throttle ~1 s)
+  int coverVisibleTop = -1;           // render task: viewport last sent to CoverCache::setVisible
+  int coverVisibleRows = -1;
+  void freeCoverIcons();
+  bool refreshCoverIcons();
+  void requestCovers();
+  void updateCoverAuth();
+  // inkbrowser fork (NavCache): feed cache key (URL + account), restore/store of the parsed feed.
+  bool bypassFeedCache = false;  // set by Retry: the next fetchFeed() goes to the network
+  std::string feedCacheKey(const std::string& url) const;
+  bool applyCachedFeed(const uint8_t* data, size_t size, int selected);
+  void storeFeedInCache(const std::string& key);
+  void rememberFeedView();
+  void retryBrowse() override;
+  void removeDetailCoverTemp();
   std::vector<std::string> navigationHistory;
   std::string currentPath;
   // The active search query. While browsing its results the header shows it

@@ -22,6 +22,8 @@
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "network/HttpDownloader.h"
+#include "network/NavCache.h"
+#include "network/NavCacheBlob.h"
 
 namespace fui = freeink::ui;
 
@@ -43,6 +45,7 @@ static int openWebPages = 0;
 bool WebBrowserActivity::keepWifi = false;
 
 void WebBrowserActivity::onExit() {
+  saveViewState();  // the viewer page of this page survives in NavCache (L1, and SD when it is evicted)
   if (--openWebPages > 0 || keepWifi) {
     Activity::onExit();
     return;
@@ -104,6 +107,8 @@ void WebBrowserActivity::buildStatRows() {
   addRow("Nodes / elements", num(stats.nodes) + " / " + num(stats.elems));
   addRow("Paragraphs / headings", num(stats.paragraphs) + " / " + num(stats.headings));
   addRow("Readable text", num(stats.readableBytes) + " B");
+  addRow("Reader mode", stats.readerInfo.empty() ? std::string("-") : stats.readerInfo);
+  if (stats.fromCache) addRow("Loaded from", "cache (no fetch)");
   addRow("Internal free before", num(stats.internalFreeBefore / 1024) + " KB");
   addRow("Internal free after", num(stats.internalFreeAfter / 1024) + " KB");
   addRow("Largest block after", num(stats.internalMaxBlockAfter / 1024) + " KB");
@@ -120,6 +125,7 @@ void WebBrowserActivity::buildLinkRows() {
   addRow(">> Read later", "saved pages, fetch for offline");
   addRow(">> Add to read later", readLaterNote.empty() ? "this page (hold a link: that link)" : readLaterNote);
   addRow(">> Proxy", WebProxy::configured() ? WebProxy::address() : std::string("off"));  // row 6
+  addRow(">> Reload", "fetch this page again (skip the cache)");                            // row 7
   for (size_t i = 0; i < stats.forms.size(); i++) {  // after the kMenuRows menu rows: forms, then links, then images
     addRow(">> Form " + std::to_string(i + 1), stats.forms.summary(i));
   }
@@ -147,6 +153,36 @@ void WebBrowserActivity::startBrowse() {
   readable.clear();
   linksMode = false;
   cancelled = false;
+  cacheKey.clear();
+  viewerPage = 0;
+
+  // NavCache: only plain GETs of http(s) pages. A fresh entry replaces the fetch; a stale one is kept as the
+  // fallback when the network fails. A POST is never answered from (or stored in) the cache.
+  const bool isPost = request && request->method != "GET";
+  const bool cacheable = !isPost && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0);
+  NavCache::Entry staleEntry;
+  const bool useCache = !bypassCache;  // "Reload" row: fetch again, never answered from the cache
+  bypassCache = false;
+  if (cacheable && !useCache && NavCache::init()) {
+    NavCache::invalidate(NavCache::Ns::Web, url.c_str());  // the fresh copy is stored after the load
+  }
+  if (cacheable && useCache && NavCache::init()) {  // init() is idempotent; the first caller's Config wins
+    NavCache::Entry hit;
+    if (NavCache::get(NavCache::Ns::Web, url.c_str(), hit) != NavCache::Source::Miss) {
+      if (!hit.stale && restoreFromCache(hit.payload(), hit.payloadSize(), hit.view.page)) {
+        LOG_INF("WEB", "from cache: %s (%u B, page %d)", url.c_str(), (unsigned)hit.payloadSize(), viewerPage);
+        hit.reset();
+        WebBookmarks::recordVisit(stats.title.empty() ? url : stats.title, url);
+        buildStatRows();
+        state = State::BROWSING;
+        autoOpenViewer = !readable.empty();
+        requestUpdate();
+        return;
+      }
+      staleEntry = std::move(hit);
+    }
+  }
+
   beginLoading();
   statusMessage = std::string(tr(STR_LOADING)) + " (Back = cancel)";
   requestUpdate(true);
@@ -186,7 +222,6 @@ void WebBrowserActivity::startBrowse() {
   }
   bool ok = WebPageProbe::run(url, stats, &readable, shouldAbort, request.get());
   // A POST is never repeated automatically (a retry could order or post twice); the person can submit again.
-  const bool isPost = request && request->method != "GET";
   // The network is often not usable for 20-30 s after a Wi-Fi join (every connect times out), so keep
   // trying for up to 40 s (each attempt takes 7-15 s) instead of showing an error after 15 s.
   const uint32_t retryStart = millis();
@@ -201,15 +236,76 @@ void WebBrowserActivity::startBrowse() {
     finish();
     return;
   }
+  bool fromStale = false;
+  if (!ok && staleEntry.payloadSize() > 0) {  // offline or server down: an older copy beats an error screen
+    const std::string error = stats.error;
+    readable.clear();
+    if (restoreFromCache(staleEntry.payload(), staleEntry.payloadSize(), staleEntry.view.page)) {
+      LOG_INF("WEB", "fetch failed (%s): showing the cached copy of %s", error.c_str(), url.c_str());
+      ok = fromStale = true;
+    } else {
+      stats.error = error;
+    }
+  }
+  staleEntry.reset();
   if (!ok) {
     fail(StrId::STR_ERROR_MSG, stats.error);
     return;
   }
-  if (!isPost) WebBookmarks::recordVisit(stats.title.empty() ? url : stats.title, url);  // history: GET loads only
+  if (isPost) {
+    // A form was sent (maybe a login or logout): cached pages may show the old session now. Drop them all.
+    if (NavCache::enabled()) NavCache::clearNamespace(NavCache::Ns::Web);
+  } else {
+    WebBookmarks::recordVisit(stats.title.empty() ? url : stats.title, url);  // history: GET loads only
+    if (cacheable && !fromStale) storeInCache();
+  }
   buildStatRows();
   state = State::BROWSING;
   autoOpenViewer = !readable.empty();  // opened from loop(): pushing a screen inside onEnter() is not safe
   requestUpdate();
+}
+
+bool WebBrowserActivity::restoreFromCache(const uint8_t* payload, const size_t size, const int page) {
+  if (!WebPageProbe::unpackFromCache(payload, size, stats, readable)) {
+    LOG_ERR("WEB", "cache entry of %s unreadable: dropped", url.c_str());
+    NavCache::invalidate(NavCache::Ns::Web, url.c_str());
+    return false;
+  }
+  cacheKey = url;
+  viewerPage = page > 0 ? page : 0;
+  return true;
+}
+
+// After a successful GET: never for failed loads, error statuses, pages that set a cookie (session-bound,
+// e.g. right after a login) or pages with a password form (packForCache refuses those).
+void WebBrowserActivity::storeInCache() {
+  if (!NavCache::enabled()) return;
+  if (!stats.ok || stats.httpStatus < 200 || stats.httpStatus >= 300 || stats.setCookie) {
+    LOG_DBG("WEB", "not cached: ok=%d http %d cookie=%d", (int)stats.ok, stats.httpStatus, (int)stats.setCookie);
+    NavCache::invalidate(NavCache::Ns::Web, url.c_str());  // an older copy is not the current page any more
+    return;
+  }
+  NavCache::BlobWriter w;
+  if (!WebPageProbe::packForCache(stats, readable, w)) {
+    LOG_DBG("WEB", "not cached: password form or no PSRAM");
+    NavCache::invalidate(NavCache::Ns::Web, url.c_str());
+    return;
+  }
+  NavCache::ViewState view;
+  view.page = viewerPage;
+  NavCache::PutInfo info;
+  info.ttlSec = kCacheTtlSec;  // the HTTP layer exposes no ETag / Last-Modified: no validators
+  if (NavCache::put(NavCache::Ns::Web, url.c_str(), w.data(), w.size(), view, info)) {
+    cacheKey = url;
+    LOG_INF("WEB", "cached %s: %u B", url.c_str(), (unsigned)w.size());
+  }
+}
+
+void WebBrowserActivity::saveViewState() {
+  if (cacheKey.empty() || !NavCache::enabled()) return;
+  NavCache::ViewState view;
+  view.page = viewerPage;
+  NavCache::updateView(NavCache::Ns::Web, cacheKey.c_str(), view);
 }
 
 void WebBrowserActivity::showTextAgain() {
@@ -259,6 +355,7 @@ void WebBrowserActivity::openPage(const std::string& address, std::shared_ptr<We
     return;
   }
   LOG_INF("WEB", "open link: %s", address.c_str());  // a POST body is never logged
+  saveViewState();
   releaseRows();
   startActivityForResult(std::move(next), [this](const ActivityResult&) { showTextAgain(); });
 }
@@ -440,6 +537,13 @@ void WebBrowserActivity::activateIndex(const int index) {
     } else if (index == 6) {
       editProxy();
       return;
+    } else if (index == 7) {
+      // Reload: same address, network only. A POST result is never sent again automatically.
+      if (request && request->method != "GET") return;
+      bypassCache = true;
+      rowsReleased = false;
+      startBrowse();
+      return;
     } else {
       const size_t pos = static_cast<size_t>(index - kMenuRows);  // after the menu rows: forms, links, images
       const size_t formCount = stats.forms.size();
@@ -474,9 +578,12 @@ void WebBrowserActivity::activateIndex(const int index) {
       return n >= 1 && static_cast<size_t>(n) <= stats.linkList.size() ? stats.linkList[n - 1].text : "";
     });
     viewer->setAddressAction([this] { tappedLink = -1; });
+    viewer->setInitialPage(viewerPage);  // back on the page the text was left at (also after a cache restore)
+    viewer->setPageObserver([this](const int page) { viewerPage = page; });
     tappedLink = 0;
     releaseRows();
     startActivityForResult(std::move(viewer), [this](const ActivityResult&) {
+      saveViewState();
       if (tappedLink < 0) {  // header tapped: go straight to the address keyboard
         tappedLink = 0;
         nav.reset();

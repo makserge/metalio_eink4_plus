@@ -298,4 +298,27 @@ Want to build your own device? Be sure to check out the [Silkscreen](https://sil
 
 ---
 
+## Credits (inkbrowser fork for the Metalio E-Ink 4 Plus)
+
+This fork adds a web browser, a reader API, an optional proxy client, FB2 books and OPDS fixes on top of other people's work. Thank you to:
+
+**Code used in this build**
+
+- [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) (MIT) — the firmware this fork is built on, incl. the OPDS client and the file-transfer web server.
+- [Metalio E-Ink 4 Plus support, PR #4277](https://github.com/crosspoint-reader/crosspoint-reader/pull/4277) — the ESP32-S31 / Metalio board port this branch started from.
+- [FreeInk SDK](https://github.com/Free-Ink/freeink-sdk) (MIT) — hardware abstraction, display, touch and keyboard UI (`freeink-sdk/`). Our small local change: a touch-down hook.
+- [Lexbor](https://github.com/lexbor/lexbor) (Apache-2.0) — HTML parser used by the web browser (`lib/lexbor/`, see its `LICENSE-lexbor` and `NOTICE-lexbor`).
+- [ArduinoJson](https://arduinojson.org) (MIT) — JSON for the reader API and the proxy client.
+
+**Reviewed for ideas (no code copied so far; this list will name any code that is ported)**
+
+- [CrossInk](https://github.com/uxjulia/CrossInk), [CrossDink](https://github.com/prokrypt/CrossDink), [YACP](https://github.com/Sichroteph/YACP) — other CrossPoint forks (all MIT).
+- Metalio forks and SDK forks: [crossink-xray](https://github.com/glaucon1984/crossink-xray), [OrbitInk](https://github.com/Springwip/OrbitInk), [freeink-sdk (SpeedInk branches)](https://github.com/gregbarbosa/freeink-sdk), [metalio-crosspoint-public](https://github.com/bartiprime/metalio-crosspoint-public).
+
+**Services used by default:** [Hacker News](https://news.ycombinator.com) as the start page and [Project Gutenberg](https://www.gutenberg.org) as an example OPDS catalog.
+
+Licences stay with their authors; see `LICENSE` and `licenses/`.
+
+---
+
 CrossPoint Reader is **not affiliated with Xteink or any device manufacturer**.

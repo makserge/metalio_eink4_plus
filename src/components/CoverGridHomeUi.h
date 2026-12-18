@@ -63,5 +63,6 @@ class CoverGridHomeUi final : public UiAppHost {
   freeink::ui::CoverGridProps grid;
   freeink::ui::Rect gridBounds{};
   freeink::ui::TabBarProps tabs;
-  std::array<freeink::ui::TabItem, 5> tabItems;
+  // Files, Library, slot (Plugins/OPDS), Web browser, News, Transfer, Settings.
+  std::array<freeink::ui::TabItem, 7> tabItems;
 };

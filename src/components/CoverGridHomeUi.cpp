@@ -16,6 +16,7 @@
 #include "icons/library.h"
 #include "icons/settings2.h"
 #include "icons/transfer.h"
+#include "icons/wifi.h"
 #include "util/BookProgress.h"
 
 namespace fui = freeink::ui;
@@ -288,9 +289,15 @@ void CoverGridHomeUi::drawGrid(UiScreen& screen) {
 }
 
 void CoverGridHomeUi::drawTabs(UiScreen& screen, fui::Rect rect) {
-  static constexpr const uint8_t* ICONS[] = {FolderIcon, LibraryIcon, BlocksIcon, TransferIcon, Settings2Icon};
+  // inkbrowser fork: the web browser tab (index 3) always follows the slot tab (index 2),
+  // then News (index 4); the
+  // order must match HomeActivity::indexToMenuItem().
+  static constexpr const uint8_t* ICONS[] = {FolderIcon, LibraryIcon,  BlocksIcon,   WifiIcon,
+                                             BookIcon,   TransferIcon, Settings2Icon};
+  static constexpr int TAB_KINDS = static_cast<int>(sizeof(ICONS) / sizeof(ICONS[0]));
+  static_assert(TAB_KINDS <= std::tuple_size<decltype(tabItems)>::value, "tabItems too small");
   int count = 0;
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < TAB_KINDS; ++i) {
     if (i == 2 && slotTab == SlotTab::NONE) continue;
     auto& tab = tabItems[count];
     tab.value = books->size() + count;
