@@ -18,6 +18,10 @@
 #include <cmath>
 #include <cstring>
 
+#if FREEINK_DEVICE_EEGO_A4
+static bool eegoUsesSdSwitch() { return BoardConfig::isEegoA4() && BoardConfig::ACTIVE.sd.powerEnable >= 0; }
+#endif
+
 #if FREEINK_BATTERY_I2C_GAUGE
 #include <Wire.h>
 #if FREEINK_DEVICE_WS397
@@ -40,10 +44,17 @@ constexpr uint8_t CX25601N_REG_FAULT = 0x1F;       // bit 7 set while VBUS is ab
 // Awinic AW32001 (some retail Picco units, in place of the SGM41562 at 0x03).
 // Datasheet AW32001A V1.0: 7-bit address 0x49; REG0A chip ID (reset value 0x49);
 // REG08 system status with CHG_STAT [4:3] and PG_STAT bit 1, the same layout the
-// SGM41562 decode reads. Only REG08 is read; nothing is written to this part.
+// SGM41562 decode reads. configureCharger() writes only the two bits below.
 constexpr uint8_t AW32001_ADDR = 0x49;
 constexpr uint8_t AW32001_REG_CHIP_ID = 0x0A;
 constexpr uint8_t AW32001_CHIP_ID = 0x49;
+// REG01 bit 3 = CEB: 1 = charge disabled, its power-on default. REG05 [6:5] =
+// watchdog, 160 s by default; when it expires "most registers return to the
+// default value", CEB included, while REG05 itself keeps its setting.
+constexpr uint8_t AW32001_REG_POWER_ON = 0x01;
+constexpr uint8_t AW32001_CEB = 0x08;
+constexpr uint8_t AW32001_REG_TIMER = 0x05;
+constexpr uint8_t AW32001_WATCHDOG = 0x60;
 
 // The gauge's I2C controller (Wire or Wire1) per BoardConfig. On single-bus SoCs
 // (ESP32-C3, SOC_I2C_NUM == 1) Wire1 doesn't exist, so always use Wire there.
@@ -397,8 +408,8 @@ bool cw2017EnsureProfile(const uint8_t addr) {
 // --- CW2015 (CellWise) fuel gauge -------------------------------------------
 // Sequence and conversions recovered from the EEGO A4 stock firmware (V1.0.3,
 // functions FUN_420a461c / FUN_420a620c / FUN_420a4908 / FUN_420a4a58) via Ghidra.
-// Stock probes the gauge once at boot and uses its battery ADC pin when the gauge
-// does not answer; BatteryMonitor does the same (see gaugeActive()).
+// V1.0.3 uses its battery ADC pin when the gauge is absent. The switched
+// V1.1.7 profile keeps GPIO6 low and cannot use that fallback.
 constexpr uint8_t CW2015_REG_VCELL_H = 0x02;  // 14-bit VCELL, 305 uV/LSB, big-endian over 0x02/0x03
 constexpr uint8_t CW2015_REG_CONFIG = 0x08;   // bit 1 = UFG, the profile update flag
 constexpr uint8_t CW2015_REG_MODE = 0x0A;     // [7:6] = 11 sleep, [3:0] = 1111 power-on reset
@@ -456,6 +467,9 @@ void cw2015Start(const uint8_t addr) {
 }
 
 struct Cw2015State {
+#if FREEINK_DEVICE_EEGO_A4
+  unsigned long lastProbe = 0;
+#endif
   bool probed = false;
   bool present = false;
 };
@@ -478,13 +492,20 @@ bool cw2015Read(uint16_t& millivolts, uint16_t& percent) {
   return true;
 }
 
-// Whether the profile's gauge is the battery source. A CW2015 is probed once and,
-// when it answers, set up; when it does not, the board's ADC pin is used instead.
+// Legacy boards probe once. Switched A4 boards require the gauge even after a missed probe.
 bool gaugeActive() {
   const auto& g = BoardConfig::ACTIVE.batteryGauge;
   if (g.gaugeAddr == 0) return false;
   if (g.gaugeType != BoardConfig::GaugeType::Cw2015) return true;
+#if FREEINK_DEVICE_EEGO_A4
+  if (!cw2015State.present && eegoUsesSdSwitch() && millis() - cw2015State.lastProbe >= 5000) {
+    cw2015State.probed = false;
+  }
+#endif
   if (!cw2015State.probed) {
+#if FREEINK_DEVICE_EEGO_A4
+    cw2015State.lastProbe = millis();
+#endif
     cw2015State.probed = true;
     cw2015State.present = i2cAcks(g.gaugeAddr);
     if (cw2015State.present) cw2015Start(g.gaugeAddr);
@@ -740,6 +761,10 @@ BatteryMonitor::BatteryMonitor(int8_t adcPin, float dividerMultiplier, int8_t ch
 }
 
 bool BatteryMonitor::hasAdcBackend() const {
+#if FREEINK_DEVICE_EEGO_A4
+  // With GPIO6 powering the SD card, the legacy ADC divider is unavailable.
+  if (eegoUsesSdSwitch()) return false;
+#endif
   return _adcPin >= 0;
 }
 
@@ -820,9 +845,25 @@ bool BatteryMonitor::enterShipMode() {
 
 bool BatteryMonitor::configureCharger() {
 #if FREEINK_BATTERY_I2C_GAUGE
-  // SGM41562 only: the stock steps are its register values, not the AW32001's,
-  // so an AW32001 keeps its own power-on charge settings.
   const auto& c = activeCharger();
+  if (c.addr != 0 && c.type == BoardConfig::ChargerType::Aw32001) {
+    // The AW32001 powers up with charging disabled (CEB = 1) and a 160 s
+    // watchdog that would put CEB back, so turn the watchdog off first and
+    // then enable charging. Its charge voltage (4.2 V) and current (128 mA)
+    // power-on defaults are kept: the SGM41562 steps below don't fit its map.
+    uint8_t timer = 0, power = 0;
+    if (!readReg8(c.addr, AW32001_REG_TIMER, timer)) return false;
+    if ((timer & AW32001_WATCHDOG) != 0 &&
+        !writeReg8(c.addr, AW32001_REG_TIMER, static_cast<uint8_t>(timer & ~AW32001_WATCHDOG))) {
+      return false;
+    }
+    if (!readReg8(c.addr, AW32001_REG_POWER_ON, power)) return false;
+    if ((power & AW32001_CEB) != 0 &&
+        !writeReg8(c.addr, AW32001_REG_POWER_ON, static_cast<uint8_t>(power & ~AW32001_CEB))) {
+      return false;
+    }
+    return true;
+  }
   if (c.addr == 0 || c.type != BoardConfig::ChargerType::Sgm41562) return false;
   uint8_t gate = 0xFF;
   if (!readReg8(c.addr, 0x0B, gate) || gate != 0) return false;
