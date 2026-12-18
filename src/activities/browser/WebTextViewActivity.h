@@ -44,6 +44,8 @@ class WebTextViewActivity final : public Activity {
   // Runs with the new page index (from 0) after every page turn; the web browser keeps it for NavCache.
   void setPageObserver(std::function<void(int)> observer) { pageObserver = std::move(observer); }
   int pageIndex() const { return currentPage; }
+  // Optional picture (cached BMP path) drawn centered above the text of page 1. Set before the viewer starts.
+  void setHeaderImage(std::string bmpPath) { headerImagePath = std::move(bmpPath); }
 
   void onEnter() override;
   void loop() override;
@@ -65,6 +67,10 @@ class WebTextViewActivity final : public Activity {
     return face == WebText::FACE_BODY ? EpdFontFamily::REGULAR : EpdFontFamily::BOLD;
   }
   void drawBody(const BodyArea& body) const;
+
+  std::string headerImagePath;  // empty = no picture
+  int headerW = 0, headerH = 0;  // drawn size of the picture (0 = none); page 1's text starts headerH + margin lower
+  int firstPageOffset() const { return headerH > 0 ? headerH + 8 : 0; }
 
   std::string title;
   std::string text;  // readable XHTML; never copied

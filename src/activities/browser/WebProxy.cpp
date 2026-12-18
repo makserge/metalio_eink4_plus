@@ -85,7 +85,17 @@ bool probe() {
       },
       opt);
   const bool healthy = ok && status == 200 && body.find("inkproxy") != std::string::npos;
-  if (healthy && body.find("\"auth_required\": true") != std::string::npos && g_token.empty())
+  bool needsToken = false;
+  if (healthy) {
+    // Accept compact ("auth_required":true) and spaced ("auth_required": true) JSON.
+    size_t k = body.find("\"auth_required\"");
+    if (k != std::string::npos) {
+      k += 15;
+      while (k < body.size() && (body[k] == ' ' || body[k] == ':')) k++;
+      needsToken = body.compare(k, 4, "true") == 0;
+    }
+  }
+  if (needsToken && g_token.empty())
     LOG_ERR("WEB", "proxy needs a token (second line of %s)", CONFIG_PATH);
   LOG_INF("WEB", "proxy health %s: %s status %d in %lu ms", baseUrl().c_str(), healthy ? "up" : "DOWN", status,
           (unsigned long)(millis() - t0));

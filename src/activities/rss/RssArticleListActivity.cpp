@@ -310,6 +310,12 @@ void RssArticleListActivity::openArticle(const size_t i) {
     requestUpdate();
     return;
   }
+  if (cacheOpen && !a.image.empty()) {  // cached thumbnail of this article (lookup: index only, no SD access)
+    std::string imgPath;
+    if (CoverCache::lookup(std::string(a.image.c_str()), rss::THUMB_W, rss::THUMB_H, imgPath)) {
+      viewer->setHeaderImage(std::move(imgPath));
+    }
+  }
   releaseRows();
   startActivityForResult(std::move(viewer), [this](const ActivityResult&) {
     buildRows();

@@ -830,7 +830,7 @@ static uint32_t wifiGotIpMs = 0;
 static void formatWifiDiag(char* out, size_t n) {
   wifi_ps_type_t ps = WIFI_PS_NONE;
   uint8_t proto = 0;
-  wifi_bandwidth_t bw = WIFI_BW_HT20;
+  wifi_bandwidth_t bw = WIFI_BW20;
   int8_t txp = 0;
   const esp_err_t eps = esp_wifi_get_ps(&ps);
   const esp_err_t epr = esp_wifi_get_protocol(WIFI_IF_STA, &proto);

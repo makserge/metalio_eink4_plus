@@ -1,7 +1,9 @@
 #include "WebTextViewActivity.h"
 
 #include <FontCacheManager.h>
+#include <Bitmap.h>
 #include <GfxRenderer.h>
+#include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
 
@@ -53,6 +55,27 @@ void WebTextViewActivity::onEnter() {
   starts.push_back(WebText::Pos{});
   lines.reserve(48);
   fontScratch.reserve(SD_FONT_CHUNK + 1);
+  headerW = headerH = 0;
+  if (!headerImagePath.empty()) {  // read the BMP header only; the pixels are drawn in render()
+    HalFile f;
+    if (Storage.openFileForRead("WTV", headerImagePath, f)) {
+      Bitmap bmp(f);
+      if (bmp.parseHeaders() == BmpReaderError::Ok) {
+        int w = renderer.bitmapWidth(bmp);
+        int h = renderer.bitmapHeight(bmp);
+        if (w > area.width || h > area.height / 3) {  // never take more than a third of the page
+          const float s = std::min(static_cast<float>(area.width) / w, static_cast<float>(area.height / 3) / h);
+          w = std::max(1, static_cast<int>(w * s));
+          h = std::max(1, static_cast<int>(h * s));
+        }
+        if (w > 0 && h > 0) {
+          headerW = w;
+          headerH = h;
+        }
+      }
+      f.close();
+    }
+  }
   layoutFailed = area.width <= 0 || area.height <= 0;
   if (layoutFailed) LOG_ERR("WTV", "Invalid viewport %dx%d", area.width, area.height);
   requestUpdate();
@@ -101,7 +124,8 @@ bool WebTextViewActivity::layoutAt(const size_t index) {
   RendererMetrics metrics(*this);
   WebText::Pos next;
   const bool reachedEnd =
-      WebText::layoutPage(text.c_str(), text.size(), starts[index], metrics, area.width, area.height, lines, next);
+      WebText::layoutPage(text.c_str(), text.size(), starts[index], metrics, area.width,
+                          index == 0 ? area.height - firstPageOffset() : area.height, lines, next);
   if (index + 1 == starts.size() && !ended) {
     if (reachedEnd) {
       ended = true;
@@ -286,7 +310,12 @@ void WebTextViewActivity::render(RenderLock&&) {
   }
   const size_t index = std::min<size_t>(static_cast<size_t>(page), starts.size() - 1);
   layoutAt(index);
-  collectLinkHits(area);
+  BodyArea textArea = area;  // page 1 with a picture: text starts below it
+  if (index == 0 && headerH > 0) {
+    textArea.y += firstPageOffset();
+    textArea.height -= firstPageOffset();
+  }
+  collectLinkHits(textArea);
   renderer.clearScreen();
 
   const auto& metrics = UITheme::getInstance().getMetrics();
@@ -308,15 +337,26 @@ void WebTextViewActivity::render(RenderLock&&) {
   GUI.drawHeader(renderer, Rect{contentX, contentY + metrics.topPadding, contentWidth, metrics.headerHeight},
                  title.c_str(), counter[0] ? counter : nullptr);
 
+  if (index == 0 && headerH > 0) {  // picture, centered at the top of page 1 (1-bit part of the cached BMP)
+    HalFile f;
+    if (Storage.openFileForRead("WTV", headerImagePath, f)) {
+      Bitmap bmp(f);
+      if (bmp.parseHeaders() == BmpReaderError::Ok) {
+        renderer.drawBitmap(bmp, area.x + (area.width - headerW) / 2, area.y, headerW, headerH, 0, 0);
+      }
+      f.close();
+    }
+  }
+
   // Two-pass draw inside a prewarm scope (same as the dictionary viewer / reader) so SD font glyphs load in one batch.
   auto* fcm = renderer.getFontCacheManager();
   if (fcm) {
     auto scope = fcm->createPrewarmScope();
-    drawBody(area);  // scan pass
+    drawBody(textArea);  // scan pass
     scope.endScanAndPrewarm();
-    drawBody(area);
+    drawBody(textArea);
   } else {
-    drawBody(area);
+    drawBody(textArea);
   }
 
   for (const auto& h : linkHits) renderer.drawLine(h.ux0, h.uy, h.ux1, h.uy, true);  // underline the links
