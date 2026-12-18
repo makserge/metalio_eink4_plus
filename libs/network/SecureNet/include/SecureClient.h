@@ -93,7 +93,9 @@ class SecureClient : public Client {
   static bool tls13Available();
 
  private:
-  int connectWithMethod(const char* host, uint16_t port, void* method, const char* label);
+  // restrictCurves: offer only X25519 + secp256r1 (fast single-precision/fixed-width paths); false = wolfSSL default list.
+  int connectWithMethod(const char* host, uint16_t port, void* method, const char* label, bool restrictCurves = true);
+  bool _protoFail = false;  // last connectWithMethod() failed with a handshake/alert/protocol error (not IO/abort/timeout/OOM)
 
   // Polls _shouldAbort and latches _aborted so callers can tell a cancel from
   // a failure after connect() returns 0.

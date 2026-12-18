@@ -94,6 +94,9 @@ class SecureHttpClient {
     _insecure = false;
   }
   void setTimeout(uint32_t ms) { _timeoutMs = ms; }
+  // Max wait for the status line on a fresh https connection (GET/HEAD only)
+  // before retrying once on a new connection. 0 disables.
+  void setFirstByteRetryMs(uint32_t ms) { _firstByteRetryMs = ms; }
   // Progress reporting for response bodies (download meters). Called after
   // each delivered chunk with the running byte count; never called for
   // drained redirect bodies. Returning false aborts the transfer (reported
@@ -267,15 +270,35 @@ class SecureHttpClient {
       NETDIAG("request sent +%lu ms\n", millis() - tReq0);
       if (_reserveFullRecord && _connHttps) _secure.reserveFullRecord();
 
+      // First-byte deadline for a FRESH https connection (attempt 0 only): right
+      // after a Wi-Fi join the server's first segments can be lost, and the
+      // answer then never comes (15-60 s) although a new connection answers in
+      // ms. Idempotent requests without a body (GET/HEAD, no reader/payload)
+      // wait only _firstByteRetryMs for the status line, then retry once on a
+      // new connection (the retry uses the normal _timeoutMs). Nothing reaches
+      // the body sink/progress/callbacks before the status line, so a retry
+      // cannot double-deliver data. Servers whose first byte legitimately takes
+      // longer than the limit get the request sent twice.
+      const bool firstByteLimited = !reusing && attempt == 0 && _connHttps && _firstByteRetryMs > 0 &&
+                                    _firstByteRetryMs < _timeoutMs && !reader && payloadLen == 0 &&
+                                    (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0);
       const unsigned long headerDeadline = millis() + _timeoutMs;
+      const unsigned long statusDeadline = firstByteLimited ? millis() + _firstByteRetryMs : headerDeadline;
       std::string line;
       size_t headerBytes = 0;
       bool skipped = false;
-      if (!readHeaderLine(*_conn, line, headerDeadline, headerBytes, skipped, false, shouldAbort)) {
+      if (!readHeaderLine(*_conn, line, statusDeadline, headerBytes, skipped, false, shouldAbort)) {
         NETDIAG("NO status line after %lu ms (connected %d, avail %d, rssi %d)\n", millis() - tReq0,
                 (int)_conn->connected(), (int)_conn->available(), netDiagRssi());
+        // Only a pure timeout with zero bytes received counts as "no first byte"
+        // (not a peer close, not an abort, never after any response bytes).
+        const bool noFirstByte = firstByteLimited && !_aborted && headerBytes == 0 && line.empty() &&
+                                 static_cast<int32_t>(millis() - statusDeadline) >= 0;
+        if (noFirstByte) {
+          NETDIAG("no first byte in %lu ms on a fresh connection, retrying\n", millis() - tReq0);
+        }
         closeConnection();
-        if (reusing && attempt == 0 && !_aborted) continue;
+        if ((reusing || noFirstByte) && attempt == 0 && !_aborted) continue;
         return -1;
       }
       // "HTTP/1.1 200 OK" — the status code starts at offset 9.
@@ -821,6 +844,7 @@ class SecureHttpClient {
   bool _callbackAborted = false;
   bool _aborted = false;
   uint32_t _timeoutMs = 15000;
+  uint32_t _firstByteRetryMs = 5000;
   std::vector<std::string> _headers;
 };
 

@@ -72,7 +72,9 @@ bool isWantIo(const int err) {
 }
 }  // namespace
 
-int SecureClient::connectWithMethod(const char* host, uint16_t port, void* method, const char* label) {
+int SecureClient::connectWithMethod(const char* host, uint16_t port, void* method, const char* label,
+                                    bool restrictCurves) {
+  _protoFail = false;
 #if defined(FREEINK_WOLFSSL_DEBUG)
   // Routes wolfSSL's internal trace through wolfSSL_Arduino_Serial_Print (the
   // application provides that hook). Shows exactly where a handshake stalls.
@@ -149,6 +151,15 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   // with a HelloRetryRequest and wolfSSL falls back to its group list.
   wolfSSL_UseKeyShare(ssl, WOLFSSL_ECC_X25519);
 #endif
+#if defined(HAVE_SUPPORTED_CURVES) && defined(HAVE_CURVE25519)
+  // inkbrowser fork: the default supported_groups list (HAVE_ALL_CURVES) lets servers such as Wikipedia pick
+  // secp384r1, whose ECDHE runs in slow generic fast-math here (1393 ms vs 181 ms). Offer only X25519 and
+  // secp256r1 (single-precision). connect() retries once with the full list if this makes the handshake fail.
+  if (restrictCurves) {
+    wolfSSL_UseSupportedCurve(ssl, WOLFSSL_ECC_X25519);
+    wolfSSL_UseSupportedCurve(ssl, WOLFSSL_ECC_SECP256R1);
+  }
+#endif
 #ifdef HAVE_MAX_FRAGMENT
   // Ask the peer to cap TLS records at 2KB (RFC 6066 max_fragment_length).
   // wolfSSL sizes its receive buffer to each incoming record, so a default
@@ -180,6 +191,8 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
     if (!isWantIo(err)) {
       if (Serial) Serial.printf("[SecureClient] wolfSSL_connect failed (%s): %d\n", label, err);
       stop();
+      // -125 = MEMORY_E, -2 = MP_MEM: out of memory, a retry with more curves would not help.
+      _protoFail = restrictCurves && err != -125 && err != -2;
       return 0;
     }
     if (abortRequested()) {
@@ -203,8 +216,10 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   _rdCalls = 0;
   _connectedAtMs = millis();
   if (Serial) {
-    Serial.printf("[SecureClient] handshake ok (%s): %s / %s in %lu ms (dns+tcp %lu ms, tls %lu ms)\n", label,
-                  wolfSSL_get_version(ssl), wolfSSL_get_cipher(ssl), (unsigned long)(millis() - started),
+    const char* curve = wolfSSL_get_curve_name(ssl);
+    Serial.printf("[SecureClient] handshake ok (%s): %s / %s / %s in %lu ms (dns+tcp %lu ms, tls %lu ms)\n", label,
+                  wolfSSL_get_version(ssl), wolfSSL_get_cipher(ssl), curve ? curve : "-",
+                  (unsigned long)(millis() - started),
                   (unsigned long)(tcpDone - started), (unsigned long)(millis() - tcpDone));
     Serial.printf("[SecureClient] handshake cpu: %lu ms in wolfSSL_connect, %lu calls (rest = network wait)\n",
                   (unsigned long)(cryptoUs / 1000), (unsigned long)rounds);
@@ -256,8 +271,17 @@ int SecureClient::connect(const char* host, uint16_t port) {
   if (connectWithMethod(host, port, wolfTLSv1_2_client_method(), "tls1.2")) return 1;
   // Only a failed handshake can be a TLS version problem; don't retry a dead host.
   if (_aborted || !_tcpConnected) return 0;
+  // inkbrowser fork: the restricted curve list may have caused the alert; retry once with the full default list.
+  if (_protoFail) {
+    if (Serial) Serial.println("[SecureClient] TLS 1.2 failed with restricted curves, retrying with full curve list");
+    if (connectWithMethod(host, port, wolfTLSv1_2_client_method(), "tls1.2-allcurves", false)) return 1;
+    if (_aborted || !_tcpConnected) return 0;
+  }
   if (Serial) Serial.println("[SecureClient] TLS 1.2 failed, retrying with auto (TLS 1.3)");
-  return connectWithMethod(host, port, wolfSSLv23_client_method(), "auto");
+  if (connectWithMethod(host, port, wolfSSLv23_client_method(), "auto")) return 1;
+  if (_aborted || !_tcpConnected || !_protoFail) return 0;
+  if (Serial) Serial.println("[SecureClient] auto failed with restricted curves, retrying with full curve list");
+  return connectWithMethod(host, port, wolfSSLv23_client_method(), "auto-allcurves", false);
 }
 
 int SecureClient::connect(IPAddress ip, uint16_t port) {
