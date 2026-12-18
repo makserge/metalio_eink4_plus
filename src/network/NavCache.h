@@ -68,7 +68,7 @@ struct Config {
   uint16_t l2MaxFiles = 300;                   // SD file count cap (all namespaces)
   size_t spillMaxBytes = 2u * 1024 * 1024;     // PSRAM held by entries waiting for SD
   uint8_t queueDepth = 16;                     // worker jobs (8 bytes each, internal RAM)
-  uint32_t workerStackBytes = 4096;            // internal RAM (no PSRAM stacks in this codebase)
+  uint32_t workerStackBytes = 4096;            // PSRAM stack when available, else internal RAM
   uint8_t workerPriority = 1;                  // same as loopTask/render task (1); never above
   int8_t workerCore = 0;                       // core 0 = the non-UI core
   bool enableL2 = true;

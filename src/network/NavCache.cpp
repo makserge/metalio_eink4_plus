@@ -4,11 +4,18 @@
 #include <HalStorage.h>
 #include <Logging.h>
 #include <esp_heap_caps.h>
+#include <esp_idf_version.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+#include <freertos/idf_additions.h>
+#define NAVCACHE_PSRAM_STACK 1
+#else
+#define NAVCACHE_PSRAM_STACK 0
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -115,6 +122,7 @@ struct State {
   QueueHandle_t q = nullptr;
   SemaphoreHandle_t stopped = nullptr;
   TaskHandle_t worker = nullptr;
+  bool workerPsram = false;  // worker stack lives in PSRAM (deleted with vTaskDeleteWithCaps)
   bool l1On = false;
   bool l2On = false;
 
@@ -853,12 +861,25 @@ void workerMain(void*) {
         break;
       case JobType::Stop: {
         SemaphoreHandle_t done = g->stopped;
+        const bool psram = g->workerPsram;  // read before giving `done`: deinit() frees g afterwards
         xSemaphoreGive(done);
+        if (psram) vTaskSuspend(nullptr);  // a WithCaps task cannot delete itself; deinit() deletes it
         vTaskDelete(nullptr);
         return;
       }
     }
   }
+}
+
+void deleteWorker(TaskHandle_t t, bool psram) {
+#if NAVCACHE_PSRAM_STACK
+  if (psram) {
+    vTaskDeleteWithCaps(t);
+    return;
+  }
+#endif
+  (void)psram;
+  vTaskDelete(t);
 }
 
 bool keyOk(const char* key, uint16_t& keyLen) {
@@ -954,9 +975,23 @@ bool init(const Config& cfg) {
     }
     st->recCap = static_cast<uint32_t>(cfg.l2MaxFiles) + 33;
     st->recs = static_cast<L2Rec*>(heap_caps_calloc(st->recCap, sizeof(L2Rec), MALLOC_CAP_SPIRAM));
-    if (dirs && st->recs &&
-        xTaskCreatePinnedToCore(&workerMain, "NavCacheIO", cfg.workerStackBytes, nullptr, cfg.workerPriority,
-                                &st->worker, cfg.workerCore) == pdPASS) {
+    bool started = false;
+    if (dirs && st->recs) {
+#if NAVCACHE_PSRAM_STACK
+      // Stack in PSRAM (internal RAM is scarce). Safe: the worker only does SD I/O via HalStorage and
+      // never runs with the flash cache disabled.
+      started = xTaskCreatePinnedToCoreWithCaps(&workerMain, "NavCacheIO", cfg.workerStackBytes, nullptr,
+                                                cfg.workerPriority, &st->worker, cfg.workerCore,
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+      st->workerPsram = started;
+#endif
+      if (!started) {
+        st->worker = nullptr;
+        started = xTaskCreatePinnedToCore(&workerMain, "NavCacheIO", cfg.workerStackBytes, nullptr,
+                                          cfg.workerPriority, &st->worker, cfg.workerCore) == pdPASS;
+      }
+    }
+    if (started) {
       st->l2On = true;
       const Job scan{JobType::Scan, 0, 0, nullptr};
       xQueueSend(st->q, &scan, 0);
@@ -985,6 +1020,20 @@ void deinit(bool doFlush, uint32_t flushTimeoutMs) {
       LOG_ERR(TAG, "deinit: worker did not stop; cache left allocated");
       return;
     }
+    if (g->workerPsram) {
+      // The worker suspended itself after giving `stopped`; only a suspended task is deleted (it cannot
+      // still hold the SD card or the mutex).
+      const TickType_t t0 = xTaskGetTickCount();
+      while (eTaskGetState(g->worker) != eSuspended) {
+        if ((xTaskGetTickCount() - t0) >= pdMS_TO_TICKS(flushTimeoutMs)) {
+          LOG_ERR(TAG, "deinit: worker did not suspend; cache left allocated");
+          return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+      }
+      deleteWorker(g->worker, true);
+    }
+    g->worker = nullptr;
   }
   // Jobs still queued after Stop cannot exist (Stop is last); free what is left.
   for (uint8_t i = 0; i < g->maxSlots; i++)
