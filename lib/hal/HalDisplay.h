@@ -109,6 +109,7 @@ class HalDisplay {
                  bool fromProgmem = false) const;
 
   void displayBuffer(RefreshMode mode = RefreshMode::FAST_REFRESH, bool turnOffScreen = false);
+  void displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen);
   // Non-blocking refresh (shadow-free): starts the panel waveform and returns
   // while the panel refreshes on its own. The framebuffer must stay untouched
   // until waitRefreshComplete(), and the caller must rebuild the differential
@@ -128,6 +129,14 @@ class HalDisplay {
 
   // Power management
   void deepSleep();
+  // How light the panel's four image gray levels look (black, dark, light, white; 0-255).
+  void imageGrayLevels(uint8_t levels[4]) const { einkDisplay.imageGrayLevels(levels); }
+  // Measures and records VCOM_DC where the panel supports it (EEGO A4). Takes
+  // several seconds and disturbs the image on screen: redraw afterwards.
+  void refreshVcom() { einkDisplay.refreshVcom(); }
+#if FREEINK_DEVICE_EEGO_A4
+  uint8_t calibrateVcom() { return einkDisplay.calibrateVcom(); }
+#endif
   // Power the panel down between frames, keeping its image; the next paint wakes it.
   void controllerIdle();
 
@@ -180,14 +189,9 @@ class HalDisplay {
   bool displayGray16ImageAsync(const uint8_t* levels, bool fast) {
     return einkDisplay.displayGray16ImageAsync(levels, true, fast);
   }
-  // True when displayGray16ImageWindow() can refresh one window of the last
-  // 16-level image instead of the whole panel (see the SDK facade).
-  bool supportsGray16ImageWindow() const { return einkDisplay.supportsGray16ImageWindow(); }
-  // `levels` is the full-panel image; the window's rows must be current across
-  // their full width. False when unsupported: the caller takes its full path.
-  bool displayGray16ImageWindow(const uint8_t* levels, uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool fast) {
-    return einkDisplay.displayGray16ImageWindowAsync(levels, x, y, w, h, fast);
-  }
+  // The SDK dropped the windowed 16-level refresh (upstream freeink-sdk
+  // cleanup): GfxRenderer::displayGrayFrameRect() now always takes the
+  // full-frame path.
 #endif
 #if CROSSPOINT_GRAY_UI
   // Three numbers per level (0 = white .. 15 = darkest) that say how the panel

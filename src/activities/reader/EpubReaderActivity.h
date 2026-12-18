@@ -162,6 +162,8 @@ class EpubReaderActivity final : public ReaderActivity {
   int lastSavedSpineIndex = -1;
   int lastSavedPage = -1;
   int lastSavedPageCount = -1;
+  // The last save was the end-of-book position (upstream #4552).
+  bool lastSavedAtEnd = false;
   // Debounced page-turn progress save: renderBook() queues the position here and
   // it reaches the SD card after PROGRESS_SAVE_DEBOUNCE_MS (loop()) or after
   // PROGRESS_SAVE_MAX_TURNS queued positions, whichever comes first. Every exit
@@ -172,12 +174,16 @@ class EpubReaderActivity final : public ReaderActivity {
   int pendingSavePage = 0;
   int pendingSavePageCount = 0;
   std::optional<uint32_t> pendingSaveOffset;
+  // The queued position is the book's confirmed last page (decided at queue time).
+  bool pendingSaveAtEnd = false;
   unsigned long progressPendingSinceMs = 0;
   uint8_t progressPendingTurns = 0;
   static constexpr unsigned long PROGRESS_SAVE_DEBOUNCE_MS = 3000;
   static constexpr uint8_t PROGRESS_SAVE_MAX_TURNS = 5;
   // Text offset saved with a position (needs the live section for the current spine).
   std::optional<uint32_t> progressOffsetFor(int spineIndex, int currentPage) const;
+  // True when saving this position must write the end-of-book position instead.
+  bool progressIsAtEnd(int spineIndex, int currentPage) const;
   void queueProgressSave(int spineIndex, int currentPage, int pageCount);
   // Writes the queued position now. Caller holds the RenderLock (or runs on an
   // exit path where ActivityManager already holds it). True if nothing was pending.
@@ -315,6 +321,10 @@ class EpubReaderActivity final : public ReaderActivity {
   std::string getBookAuthor() const override { return epub ? epub->getAuthor() : ""; }
   std::string getBookThumbBmpPath() const override { return epub ? epub->getThumbBmpPath() : ""; }
   int getProgressBasisPoints() const override;
+  // On the book's last page, with its chapter fully laid out (a partial layout's page total is an estimate).
+  bool onLastPageOfBook() const;
+  // The book percent at the end of the current page: as the status bar and toolbar show it.
+  int pageEndPercent() const;
   void renderBook() override;
   void onEndOfBookRendered() override;
 
@@ -336,6 +346,8 @@ class EpubReaderActivity final : public ReaderActivity {
   void onReturnFromEndOfBook() override;
 
   bool skipLoopDelay() override;
+  // Auto page turn is reading without input, so it must not trip the sleep timeout.
+  bool preventAutoSleep() override { return automaticPageTurnActive; }
 
   ScreenshotInfo getScreenshotInfo() const override;
   CrossPointPosition getCurrentPosition() const;

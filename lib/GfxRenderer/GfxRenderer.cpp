@@ -6,6 +6,7 @@
 #include <ComplexShaper.h>
 #include <FontDecompressor.h>
 #include <HalGPIO.h>
+#include <ImageOpsConfig.h>
 #include <IndicReorder.h>
 #include <IndicScripts.h>
 #include <Logging.h>
@@ -27,6 +28,10 @@
 #include "FontCacheManager.h"
 #include "GlyphBitmap.h"
 #include "ScaledGlyph.h"
+
+#if CROSSPOINT_ACCELERATED_IMAGES
+#include "ImagePackedWriter.h"
+#endif
 
 namespace {
 // Small caps draw lowercase letters as capitals from the reader font at this scale,
@@ -957,26 +962,15 @@ bool GfxRenderer::displayGrayFrame(const HalDisplay::RefreshMode refreshMode, co
                                                    : display.displayGray16Image(grayImage_, fast);
 }
 
-// displayGrayFrame for one panel rect: compose its rows (across the full
-// line width — a windowed pass maps whole rows and its diff masks the
-// columns) and refresh just the rect. False when the panel cannot window;
-// the caller then takes the full-frame path.
+// displayGrayFrame for one panel rect. The SDK no longer offers a windowed
+// 16-level refresh (removed upstream), so this always returns false and the
+// caller takes the full-frame path.
 bool GfxRenderer::displayGrayFrameRect(const int x, const int y, const int w, const int h) const {
-  if (!grayImage_ || !display.supportsGray16ImageWindow()) return false;
-  // Both want the full-path mode dispatch instead: fading fix forces
-  // blocking refreshes, and a promoted refresh hands a chosen waveform to
-  // the next full repaint. Let the caller's displayBufferAsync() run it.
-  if (fadingFix || promotedRefreshPending_) return false;
-  const int x0 = std::max(0, x);
-  const int y0 = std::max(0, y);
-  const int x1 = std::min<int>(panelWidth, x + w);
-  const int y1 = std::min<int>(panelHeight, y + h);
-  if (x0 >= x1 || y0 >= y1) return false;
-  composeGrayImageRows(y0, y1);
-  const bool ok = display.displayGray16ImageWindow(grayImage_, static_cast<uint16_t>(x0), static_cast<uint16_t>(y0),
-                                                   static_cast<uint16_t>(x1 - x0), static_cast<uint16_t>(y1 - y0),
-                                                   /*fast=*/true);
-  return ok;
+  (void)x;
+  (void)y;
+  (void)w;
+  (void)h;
+  return false;
 }
 
 bool GfxRenderer::displayGrayFrameLogicalRect(int x, int y, int w, int h) const {
@@ -2273,6 +2267,50 @@ void GfxRenderer::drawIconScaled(const uint8_t bitmap[], const int x, const int 
   }
 }
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+namespace {
+imagePacked::Writer makeImagePackedWriter(const GfxRenderer& renderer, int width, int imageX, int first, int end,
+                                          bool monochrome, bool transparent, bool enabled) {
+  glyphBitmap::Target target{renderer.getWriteTarget(),  renderer.getDisplayWidth(), renderer.getDisplayWidthBytes(),
+                             renderer.getWriteOriginY(), renderer.getWriteRows(),    {}};
+  auto& frame = target.frame;
+  const auto orientation = renderer.getOrientation();
+  const int w = renderer.getDisplayWidth(), h = renderer.getDisplayHeight();
+  rotateCoordinates(orientation, imageX, 0, &frame.x, &frame.y, w, h);
+  int px, py;
+  rotateCoordinates(orientation, imageX + 1, 0, &px, &py, w, h);
+  frame.dxX = px - frame.x;
+  frame.dxY = py - frame.y;
+  rotateCoordinates(orientation, imageX, 1, &px, &py, w, h);
+  frame.dyX = px - frame.x;
+  frame.dyY = py - frame.y;
+  const auto clip = renderer.getClipRect();
+  first = std::max({first, -imageX, clip[0] - imageX});
+  end = std::min({end, renderer.getScreenWidth() - imageX, clip[0] + clip[2] - imageX});
+  const auto mode = renderer.getRenderMode();
+  auto plane = glyphBitmap::Plane::BW;
+  if (!monochrome) {
+    switch (mode) {
+      case GfxRenderer::BW:
+        break;
+      case GfxRenderer::GRAYSCALE_LSB:
+        plane = glyphBitmap::Plane::GrayLSB;
+        break;
+      case GfxRenderer::GRAYSCALE_MSB:
+        plane = glyphBitmap::Plane::GrayMSB;
+        break;
+      default:
+        enabled = false;
+        break;
+    }
+  }
+  return imagePacked::Writer(target, width, first, end, std::max(0, clip[1]),
+                             std::min(renderer.getScreenHeight(), clip[1] + clip[3]), plane,
+                             renderer.grayPlanesAreAbsolute(), transparent, enabled);
+}
+}  // namespace
+#endif
+
 // drawImage of a width x height panel-native bitmap at outWidth x outHeight,
 // smoothly scaled through a temporary enlarged copy.
 void GfxRenderer::drawImageScaled(const uint8_t bitmap[], const int x, const int y, const int width, const int height,
@@ -2358,6 +2396,14 @@ bool GfxRenderer::drawBitmap(const Bitmap& bitmap, int x, int y, int maxWidth, i
   auto* outputRow = rowScratch.get();
   auto* rowBytes = rowScratch.get() + outputRowSize;
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+  bool canPack = !isScaled;
+#ifdef BOARD_HAS_PSRAM
+  canPack = canPack && !_grayPairMsb;
+#endif
+  auto packed = makeImagePackedWriter(*this, bitmap.getWidth(), x - cropPixX, cropPixX, bitmap.getWidth() - cropPixX,
+                                      false, whiteAsTransparent, canPack);
+#endif
   for (int bmpY = 0; bmpY < (bitmap.getHeight() - cropPixY); bmpY++) {
     // The BMP's (0, 0) is the bottom-left corner (if the height is positive, top-left if negative).
     // Screen's (0, 0) is the top-left corner.
@@ -2389,6 +2435,9 @@ bool GfxRenderer::drawBitmap(const Bitmap& bitmap, int x, int y, int maxWidth, i
       continue;
     }
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+    if (packed.writeRow(outputRow, screenY)) continue;
+#endif
     for (int bmpX = cropPixX; bmpX < bitmap.getWidth() - cropPixX; bmpX++) {
       int screenX = bmpX - cropPixX;
       if (isScaled) {
@@ -2414,6 +2463,9 @@ bool GfxRenderer::drawBitmap(const Bitmap& bitmap, int x, int y, int maxWidth, i
     }
   }
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+  packed.flush();
+#endif
 #if CROSSPOINT_GRAY_UI_FULL_TONE
   if (grayFrameActive_ && renderMode == BW && bitmap.is1Bit() && !whiteAsTransparent) {
     recordBitmapGray(bitmap, x, y, scale, isScaled, cropPixX, cropPixY);
@@ -2457,6 +2509,13 @@ bool GfxRenderer::drawBitmap1Bit(const Bitmap& bitmap, int x, int y, int maxWidt
   auto* outputRow = rowScratch.get();
   auto* rowBytes = rowScratch.get() + outputRowSize;
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+  bool canPack = !isScaled;
+#ifdef BOARD_HAS_PSRAM
+  canPack = canPack && !_grayPairMsb;
+#endif
+  auto packed = makeImagePackedWriter(*this, bitmap.getWidth(), x, 0, bitmap.getWidth(), true, true, canPack);
+#endif
   for (int bmpY = 0; bmpY < bitmap.getHeight(); bmpY++) {
     // Read rows sequentially using readNextRow
     if (bitmap.readNextRow(outputRow, rowBytes) != BmpReaderError::Ok) {
@@ -2475,6 +2534,9 @@ bool GfxRenderer::drawBitmap1Bit(const Bitmap& bitmap, int x, int y, int maxWidt
       continue;
     }
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+    if (packed.writeRow(outputRow, screenY)) continue;
+#endif
     for (int bmpX = 0; bmpX < bitmap.getWidth(); bmpX++) {
       int screenX = x + (isScaled ? static_cast<int>(std::floor(bmpX * scale)) : bmpX);
       if (screenX >= getScreenWidth()) {
@@ -2496,6 +2558,9 @@ bool GfxRenderer::drawBitmap1Bit(const Bitmap& bitmap, int x, int y, int maxWidt
     }
   }
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+  packed.flush();
+#endif
 #if CROSSPOINT_GRAY_UI_FULL_TONE
   if (grayFrameActive_ && renderMode == BW) recordBitmapGray(bitmap, x, y, scale, isScaled, 0, 0);
 #endif
@@ -2697,6 +2762,15 @@ void GfxRenderer::displayBuffer(HalDisplay::RefreshMode refreshMode) const {
   if (grayFrameActive_ && displayGrayFrame(refreshMode)) return;
 #endif
   display.displayBuffer(refreshMode, fadingFix);
+}
+
+void GfxRenderer::displayWindow(int x, int y, int width, int height) const {
+  if (promotedRefreshPending_) {
+    displayBuffer();
+    return;
+  }
+  const auto mem = screenRectToAlignedMemRect(orientation, x, y, width, height, panelWidth, panelHeight);
+  if (mem.valid) display.displayWindow(mem.x, mem.y, mem.w, mem.h, fadingFix);
 }
 
 void GfxRenderer::displayBufferAsync(HalDisplay::RefreshMode refreshMode) const {
@@ -3411,8 +3485,7 @@ int GfxRenderer::drawScaledCodepoint(const int fontId, const uint32_t cp, const 
         const int fx = (sx >> 8) & 0xFF;
         const int upper = sample(x0, y0) * (256 - fx) + sample(x0 + 1, y0) * fx;
         const int lower = sample(x0, y0 + 1) * (256 - fx) + sample(x0 + 1, y0 + 1) * fx;
-        // Interpolated coverage 0..3 in 16.16, rounded to a 2bpp level.
-        const int level = ((upper * (256 - fy) + lower * fy) + (1 << 15)) >> 16;
+        const int level = scaledGlyph::upscaledLevel(upper * (256 - fy) + lower * fy, scale256);
         if (level == 0) continue;
         run[i >> 2] |= static_cast<uint8_t>(level << (6 - (i & 3) * 2));
         anyInk = true;
