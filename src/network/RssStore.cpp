@@ -113,19 +113,15 @@ std::string RssStore::normalizeUrl(const std::string& in) {
 
 bool RssStore::load() {
   release();
-  seeded_ = false;
+  seedVersion_ = 0;
   PsBuffer buf;
   if (!readFileToPs("RSS", RssPaths::FEEDS, MAX_FILE_BYTES, buf)) {
     if (Storage.exists(RssPaths::FEEDS)) return false;
-    // First load ever (no feeds.json): seed the test feed once. The "seeded" marker in feeds.json keeps it
-    // from coming back after the user removes it.
-    RssFeed f;
-    f.url = SEED_FEED_URL;
-    f.title = SEED_FEED_TITLE;
-    f.hash = fnv1a32(f.url.data(), f.url.size());
-    feeds_.push_back(std::move(f));
-    seeded_ = true;
-    if (!save()) LOG_ERR("RSS", "default feed not saved (kept in memory)");
+    // First load ever (no feeds.json): seed the default feeds once. The seed version in feeds.json keeps
+    // them from coming back after the user removes them.
+    addMissingSeeds();
+    seedVersion_ = SEED_VERSION;
+    if (!save()) LOG_ERR("RSS", "default feeds not saved (kept in memory)");
     return true;
   }
   JsonDocument doc(JsonPsramAllocator::instance());
@@ -135,7 +131,12 @@ bool RssStore::load() {
     LOG_ERR("RSS", "feeds.json unreadable: %s", err.c_str());
     return false;
   }
-  seeded_ = doc["seeded"] | false;
+  // "seeded": integer version; the old boolean true means version 1.
+  if (doc["seeded"].is<int>()) {
+    seedVersion_ = doc["seeded"].as<int>();
+  } else if (doc["seeded"].is<bool>()) {
+    seedVersion_ = doc["seeded"].as<bool>() ? 1 : 0;
+  }
   JsonArrayConst arr = doc["feeds"].as<JsonArrayConst>();
   feeds_.reserve(std::min(arr.size(), MAX_FEEDS));
   for (JsonObjectConst o : arr) {
@@ -156,13 +157,33 @@ bool RssStore::load() {
     f.fullPages = o["full"] | false;
     feeds_.push_back(std::move(f));
   }
+  if (seedVersion_ < SEED_VERSION) {
+    // Older seed: offer the new defaults once (appended after the user's feeds).
+    addMissingSeeds();
+    seedVersion_ = SEED_VERSION;
+    if (!save()) LOG_ERR("RSS", "default feeds not saved (kept in memory)");
+  }
   return true;
+}
+
+void RssStore::addMissingSeeds() {
+  for (const SeedFeed& s : SEED_FEEDS) {
+    if (feeds_.size() >= MAX_FEEDS) break;
+    const size_t urlLen = std::strlen(s.url);
+    const uint32_t h = fnv1a32(s.url, urlLen);
+    if (indexOfHash(h) >= 0) continue;
+    RssFeed f;
+    f.url.assign(s.url, urlLen);
+    f.title.assign(s.title, std::strlen(s.title));
+    f.hash = h;
+    feeds_.push_back(std::move(f));
+  }
 }
 
 bool RssStore::save() const {
   JsonDocument doc(JsonPsramAllocator::instance());
   doc["v"] = FILE_VERSION;
-  if (seeded_) doc["seeded"] = true;
+  if (seedVersion_ > 0) doc["seeded"] = seedVersion_;
   JsonArray arr = doc["feeds"].to<JsonArray>();
   for (const RssFeed& f : feeds_) {
     JsonObject o = arr.add<JsonObject>();
