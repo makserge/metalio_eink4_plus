@@ -30,7 +30,7 @@
 #define FREEINK_SDMMC_CACHE_KB 256  // PSRAM, in 4 KiB lines
 #endif
 #ifndef FREEINK_SDMMC_READAHEAD_KB
-#define FREEINK_SDMMC_READAHEAD_KB 16  // internal DMA RAM; <= 4 disables multi-line fills
+#define FREEINK_SDMMC_READAHEAD_KB 4  // inkbrowser fork: was 16 (16 KB of scarce internal RAM, News sync failed with heap too low); <= 4 disables multi-line fills
 #endif
 #ifndef FREEINK_SDMMC_CACHE_STATS_MS
 #define FREEINK_SDMMC_CACHE_STATS_MS 30000  // min gap between periodic stats lines; 0 = on demand only
