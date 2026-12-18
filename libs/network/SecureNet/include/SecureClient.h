@@ -70,6 +70,10 @@ class SecureClient : public Client {
   // rather than because the connection failed.
   bool aborted() const { return _aborted; }
 
+  // True when the last connectWithMethod() got its TCP connection up (it reached the handshake).
+  // False after a TCP connect failure (host / port unreachable).
+  bool tcpConnected() const { return _tcpConnected; }
+
   // Connect and perform a TLS 1.3 handshake to host:port (uses the SNI host).
   int connect(IPAddress ip, uint16_t port) override;
   int connect(const char* host, uint16_t port) override;

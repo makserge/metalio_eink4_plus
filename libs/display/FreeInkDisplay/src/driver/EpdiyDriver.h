@@ -92,5 +92,10 @@ class EpdiyDriver : public PanelDriver {
 
 PanelDriver& epdiyDriver();
 
+// True around one ordinary B/W page turn the reader wants quick: a Fast frame
+// then takes the short DU table whatever the change size. The reader clears it
+// for cleanup frames, image pages and gray (anti-aliased) pages.
+void epdiySetFastTurn(bool fast);
+
 }  // namespace freeink
 #endif

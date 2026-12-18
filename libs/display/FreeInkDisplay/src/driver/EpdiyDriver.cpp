@@ -267,6 +267,12 @@ constexpr uint8_t kInkLevel[16] = {15, 13, 10, 9, 8, 8, 7, 6, 6, 5, 4, 4, 3, 2, 
 // left ghosts.
 constexpr uint32_t kLargeChangeDivisor = 4;
 
+// Set by the reader (epdiySetFastTurn) around one ordinary B/W page turn: a Fast
+// frame then takes the short DU table whatever the change size, instead of the
+// 585 ms trimmed GC16 pass. The reader owns the ghost control: it clears this for
+// the periodic cleanup frame, for image pages and whenever grays are drawn.
+bool g_fastTurn = false;
+
 // 16-level images are drawn with the calibration table (setGray16Levels),
 // built from these numbers.
 bool g_tuned = false;
@@ -349,9 +355,10 @@ bool planDraw(const RefreshMode mode, const uint32_t changed, const uint32_t tot
   }
   if (mode != RefreshMode::Fast) return true;
   if (changed == 0 && g_glassMatchesFront) return false;  // nothing to drive
-  if (changed <= total / kLargeChangeDivisor) {
+  if (g_fastTurn || changed <= total / kLargeChangeDivisor) {
     // A keypress or a list move changes a sliver of the screen; DU drives
     // those pixels in a few frames instead of sweeping the whole panel.
+    // A reader's fast page turn asks for the same pass on a large change.
     how = Draw::Du;
   }
   return true;
@@ -914,6 +921,8 @@ bool EpdiyDriver::displayGray16ImageStart(EpdBus& bus, const uint8_t* levels, bo
   if (consumed) *consumed = shown && (g_glassMatchesFront || duApprox);
   return false;
 }
+
+void epdiySetFastTurn(bool fast) { g_fastTurn = fast; }
 
 PanelDriver& epdiyDriver() {
   static EpdiyDriver instance;

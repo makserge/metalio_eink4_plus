@@ -469,6 +469,10 @@ class SecureHttpClient {
   // True if the library was built with wolfSSL TLS 1.3 support enabled.
   static bool tls13Available() { return SecureClient::tls13Available(); }
 
+  // After a failed https request: true when the TCP connection was established (the failure is TLS / HTTP level),
+  // false when the TCP connect itself failed (host / port unreachable). Always true for plain http.
+  bool tcpConnected() const { return _scheme != "https" || _secure.tcpConnected(); }
+
  private:
   void resetResponse() {
     _status = 0;
