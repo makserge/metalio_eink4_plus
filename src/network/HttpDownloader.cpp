@@ -33,6 +33,13 @@ void applyCommonClientSetup(freeink::SecureHttpClient& http) {
   http.setUserAgent("CrossPoint-ESP32-" CROSSPOINT_VERSION);
 }
 
+// Overwrites a string that may hold a password (volatile: the optimizer must not drop the writes).
+void wipeString(std::string& s) {
+  volatile char* p = s.empty() ? nullptr : &s[0];
+  for (size_t i = 0; p && i < s.size(); i++) p[i] = 0;
+  s.clear();
+}
+
 // Written after every request, and read by the UI right after a failure.
 int g_lastStatus = 0;
 // Whether the last answer came from another origin than the request started at.
@@ -113,7 +120,10 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
   int status = 0;
   bool sinkStopped = false;
   if (options.wwwAuthenticateOut) options.wwwAuthenticateOut->clear();
-  for (int hop = 0; hop <= MAX_REDIRECTS; ++hop) {
+  std::string method = options.method.empty() ? "GET" : options.method;
+  std::string body = method == "GET" ? std::string() : options.body;  // our own copy: dropped on 301/302/303
+  const int maxHops = std::min(std::max(options.maxRedirects, 0), MAX_REDIRECTS);
+  for (int hop = 0; hop <= maxHops; ++hop) {
     freeink::SecureHttpClient http;
     if (!http.begin(current)) {
       LOG_ERR("HTTP", "bad URL: %s", current.c_str());
@@ -121,6 +131,7 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
       break;
     }
     applyCommonClientSetup(http);
+    if (options.timeoutMs > 0) http.setTimeout(options.timeoutMs);
     // Credentials belong to the starting origin only: a redirect to another
     // origin (a CDN) must not receive them.
     if (freeink::fetchOrigin(current) == startOrigin) {
@@ -133,30 +144,55 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
     }
     if (!options.accept.empty()) http.addHeader("Accept", options.accept);
     if (!options.acceptLanguage.empty()) http.addHeader("Accept-Language", options.acceptLanguage);
+    if (!body.empty() && !options.contentType.empty()) http.addHeader("Content-Type", options.contentType);
+    if (options.cookieProvider) {
+      const std::string cookie = options.cookieProvider(current);
+      if (!cookie.empty()) http.addHeader("Cookie", cookie);  // never logged
+    }
 
-    LOG_DBG("HTTP", "wolfSSL GET: %s", current.c_str());
-    status = http.GET([&](const uint8_t* data, size_t len) {
+    LOG_DBG("HTTP", "wolfSSL %s: %s", method.c_str(), current.c_str());
+    status = http.sendRequest(method.c_str(), reinterpret_cast<const uint8_t*>(body.data()), body.size(),
+                              [&](const uint8_t* data, size_t len) {
       const int st = http.getStatus();
-      const bool wanted = (st >= 200 && st < 300) || (options.captureErrorBody && st == 401);
+      const bool wanted = (st >= 200 && st < 300) || (options.captureErrorBody && st == 401) ||
+                          (options.deliverErrorBodies && st >= 400 && st < 600);
       if (!wanted) return true;  // redirect or error body: drain
       if (!onData(data, len)) {
         sinkStopped = true;
         return false;
       }
       return true;
-    });
+    }, options.shouldAbort);
     if (options.wwwAuthenticateOut) *options.wwwAuthenticateOut = http.getCombinedHeader("www-authenticate");
+    if (options.onSetCookie && status > 0) {  // also from redirect answers (a login sets its cookie on a 302)
+      for (const auto& h : http.getHeaders())
+        if (h.first == "set-cookie") options.onSetCookie(current, h.second);
+    }
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
       const std::string location = http.getHeader("location");
-      if (location.empty() || !freeink::SecureHttpClient::resolveUrl(current, location, current)) break;
+      std::string next;
+      if (location.empty() || !freeink::SecureHttpClient::resolveUrl(current, location, next)) break;
+      if (!body.empty()) {
+        // A POST is never moved from https to http, and a 307/308 never replays its body at another origin.
+        if (current.rfind("https://", 0) == 0 && next.rfind("https://", 0) != 0) break;
+        if ((status == 307 || status == 308) && freeink::fetchOrigin(next) != freeink::fetchOrigin(current)) break;
+      }
+      if (status == 301 || status == 302 || status == 303) {  // POST turns into GET without a body
+        if (method != "GET" && method != "HEAD") method = "GET";
+        wipeString(body);
+      }
+      current = next;
       continue;
     }
     break;
   }
+  wipeString(body);
   g_lastStatus = status > 0 ? status : 0;
   g_lastRedirected = freeink::fetchOrigin(current) != startOrigin;
   if (options.statusOut) *options.statusOut = g_lastStatus;
-  return status >= 200 && status < 300 && !sinkStopped;
+  if (options.finalUrlOut) *options.finalUrlOut = current;
+  const bool errorPage = options.deliverErrorBodies && status >= 400 && status < 600;
+  return ((status >= 200 && status < 300) || errorPage) && !sinkStopped;
 }
 
 bool HttpDownloader::postForm(const std::string& url, const std::string& formBody, std::string& outResponse,

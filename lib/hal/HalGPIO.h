@@ -134,6 +134,7 @@ class HalGPIO {
   // release edge). Self-clears once the contact ends.
   void suppressTouchContact();
   void discardBufferedTouch() { inputMgr.discardBufferedTouch(); }
+  void setTouchDownHook(void (*hook)()) { inputMgr.setTouchDownHook(hook); }  // inkbrowser fork
   uint32_t touchFrameTime() const { return inputMgr.touchFrameTime(); }
   unsigned long lastTouchHeldMs() const;
   bool wasSwipe(float& nxStart, float& nyStart, float& nxEnd, float& nyEnd) const;

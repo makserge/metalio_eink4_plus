@@ -48,12 +48,19 @@
 #include "LcpPassphraseStore.h"
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
+#include "activities/browser/OpdsBookBrowserActivity.h"
 #include "OpdsTokenStore.h"
 #include "RecentBooksStore.h"
 #include "SdCardFontSystem.h"
 #include "WifiCredentialStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "HapticFeedback.h"
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include <MetalioEInk4PlusBoard.h>
+#endif
+#include "activities/browser/WebBrowserActivity.h"
+#include "network/ReaderApi.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "components/UITheme.h"
 #include "components/icons/hiResIcons.h"
@@ -143,6 +150,14 @@ EpdFontFamily notosans18FontFamily(18, &notosans18RegularFont, &notosans18BoldFo
 #include <builtinFonts/ubuntu_8_regular_2bit.h>
 constexpr bool kScaledUi = BoardConfig::DEFAULT_DEVICE.uiScale != 1.0f;
 constexpr bool kNativeUiFaces = BoardConfig::DEFAULT_DEVICE.uiScale == 1.5f;
+#ifdef OMIT_FONTS
+// inkbrowser fork: with OMIT_FONTS a 1.5x board also drops the 18 pt native UI
+// faces (~400 KB of flash) and draws UI_12 with the 15 pt faces instead.
+// (The runtime-scaled 8/10/12 pt path rendered too small on the 4 Plus.)
+constexpr bool kDropUi18 = kNativeUiFaces;
+#else
+constexpr bool kDropUi18 = false;
+#endif
 
 EpdFont smallFont(kNativeUiFaces ? &ubuntu_12_regular_2bit : kScaledUi ? &ubuntu_8_regular_2bit : &ubuntu_8_regular);
 EpdFontFamily smallFontFamily(kNativeUiFaces ? 12 : 8, &smallFont);
@@ -153,11 +168,15 @@ EpdFont ui10RegularFont(kNativeUiFaces ? &ubuntu_15_regular_2bit
 EpdFont ui10BoldFont(kNativeUiFaces ? &ubuntu_15_bold_2bit : kScaledUi ? &ubuntu_10_bold_2bit : &ubuntu_10_bold);
 EpdFontFamily ui10FontFamily(kNativeUiFaces ? 15 : 10, &ui10RegularFont, &ui10BoldFont);
 
-EpdFont ui12RegularFont(kNativeUiFaces ? &ubuntu_18_regular_2bit
-                        : kScaledUi    ? &ubuntu_12_regular_2bit
-                                       : &ubuntu_12_regular);
-EpdFont ui12BoldFont(kNativeUiFaces ? &ubuntu_18_bold_2bit : kScaledUi ? &ubuntu_12_bold_2bit : &ubuntu_12_bold);
-EpdFontFamily ui12FontFamily(kNativeUiFaces ? 18 : 12, &ui12RegularFont, &ui12BoldFont);
+EpdFont ui12RegularFont(kDropUi18        ? &ubuntu_15_regular_2bit
+                        : kNativeUiFaces ? &ubuntu_18_regular_2bit
+                        : kScaledUi      ? &ubuntu_12_regular_2bit
+                                         : &ubuntu_12_regular);
+EpdFont ui12BoldFont(kDropUi18        ? &ubuntu_15_bold_2bit
+                     : kNativeUiFaces ? &ubuntu_18_bold_2bit
+                     : kScaledUi      ? &ubuntu_12_bold_2bit
+                                      : &ubuntu_12_bold);
+EpdFontFamily ui12FontFamily(kDropUi18 ? 15 : kNativeUiFaces ? 18 : 12, &ui12RegularFont, &ui12BoldFont);
 
 // Definitions for SilentRestart.h. RTC_NOINIT survives ESP.restart() but not power loss.
 RTC_NOINIT_ATTR uint32_t silentRebootMagic;
@@ -706,6 +725,14 @@ void setupDisplayAndFonts(bool seamless = false) {
   renderer.insertFont(NOTOSANS_12_FONT_ID, notosans12FontFamily);
   renderer.insertFont(NOTOSANS_16_FONT_ID, notosans16FontFamily);
   renderer.insertFont(NOTOSANS_18_FONT_ID, notosans18FontFamily);
+#else
+  // inkbrowser fork: without the 12/16/18 faces, those reader sizes (and the
+  // dialogs that title with NOTOSANS_18) draw with the built-in 14 pt family
+  // instead of an unregistered font ID (which drew nothing). SD fonts still
+  // provide every size.
+  renderer.insertFont(NOTOSANS_12_FONT_ID, notosans14FontFamily);
+  renderer.insertFont(NOTOSANS_16_FONT_ID, notosans14FontFamily);
+  renderer.insertFont(NOTOSANS_18_FONT_ID, notosans14FontFamily);
 #endif  // OMIT_FONTS
 #if CROSSPOINT_HIRES_UI_ICONS
   renderer.setHiResIcons(kHiResIcons, sizeof(kHiResIcons) / sizeof(kHiResIcons[0]));
@@ -1065,7 +1092,31 @@ static bool parseSerialNumber(const char* start, const char* end, long& value) {
 }
 #endif
 
+// inkbrowser fork: the network is not usable for about 45 s after a Wi-Fi join (see phase1-status.md).
+// When the web browser is set up (an OPDS server named "web"), join the last Wi-Fi network a few
+// seconds after boot so that time has passed by the time the browser is opened.
+static void startEarlyWifiJoin() {
+  bool browserConfigured = false;
+  for (const auto& server : OPDS_STORE.getServers()) {
+    if (server.name == "web") browserConfigured = true;
+  }
+  if (!browserConfigured || WiFi.getMode() != WIFI_MODE_NULL) return;
+  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 90000) return;  // not enough room for Wi-Fi
+  WIFI_STORE.loadFromFile();
+  const auto credential = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
+  if (!credential) return;
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(credential->ssid.c_str(), credential->password.c_str());
+  LOG_INF("MAIN", "Early Wi-Fi join started");
+}
+
 void loop() {
+  ReaderApi::shared().poll();  // inkbrowser fork: companion-app API while the web browser is open (no-op otherwise)
+  static bool earlyJoinDone = false;
+  if (!earlyJoinDone && millis() > 6000) {
+    earlyJoinDone = true;
+    startEarlyWifiJoin();
+  }
   static unsigned long maxLoopDuration = 0;
   const unsigned long loopStartTime = millis();
   static unsigned long lastMemPrint = 0;
@@ -1162,6 +1213,120 @@ void loop() {
         const bool accepted = mappedInputManager.injectRemoteClick(button);
         remoteActed |= accepted;
         logSerial.print(accepted ? "KEY_OK\n" : "KEY_ERR\n");
+      } else if (cmd.startsWith("OPEN ")) {
+        // inkbrowser fork: CMD:OPEN <address> opens the page in the web browser screen (debug).
+        String address = cmd.substring(5);
+        address.trim();
+        auto page = std::make_unique<WebBrowserActivity>(renderer, mappedInputManager,
+                                                         WebBrowserActivity::normalizeAddress(address.c_str()));
+        activityManager.pushActivity(std::move(page));
+        logSerial.print("OPEN_OK\n");
+      } else if (cmd.startsWith("KEEPWIFI")) {
+        // inkbrowser fork (test only): CMD:KEEPWIFI 1 keeps Wi-Fi joined when the browser is closed.
+        WebBrowserActivity::keepWifi = cmd.endsWith("1");
+        logSerial.printf("KEEPWIFI=%d\n", (int)WebBrowserActivity::keepWifi);
+      } else if (cmd == "OPDSGUTENBERG") {
+        // inkbrowser fork (test only): CMD:OPDSGUTENBERG adds the Project Gutenberg OPDS catalog (no login).
+        bool have = false;
+        for (const auto& s : OPDS_STORE.getServers()) have = have || s.name == "gutenberg";
+        if (have) {
+          logSerial.print("OPDS_EXISTS\n");
+        } else {
+          OpdsServer server;
+          server.name = "gutenberg";
+          server.url = "https://www.gutenberg.org/ebooks/search.opds/";
+          logSerial.printf("OPDS_ADD=%d servers=%u\n", (int)OPDS_STORE.addServer(server),
+                           (unsigned)OPDS_STORE.getServers().size());
+        }
+      } else if (cmd == "OPDSLIST") {
+        // inkbrowser fork (test only): CMD:OPDSLIST prints the OPDS server names and addresses (no logins).
+        for (const auto& s : OPDS_STORE.getServers())
+          logSerial.printf("OPDS_SERVER name=[%s] url=[%s]\n", s.name.c_str(), s.url.c_str());
+        logSerial.print("OPDSLIST_END\n");
+      } else if (cmd == "OPDSWEB") {
+        // inkbrowser fork (test only): CMD:OPDSWEB adds the "web" entry that opens the web browser.
+        bool have = false;
+        for (const auto& s : OPDS_STORE.getServers()) have = have || s.name == "web";
+        if (have) {
+          logSerial.print("OPDS_EXISTS\n");
+        } else {
+          OpdsServer server;
+          server.name = "web";
+          server.url = "https://news.ycombinator.com";
+          logSerial.printf("OPDS_ADD=%d servers=%u\n", (int)OPDS_STORE.addServer(server),
+                           (unsigned)OPDS_STORE.getServers().size());
+        }
+      } else if (cmd == "HEAP") {
+        // inkbrowser fork (test only): CMD:HEAP lists tasks (stack high-water marks) and the internal heap.
+        static char taskBuf[1400];
+        vTaskList(taskBuf);
+        logSerial.print("HEAP_TASKS name state prio stack-free(words) num\n");
+        logSerial.print(taskBuf);
+        multi_heap_info_t info;
+        heap_caps_get_info(&info, MALLOC_CAP_INTERNAL);
+        logSerial.printf("HEAP_INTERNAL free=%u largest=%u minfree=%u allocatedBlocks=%u freeBlocks=%u total=%u\n",
+                         (unsigned)info.total_free_bytes, (unsigned)info.largest_free_block,
+                         (unsigned)info.minimum_free_bytes, (unsigned)info.allocated_blocks,
+                         (unsigned)info.free_blocks, (unsigned)(info.total_free_bytes + info.total_allocated_bytes));
+        logSerial.printf("HEAP_8BIT_DMA free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
+        logSerial.print("HEAP_END\n");
+      } else if (cmd.startsWith("OPDSOPEN ")) {
+        // inkbrowser fork (test only): CMD:OPDSOPEN <server name> opens that OPDS catalog directly.
+        const std::string wanted = cmd.substring(9).c_str();
+        bool opened = false;
+        for (const auto& s : OPDS_STORE.getServers()) {
+          if (s.name == wanted) {
+            activityManager.pushActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInputManager, s));
+            opened = true;
+            break;
+          }
+        }
+        logSerial.printf("OPDSOPEN=%d\n", (int)opened);
+      } else if (cmd == "OPDSGUTENROOT") {
+        // inkbrowser fork (test only): the small Gutenberg root catalog, to tell parse problems from size problems.
+        bool have = false;
+        for (const auto& s : OPDS_STORE.getServers()) have = have || s.name == "gutenroot";
+        if (have) {
+          logSerial.print("OPDS_EXISTS\n");
+        } else {
+          OpdsServer server;
+          server.name = "gutenroot";
+          server.url = "https://www.gutenberg.org/ebooks.opds/";
+          logSerial.printf("OPDS_ADD=%d servers=%u\n", (int)OPDS_STORE.addServer(server),
+                           (unsigned)OPDS_STORE.getServers().size());
+        }
+      } else if (cmd == "BUZZ") {
+        // inkbrowser fork: CMD:BUZZ pulses the haptic motor (3 times) and logs what happened.
+        for (int i = 0; i < 4; i++) {
+          static const uint32_t buzzMs[4] = {200, 250, 300, 400};
+          auto& buzzMotor = HapticManager::getInstance();
+          buzzMotor.setEnabled(true);
+          const bool buzzBegun = buzzMotor.begin();
+          buzzMotor.setIntensity(255);
+          const bool buzzOk = buzzBegun && buzzMotor.pulse(buzzMs[i], 255);
+          LOG_INF("HAP", "buzz %u ms begun=%d pulsed=%d", (unsigned)buzzMs[i], (int)buzzBegun, (int)buzzOk);
+          delay(1500);
+          delay(500);
+        }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+        {
+          // Expander check: read back output latch and direction, then drive the motor line together
+          // with the amplifier enable (the vendor code treats the two as a pair) for 800 ms.
+          using namespace freeink::metalioplus;
+          uint16_t outReg = 0, cfgReg = 0, outAfter = 0;
+          const bool r1 = readRegister(2, outReg);
+          const bool r2 = readRegister(6, cfgReg);
+          const bool w1 = setOutput(PIN_AMP_ENABLE, true);
+          const bool w2 = setOutput(PIN_MOTOR, true);
+          const bool r3 = readRegister(2, outAfter);
+          LOG_INF("HAP", "expander out=0x%04x(%d) cfg=0x%04x(%d) amp_on=%d motor_on=%d out_after=0x%04x(%d)", outReg,
+                  (int)r1, cfgReg, (int)r2, (int)w1, (int)w2, outAfter, (int)r3);
+          delay(800);
+          setOutput(PIN_MOTOR, false);
+          setOutput(PIN_AMP_ENABLE, false);
+        }
+#endif
+        logSerial.print("BUZZ_OK\n");
       } else if (cmd == "LIGHT" || cmd.startsWith("LIGHT ")) {
         // CMD:LIGHT percent: frontlight brightness, 0 = off. Not saved.
         long percent;
@@ -1273,7 +1438,8 @@ void loop() {
                          halTiltSensor.hadActivity() || remoteActed || mappedInputManager.hasRemoteClick();
   if (userInput) lastInputTime = millis();
   idleDisplayWhileAwake();
-  if (userInput || activityManager.preventAutoSleep() || debugWifiConnecting ||
+  // inkbrowser fork: stay awake (no auto-sleep, no CPU power saving) while USB is connected.
+  if (userInput || activityManager.preventAutoSleep() || debugWifiConnecting || gpio.isUsbConnected() ||
       (debugWebServer && debugWebServer->isRunning())) {
     lastActivityTime = millis();         // Reset inactivity timer
     powerManager.setPowerSaving(false);  // Restore normal CPU frequency on user activity

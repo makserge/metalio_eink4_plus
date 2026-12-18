@@ -19,6 +19,7 @@
 #include "boot_sleep/BootActivity.h"
 #include "boot_sleep/SleepActivity.h"
 #include "browser/OpdsBookBrowserActivity.h"
+#include "browser/WebBrowserActivity.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/UiAppHelpers.h"
 #include "home/CrashActivity.h"
@@ -60,7 +61,7 @@ void ActivityManager::begin() {
   // about 8KB on Xtensa boards and is unmeasured on RISC-V, where frames run
   // deeper. 16KB keeps headroom over both; measure the vector chain on this
   // architecture before trimming.
-  constexpr uint32_t renderTaskStackBytes = 16384;
+  constexpr uint32_t renderTaskStackBytes = 10240;
 #else
   constexpr uint32_t renderTaskStackBytes = 8192;
 #endif
@@ -339,7 +340,12 @@ void ActivityManager::goToBrowser() {
   const auto& servers = OPDS_STORE.getServers();
   // Skip the server picker when there's only one server configured
   if (servers.size() == 1) {
-    replaceActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInput, servers[0]));
+    if (servers[0].name == "web") {  // inkbrowser fork: web test entry (server name "web")
+      replaceActivity(std::make_unique<WebBrowserActivity>(
+          renderer, mappedInput, WebBrowserActivity::kDefaultStartPage));
+    } else {
+      replaceActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInput, servers[0]));
+    }
   } else {
     replaceActivity(std::make_unique<OpdsServerListActivity>(renderer, mappedInput, true));
   }

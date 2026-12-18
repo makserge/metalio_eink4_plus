@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -27,6 +28,13 @@ class DictionaryDefinitionActivity final : public Activity {
         htmlDefinition(htmlDefinition) {}
 
   bool enableLookup(Dictionary& dictionary, std::string&& query);
+
+  // inkbrowser fork: optional extra action on the Confirm button (the web browser uses it to jump
+  // to the page's link list). The viewer runs `action`, then closes itself.
+  void setConfirmAction(std::string label, std::function<void()> action) {
+    confirmLabel = std::move(label);
+    confirmAction = std::move(action);
+  }
 
   void onEnter() override;
   void onExit() override;
@@ -111,5 +119,7 @@ class DictionaryDefinitionActivity final : public Activity {
   unsigned long messageTime = 0;
   bool messageVisible = false;
   bool initialLayoutFailed = false;
+  std::string confirmLabel;
+  std::function<void()> confirmAction;
   ButtonNavigator buttonNavigator;
 };

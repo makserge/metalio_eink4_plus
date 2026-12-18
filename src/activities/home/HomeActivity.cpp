@@ -619,7 +619,10 @@ void HomeActivity::render(RenderLock&&) {
   std::vector<UIIcon> menuIcons = {Folder, Library, Transfer, Settings};
 
   if (slotItem() != HomeMenuItem::NONE) {
-    menuItems.insert(menuItems.begin() + 2, hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));
+    // inkbrowser fork: a single OPDS server named "web" is the web browser; label it that way
+    const bool webBrowserOnly = OPDS_STORE.getServers().size() == 1 && OPDS_STORE.getServers()[0].name == "web";
+    menuItems.insert(menuItems.begin() + 2,
+                     hasPlugins ? tr(STR_PLUGINS) : webBrowserOnly ? "Web browser" : tr(STR_OPDS_BROWSER));
     menuIcons.insert(menuIcons.begin() + 2, hasPlugins ? Plugins : Book);
   }
 

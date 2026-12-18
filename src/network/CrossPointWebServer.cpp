@@ -42,6 +42,7 @@
 #include "CrossPointSettings.h"
 #include "FontInstaller.h"
 #include "OpdsServerStore.h"
+#include "ReaderApi.h"
 #include "ProtectedPaths.h"
 #include "SdCardFontSystem.h"
 #include "SettingsList.h"
@@ -357,6 +358,12 @@ class CrossPointWebServer::RouteHandler final : public RequestHandler {
         {"/api/fetch", HTTP_POST, [](S& s) { s.handleFetch(); }, nullptr},
         {"/api/book-key", HTTP_POST, [](S& s) { s.handleBookKey(); }, nullptr},
         {"/api/plugin-fs", HTTP_POST, [](S& s) { s.handlePluginFs(); }, [](S& s) { s.handlePluginFsUpload(); }},
+
+        // Companion-app API (inkbrowser fork), see ReaderApi.h.
+        {ReaderApi::PATH_STATUS, HTTP_GET, [](S& s) { ReaderApi::handleStatus(*s.server); }, nullptr},
+        {ReaderApi::PATH_BOOKMARKS, HTTP_GET, [](S& s) { ReaderApi::handleBookmarks(*s.server); }, nullptr},
+        {ReaderApi::PATH_READLATER, HTTP_GET, [](S& s) { ReaderApi::handleReadLaterList(*s.server); }, nullptr},
+        {ReaderApi::PATH_READLATER, HTTP_POST, [](S& s) { ReaderApi::handleReadLaterAdd(*s.server); }, nullptr},
 
         {"/api/wifi", HTTP_GET, [](S& s) { s.handleGetWifiNetworks(); }, nullptr},
         {"/api/wifi", HTTP_POST, [](S& s) { s.handlePostWifiNetwork(); }, nullptr},

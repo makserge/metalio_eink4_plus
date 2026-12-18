@@ -608,7 +608,7 @@ void DictionaryDefinitionActivity::loop() {
   const int totalPages = content.totalPages;
   int sx = 0;
   int sy = 0;
-  const bool longPress = lookup && mappedInput.wasScreenLongPress(sx, sy);
+  const bool longPress = (lookup || confirmAction) && mappedInput.wasScreenLongPress(sx, sy);
   const bool headerLongPress = longPress && HeaderBackTapTarget::containsUnpadded(sx, sy);
   if (headerLongPress || mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     if (lookup && (headerLongPress || mappedInput.getHeldTime() >= ReaderUtils::GO_BACK_OR_HOME_MS)) {
@@ -622,8 +622,19 @@ void DictionaryDefinitionActivity::loop() {
       finish();
     return;
   }
+  if (confirmAction && longPress && !headerLongPress) {  // touch screens have no Confirm button: hold the text
+    haptic_feedback::touchAction(true);
+    confirmAction();
+    finish();
+    return;
+  }
   if (longPress && SETTINGS.touchReaderControls) {
     startSelection(sx, sy);
+    return;
+  }
+  if (confirmAction && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    confirmAction();
+    finish();
     return;
   }
   if (lookup && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
@@ -732,9 +743,15 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   scope.endScanAndPrewarm();
   drawBody(fontId, body.x, body.y, currentPage);
 
-  const auto labels = mappedInput.mapLabels(tr(STR_BACK), lookup ? tr(STR_LOOKUP) : "", (currentPage > 0 ? "<" : ""),
+  const auto labels = mappedInput.mapLabels(tr(STR_BACK), lookup ? tr(STR_LOOKUP) : confirmAction ? confirmLabel.c_str() : "", (currentPage > 0 ? "<" : ""),
                                             (currentPage + 1 < totalPages ? ">" : ""));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+  if (confirmAction) {  // inkbrowser fork: tell touch users how to reach the extra action
+    const std::string hint = "Hold the screen: " + confirmLabel;
+    const int hintLineHeight = renderer.getLineHeight(fontId, SETTINGS.getReaderLineCompression());
+    renderer.drawText(fontId, body.x, renderer.getScreenHeight() - hintLineHeight - 2, hint.c_str(), true,
+                      EpdFontFamily::BOLD);
+  }
   if (messageVisible) {
     GUI.drawPopup(renderer, I18N.get(message));
     return;

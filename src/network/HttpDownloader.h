@@ -80,6 +80,26 @@ class HttpDownloader {
     int* statusOut = nullptr;
     std::string* wwwAuthenticateOut = nullptr;
     bool captureErrorBody = false;
+    // inkbrowser fork: polled while connecting and waiting; return true to cancel the request.
+    std::function<bool()> shouldAbort;
+
+    // inkbrowser fork: forms, POST and cookies (all optional; defaults keep the old GET behaviour).
+    std::string method;       // "" or "GET": plain GET. "POST": send `body`.
+    std::string body;         // request body (our copy is wiped by fetchUrl when done: it may hold a password)
+    std::string contentType;  // sent with a body, e.g. application/x-www-form-urlencoded
+    // Value of the Cookie header for the address of each hop ("" = none). Called per hop, so a cookie set by
+    // a redirect answer is sent on the next hop and nothing leaks to another host.
+    std::function<std::string(const std::string& url)> cookieProvider;
+    // Every Set-Cookie header value of every answer (redirect answers included); `url` is the request address.
+    std::function<void(const std::string& url, const std::string& setCookie)> onSetCookie;
+    std::string* finalUrlOut = nullptr;  // address that gave the final answer (after redirects)
+    // inkbrowser fork: 0 = the default (60 s). Shorter for requests that are retried anyway (OPDS feeds), so a request
+    // that gets no answer right after a Wi-Fi join is repeated after 15 s instead of 60 s.
+    uint32_t timeoutMs = 0;
+    int maxRedirects = 5;                // capped at 5
+    // Deliver the body of 4xx/5xx answers to the callback too (a login page that answers 401/422) and
+    // return true for them; the status is in statusOut.
+    bool deliverErrorBodies = false;
   };
 
   static bool fetchUrl(const std::string& url, const DataCallback& onData, const FetchOptions& options);

@@ -133,6 +133,7 @@ const fui::KeyboardLayout URL_SNIPPET_LAYOUT{URL_SNIP_ROWS, 4};
 
 void KeyboardEntryActivity::onEnter() {
   Activity::onEnter();
+  haptic_feedback::keyboardTouchBuzz.store(true);  // inkbrowser fork: instant buzz on finger-down
   cursorPos = text.length();
   // URL layers are EN-arranged app tables; everything else opens on the UI
   // language's layout, or on an enabled one if the user switched that off.
@@ -162,7 +163,10 @@ void KeyboardEntryActivity::onEnter() {
   requestFullUpdate();
 }
 
-void KeyboardEntryActivity::onExit() { Activity::onExit(); }
+void KeyboardEntryActivity::onExit() {
+  haptic_feedback::keyboardTouchBuzz.store(false);
+  Activity::onExit();
+}
 
 const fui::KeyboardLayout& KeyboardEntryActivity::currentLayout() const {
   if (symbols) return fui::builtinKeyboardLayout(layoutId, shifted, true);
@@ -586,6 +590,7 @@ void KeyboardEntryActivity::loop() {
 
   if (!cursorMode && interactionsReady) {
     const bool pressedDown = mappedInput.wasScreenTouchDown(tx, ty);
+    if (pressedDown) haptic_feedback::keyTap();  // inkbrowser fork: feel every key press immediately
     int tapX = 0;
     int tapY = 0;
     const bool tapped = mappedInput.wasScreenTapped(tapX, tapY);
@@ -600,7 +605,9 @@ void KeyboardEntryActivity::loop() {
       syncSelectionToValue(result.event.value);
       const uint32_t gridBefore = gridSignature();
       if (activateValue(result.event.value, result.event.longPress)) {
-        haptic_feedback::touchAction(result.event.longPress);
+        // inkbrowser fork: real taps are only seen on release (no touch-down pulse), so buzz here
+        if (result.event.longPress) haptic_feedback::touchAction(true);
+        else if (!pressedDown) haptic_feedback::keyTap();
         // Arm the buffer's tap flash so the full repaint showing the typed
         // character also flashes the key it came from. A frame countdown
         // would clear it before a fast second tap's repaint ever paints (see

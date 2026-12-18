@@ -17,6 +17,8 @@ fo::HttpResult OpdsHttpTransport::get(const std::string& url, const fo::HttpAuth
   if (accept) options.accept = accept;
   if (acceptLanguage) options.acceptLanguage = acceptLanguage;
   options.captureErrorBody = captureErrorBody;
+  options.timeoutMs = 15000;  // inkbrowser fork: the feed fetch is retried by the activity
+
   options.statusOut = &result.status;
   if (captureErrorBody) options.wwwAuthenticateOut = &result.wwwAuthenticate;
   result.ok = HttpDownloader::fetchUrl(url, onChunk, options);

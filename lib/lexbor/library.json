@@ -1,0 +1,22 @@
+{
+  "name": "lexbor",
+  "version": "0.0.0-master-a3ef349",
+  "description": "Lexbor HTML parser subset (core, dom, html, ns, tag, css, selectors, encoding single-byte use), Apache-2.0",
+  "build": {
+    "srcDir": "../../../lexbor/source",
+    "includeDir": "../../../lexbor/source",
+    "srcFilter": [
+      "-<*>",
+      "+<lexbor/core/>",
+      "+<lexbor/dom/>",
+      "+<lexbor/html/>",
+      "+<lexbor/ns/>",
+      "+<lexbor/tag/>",
+      "+<lexbor/css/>",
+      "+<lexbor/selectors/>",
+      "+<lexbor/encoding/>",
+      "+<lexbor/ports/posix/lexbor/core/memory.c>"
+    ],
+    "flags": ["-DLEXBOR_STATIC", "-Os", "-w"]
+  }
+}

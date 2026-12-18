@@ -1,6 +1,8 @@
 #include "Epub.h"
 
 #include <Bitmap.h>
+#include <Fb2/Fb2Book.h>
+#include <Fb2/Fb2Epub.h>
 #include <FsHelpers.h>
 #include <GifImageLayout.h>
 #include <GifLimitedWriter.h>
@@ -502,6 +504,19 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss) {
 
   // Try to load existing cache first
   if (bookMetadataCache->load()) {
+    if (Fb2Book::isFb2(filepath)) {
+      // book.bin mirrors the FB2 cache; rebuild both when the FB2 cache was rebuilt or the file changed.
+      if (buildIfMissing && !Fb2Epub::cacheMatches(filepath, cachePath, *bookMetadataCache)) {
+        LOG_DBG("EBP", "FB2 cache outdated: %s", filepath.c_str());
+        bookMetadataCache = makeUniqueNoThrow<BookMetadataCache>(cachePath);
+        if (!bookMetadataCache) {
+          LOG_ERR("EBP", "OOM: FB2 metadata cache");
+          return false;
+        }
+        return Fb2Epub::build(filepath, cachePath, bookMetadataCache);
+      }
+      return true;
+    }
     if (Txt::isTxtOrMd(filepath)) {
       if (!Txt::validateCache(filepath, cachePath, bookMetadataCache->getCumulativeSize(0))) {
         LOG_DBG("EBP", "TXT/MD cache invalid or outdated: %s", filepath.c_str());
@@ -575,6 +590,9 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss) {
 
   if (Txt::isTxtOrMd(filepath)) {
     return Txt::buildTxtCache(filepath, cachePath, bookMetadataCache);
+  }
+  if (Fb2Book::isFb2(filepath)) {
+    return Fb2Epub::build(filepath, cachePath, bookMetadataCache);
   }
 
   // Cache doesn't exist or is invalid, build it
@@ -703,6 +721,11 @@ bool Epub::loadMetadata(std::string& title, std::string& author) {
   }
   metadataCache.reset();
 
+  if (Fb2Book::isFb2(filepath)) {
+    title = utf8ComposeNfc(FsHelpers::getFileNameWithoutExtension(filepath));
+    return true;
+  }
+
   ZipFile zip(filepath);
   if (!zip.open()) {
     LOG_DBG("EBP", "Could not open ePub for package metadata: %s", filepath.c_str());
@@ -759,6 +782,7 @@ bool Epub::loadSyncMetadata(SyncMetadata& metadata) {
 }
 
 bool Epub::clearCache() const {
+  if (Fb2Book::isFb2(filepath)) Fb2Epub::clearCache(filepath, cachePath);
   if (!Storage.exists(cachePath.c_str())) {
     LOG_DBG("EPB", "Cache does not exist, no action needed");
     return true;
@@ -913,7 +937,7 @@ bool Epub::generateCoverBmp(bool cropped, bool originalThresholds) const {
     return false;
   }
 
-  if (Txt::isTxtOrMd(filepath)) {
+  if (Txt::isTxtOrMd(filepath) || Fb2Book::isFb2(filepath)) {
     const bool converted = Txt::convertCoverImageToBmp(coverImageHref, getCoverBmpPath(cropped, originalThresholds), 0,
                                                        cropped, originalThresholds);
 #if CROSSPOINT_GRAY_UI
@@ -1047,6 +1071,12 @@ bool Epub::generateThumbBmpFromSource(int height) {
     setupCacheDir();
     return generateThumbBmpForCover(height, companionCover);
   }
+  if (Fb2Book::isFb2(filepath)) {
+    const std::string cover = Fb2Epub::coverImagePath(filepath, cachePath);
+    if (cover.empty()) return false;
+    setupCacheDir();
+    return generateThumbBmpForCover(height, cover);
+  }
   // Parser input and metadata outlive parsing but exceed the small task stack budget.
   auto metadata = makeUniqueNoThrow<BookMetadataCache::BookMetadata>();
   auto zip = makeUniqueNoThrow<ZipFile>(filepath);
@@ -1082,7 +1112,7 @@ bool Epub::generateThumbBmpForCover(int height, const std::string& coverImageHre
     return false;
   }
 
-  if (Txt::isTxtOrMd(filepath)) {
+  if (Txt::isTxtOrMd(filepath) || Fb2Book::isFb2(filepath)) {
     const bool converted = Txt::convertCoverImageToBmp(coverImageHref, getThumbBmpPath(height), height);
 #if CROSSPOINT_GRAY_UI_FULL_TONE
     if (converted) markThumbWithoutGray(getThumbBmpPath(height));
@@ -1241,6 +1271,9 @@ bool Epub::readItemContentsToStream(const std::string& itemHref, Print& out, con
   if (Txt::isTxtOrMd(filepath)) {
     return Txt::streamTxtToHtml(filepath, out);
   }
+  if (Fb2Book::isFb2(filepath)) {
+    return Fb2Epub::streamItem(filepath, cachePath, itemHref, out);
+  }
 
   const std::string path = FsHelpers::normalisePath(itemHref);
 
@@ -1282,6 +1315,9 @@ bool Epub::getItemSize(const std::string& itemHref, size_t* size) const {
       return true;
     }
     return false;
+  }
+  if (Fb2Book::isFb2(filepath)) {
+    return Fb2Epub::itemSize(filepath, cachePath, itemHref, size);
   }
   const std::string path = FsHelpers::normalisePath(itemHref);
   return ZipFile(filepath).getInflatedFileSize(path.c_str(), size);

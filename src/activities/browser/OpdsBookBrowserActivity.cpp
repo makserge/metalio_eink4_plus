@@ -1,6 +1,7 @@
 #include "OpdsBookBrowserActivity.h"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include <FontCacheManager.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
@@ -324,7 +325,27 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
 
   const std::string url = UrlUtils::buildUrl(server.url, path);
   OpdsFeedParser parser;
-  const auto status = opdsClient.fetchFeed(url, parser);
+  // inkbrowser fork: while a feed loads, allocations of 256 bytes and more go to PSRAM (the default limit is 4096).
+  // The parser and the TLS session make thousands of small allocations that otherwise fragment the ~50 KB of
+  // internal RAM left with Wi-Fi on, until no 17 KB block is left for a TLS record and the connection dies.
+  struct PsramPreferred {
+    PsramPreferred() { heap_caps_malloc_extmem_enable(256); }
+    ~PsramPreferred() { heap_caps_malloc_extmem_enable(4096); }  // CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL
+  } psramPreferred;
+  // The first requests after a Wi-Fi join stall or end early (see phase1-status.md), which shows
+  // up as a failed fetch or a truncated feed. Try again a few times before giving up.
+  auto status = opdsClient.fetchFeed(url, parser);
+  for (int retry = 0; retry < 3 && (status == freeink::opds::OpdsClient::FetchStatus::ParseFailed ||
+                                    status == freeink::opds::OpdsClient::FetchStatus::FetchFailed);
+       retry++) {
+    LOG_INF("OPDS", "feed failed (%d), retry %d", static_cast<int>(status), retry + 1);
+    for (int i = 0; i < 60; i++) {  // 3 s pause; Back cancels
+      if (mappedInput.isPressed(MappedInputManager::Button::Back)) break;
+      delay(50);
+    }
+    parser.reset();
+    status = opdsClient.fetchFeed(url, parser);
+  }
   // The token state may have changed (renewed, or cleared on failure); persist
   // only when an auth handshake actually ran.
   if (opdsClient.tokensDirty()) persistTokens();

@@ -1,0 +1,11 @@
+{
+  "name": "Fb2",
+  "version": "0.1.0",
+  "description": "Streaming, low-RAM FictionBook 2 (.fb2 / .fb2.zip) parser with an SD-card cache",
+  "build": {
+    "libLDFMode": "deep+",
+    "srcFilter": [
+      "+<*.cpp>"
+    ]
+  }
+}
