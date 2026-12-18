@@ -984,16 +984,21 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
       out.error = "file not found: " + path;
       return false;
     }
-    static uint8_t chunk[2048];
+    // inkbrowser fork: PSRAM chunk (was a static 2 KB in internal DRAM); small stack buffer as fallback.
+    uint8_t smallChunk[256];
+    uint8_t* chunk = static_cast<uint8_t*>(heap_caps_malloc(2048, MALLOC_CAP_SPIRAM));
+    const size_t chunkSize = chunk ? 2048 : sizeof(smallChunk);
+    if (!chunk) chunk = smallChunk;
     fetched = true;
     for (;;) {
-      const int n = file.read(chunk, sizeof(chunk));
+      const int n = file.read(chunk, chunkSize);
       if (n <= 0) break;
       if (!append(chunk, static_cast<size_t>(n))) {
         fetched = false;
         break;
       }
     }
+    if (chunk != smallChunk) heap_caps_free(chunk);
     file.close();
     status = 200;
   } else {

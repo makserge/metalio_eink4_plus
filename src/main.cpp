@@ -84,7 +84,9 @@
 // where CONFIG_ARDUINO_LOOP_STACK_SIZE from sdkconfig is baked in and ignored.
 // Vector-font boards only: without TTF the stock loop stack has always sufficed,
 // and non-PSRAM boards need the 16KB back in DRAM.
-SET_LOOP_TASK_STACK_SIZE(24 * 1024)
+// inkbrowser fork: 16 KB (was 24 KB). HEAP showed loopTask stack high-water free = 19176 B of 24576
+// (about 5.4 KB used at peak, bytes on ESP-IDF), so 16 KB still leaves 10 KB of headroom.
+SET_LOOP_TASK_STACK_SIZE(16 * 1024)
 #endif
 
 GfxRenderer renderer(display);
@@ -1320,10 +1322,15 @@ void loop() {
         logSerial.print("OPDSWEB_BUILTIN\nOPDS_EXISTS\n");
       } else if (cmd == "HEAP") {
         // inkbrowser fork (test only): CMD:HEAP lists tasks (stack high-water marks) and the internal heap.
-        static char taskBuf[1400];
-        vTaskList(taskBuf);
-        logSerial.print("HEAP_TASKS name state prio stack-free(words) num\n");
-        logSerial.print(taskBuf);
+        // 1400 bytes from PSRAM on demand instead of a static in internal DRAM (falls back to internal heap).
+        char* taskBuf = static_cast<char*>(heap_caps_malloc(1400, MALLOC_CAP_SPIRAM));
+        if (!taskBuf) taskBuf = static_cast<char*>(malloc(1400));
+        if (taskBuf) {
+          vTaskList(taskBuf);
+          logSerial.print("HEAP_TASKS name state prio stack-free(bytes on ESP-IDF) num\n");
+          logSerial.print(taskBuf);
+          free(taskBuf);  // heap_caps_malloc memory is released with free()
+        }
         multi_heap_info_t info;
         heap_caps_get_info(&info, MALLOC_CAP_INTERNAL);
         logSerial.printf("HEAP_INTERNAL free=%u largest=%u minfree=%u allocatedBlocks=%u freeBlocks=%u total=%u\n",

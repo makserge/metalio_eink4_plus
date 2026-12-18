@@ -491,7 +491,7 @@ FeedResult syncFeed(FeedContext& c) {
     std::snprintf(e, sizeof(e), "HTTP %d", status);
     r.error = e;
   } else {
-    r.error = timedOut ? "time limit" : (c.opt.shouldAbort && c.opt.shouldAbort()) ? "cancelled" : "no answer";
+    r.error = timedOut ? "time limit" : (c.opt.shouldAbort && c.opt.shouldAbort()) ? "cancelled" : !c.http.tcpConnected() ? "no connection" : "no answer";
   }
   if (tooBig) r.error = "feed too large";
   if (timedOut && r.error.empty()) r.error = "time limit (partly synced)";
@@ -656,7 +656,7 @@ bool syncAll(const Jobs& jobs, Results& out, const Options& options, const Progr
   PsVector<uint8_t> retried(jobs.size(), 0);
   const auto isTransportFailure = [](const FeedResult& r) {
     // syncFeed maps every http.GET() < 0 (connect / TLS handshake failure or timeout, empty read) to status 0
-    // + "no answer"; HTTP statuses, parse errors, "time limit", "cancelled", memory errors have other texts.
+    // + "no answer" (TCP was up: worth a retry) or "no connection" (TCP connect failed: not retried); HTTP statuses, parse errors, "time limit", "cancelled", memory errors have other texts.
     return !r.ok && r.status == 0 && r.error == "no answer";
   };
   const auto pauseAbortable = [&](const uint32_t ms) {

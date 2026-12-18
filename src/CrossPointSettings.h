@@ -302,6 +302,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t characterSpacing = CHARACTER_SPACING_OFFSET;
   int8_t getCharacterSpacing() const { return static_cast<int8_t>(characterSpacing - CHARACTER_SPACING_OFFSET); }
   uint8_t textAntiAliasing = 1;
+  // Reader page turn speed (EPDiy panels): 0 = Quality (default, anti-aliased text,
+  // the full GC16 pass), 1 = Fast (black/white text drawn with the short DU table,
+  // a quality cleanup page every PAGE_TURN_FAST_MAX_INTERVAL turns or sooner).
+  static constexpr uint8_t PAGE_TURN_QUALITY = 0;
+  static constexpr uint8_t PAGE_TURN_FAST = 1;
+  static constexpr int PAGE_TURN_FAST_MAX_INTERVAL = 10;
+  uint8_t pageTurnSpeed = PAGE_TURN_QUALITY;
   // Short power button click behaviour
   uint8_t shortPwrBtn = IGNORE;
   // Power double click (see hasPowerDoubleClick()); Ignore disables the

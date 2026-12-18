@@ -923,18 +923,23 @@ void GfxRenderer::composeGrayImageRows(const int y0, const int y1) const {
   // Two pixels per byte, left one in the high nibble. Most 8-pixel runs carry
   // no recorded gray, and a framebuffer pixel is shown as 0 or 15 in every mode,
   // so those runs are expanded from their framebuffer byte by table.
-  static uint32_t expand[256];
-  if (expand[0x00] == 0) {
-    for (int b = 0; b < 256; ++b) {
-      uint8_t bytes[4];
-      for (int k = 0; k < 4; ++k) {
-        const uint8_t hi = (b & (0x80 >> (2 * k))) ? 0 : 15;
-        const uint8_t lo = (b & (0x40 >> (2 * k))) ? 0 : 15;
-        bytes[k] = static_cast<uint8_t>((hi << 4) | lo);
+  // inkbrowser fork: built at compile time, so it lives in flash (rodata), not in 1 KB of internal DRAM.
+  struct ExpandTable {
+    uint32_t v[256];
+    constexpr ExpandTable() : v() {
+      for (int b = 0; b < 256; ++b) {
+        uint32_t w = 0;
+        for (int k = 0; k < 4; ++k) {
+          const uint32_t hi = (b & (0x80 >> (2 * k))) ? 0u : 15u;
+          const uint32_t lo = (b & (0x40 >> (2 * k))) ? 0u : 15u;
+          w |= ((hi << 4) | lo) << (8 * k);  // byte k in memory order (little-endian, as the old memcpy)
+        }
+        v[b] = w;
       }
-      memcpy(&expand[b], bytes, 4);
     }
-  }
+  };
+  static constexpr ExpandTable kExpandTable;
+  const uint32_t* const expand = kExpandTable.v;
   static constexpr uint64_t kAllFollow = 0x0101010101010101ULL * GRAY_FOLLOWS_FB;
   uint8_t* out = grayImage_ + static_cast<size_t>(y0) * (panelWidth / 2);
   for (int py = y0; py < y1; ++py) {

@@ -102,7 +102,7 @@ class RssStore {
   // Default feeds, offered once per device. Order = order for a brand-new install.
   // seedVersion_ ("seeded" in feeds.json, old files hold the boolean true = version 1): when it is below
   // SEED_VERSION, missing defaults are appended once and the version is raised, so removed feeds stay removed.
-  static constexpr int SEED_VERSION = 2;
+  static constexpr int SEED_VERSION = 3;
   struct SeedFeed {
     const char* url;
     const char* title;
@@ -110,7 +110,6 @@ class RssStore {
   static constexpr SeedFeed SEED_FEEDS[] = {
       {"https://feeds.bbci.co.uk/news/rss.xml", "BBC News"},
       {"https://news.ycombinator.com/rss", "Hacker News"},
-      {"https://habr.com/ru/rss/articles/", "Habr"},
   };
   PsVector<RssFeed> feeds_;
   int seedVersion_ = 0;

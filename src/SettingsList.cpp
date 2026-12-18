@@ -129,6 +129,11 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
   emit(SettingInfo::Toggle(StrId::STR_TEXT_AA, &CrossPointSettings::textAntiAliasing, "textAntiAliasing",
                            StrId::STR_CAT_READER)
            .withTextSettings());
+#if FREEINK_DRIVER_EPDIY
+  emit(SettingInfo::Enum(StrId::STR_PAGE_TURN_SPEED, &CrossPointSettings::pageTurnSpeed,
+                         {StrId::STR_PAGE_TURN_QUALITY, StrId::STR_PAGE_TURN_FAST}, "pageTurnSpeed",
+                         StrId::STR_CAT_READER));
+#endif
   emit(SettingInfo::Enum(StrId::STR_IMAGES, &CrossPointSettings::imageRendering,
                          {StrId::STR_IMAGES_DISPLAY, StrId::STR_IMAGES_PLACEHOLDER, StrId::STR_IMAGES_SUPPRESS,
                           StrId::STR_IMAGES_DISPLAY_BW},

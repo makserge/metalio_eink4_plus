@@ -25,6 +25,13 @@
 #include <iterator>
 #include <limits>
 
+#if FREEINK_DRIVER_EPDIY
+// SDK EpdiyDriver.cpp: quick B/W page turn flag (additive, inkbrowser fork).
+namespace freeink {
+void epdiySetFastTurn(bool fast);
+}
+#endif
+
 #include "../../util/BookmarkFile.h"
 #include "BookFontSystem.h"
 #include "BookmarkEntry.h"
@@ -2441,8 +2448,27 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   const bool pageHasImagesNeedingDecode = pageHasImages && page->hasImagesNeedingDecode();
   const bool manualRefreshPending = forcedRefreshPending;
   forcedRefreshPending = false;
+  // Page turn speed Fast (EPDiy panel): an ordinary page goes out as plain B/W
+  // with the short DU table (no gray pass, which would force the 585 ms GC16
+  // frame). Every PAGE_TURN_FAST_MAX_INTERVAL turns (or the refresh frequency if
+  // lower), on image pages and on a manual/scheduled cleanup, the page takes the
+  // quality path: HALF refresh plus anti-aliasing, as with Quality.
+  bool fastTurn = false;
+#if FREEINK_DRIVER_EPDIY
+  if (SETTINGS.pageTurnSpeed == CrossPointSettings::PAGE_TURN_FAST && !pageHasImages && !manualRefreshPending &&
+      pagesUntilFullRefresh > 1) {
+    const int interval = std::min(SETTINGS.getRefreshFrequency(), CrossPointSettings::PAGE_TURN_FAST_MAX_INTERVAL);
+    if (fastTurnsSinceClean + 1 < interval) {
+      fastTurn = true;
+      ++fastTurnsSinceClean;
+    } else {
+      pagesUntilFullRefresh = 1;  // this page is the cleanup page
+    }
+  }
+#endif
+  if (!fastTurn && (manualRefreshPending || pageHasImages || pagesUntilFullRefresh <= 1)) fastTurnsSinceClean = 0;
   const bool cleanImageBasePending = manualRefreshPending || pagesUntilFullRefresh <= 1;
-  const bool needsTextGrayscale = SETTINGS.textAntiAliasing;
+  const bool needsTextGrayscale = SETTINGS.textAntiAliasing && !fastTurn;
   const bool needsAnyGrayscale = needsTextGrayscale || pageHasImages;
   const bool absoluteImageGrayscale =
       pageHasImages && !gpio.deviceIsX3() &&
@@ -2518,7 +2544,15 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       pagesUntilFullRefresh--;
     }
   } else {
+#if FREEINK_DRIVER_EPDIY
+    // Set only for the planning of this one blocking frame (planDraw runs inside
+    // the call), cleared again straight after so UI frames keep their rules.
+    freeink::epdiySetFastTurn(fastTurn);
+#endif
     ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh);
+#if FREEINK_DRIVER_EPDIY
+    freeink::epdiySetFastTurn(false);
+#endif
   }
   const auto tDisplay = millis();
 

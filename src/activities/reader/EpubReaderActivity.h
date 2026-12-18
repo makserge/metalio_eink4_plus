@@ -249,6 +249,8 @@ class EpubReaderActivity final : public ReaderActivity {
   bool overlayGrayFrame = false;
   // The page on screen went out with a grayscale pass (images or AA text).
   bool pageShownWithGrays = false;
+  // "Page turn speed: Fast": quick B/W turns since the last quality (cleanup) page.
+  int fastTurnsSinceClean = 0;
   void endOverlayGrayFrame();
   void openOverlay(Overlay target);
   void closeOverlayToPage();
