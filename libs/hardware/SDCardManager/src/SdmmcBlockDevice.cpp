@@ -11,13 +11,10 @@
 #include "esp_heap_caps.h"
 #include "sdmmc_cmd.h"
 
-// Use the firmware serial logger when available; IDF logs may use another console.
-#if __has_include(<Logging.h>)
-#include <Logging.h>
-#else
+// inkbrowser fork: always the IDF logger. The firmware logger (Logging.h) lives in a library that is linked
+// BEFORE this one, which gave "undefined reference to MySerialImpl::instance" at link time.
 #include "esp_log.h"
 #define LOG_INF ESP_LOGI
-#endif
 
 // PSRAM read cache. Adapted from gregbarbosa/freeink-sdk (MIT), branch speedink/v2.0,
 // commits 7ca3648 "PSRAM sector read cache" and f0fad7a "flag cached read failures".
