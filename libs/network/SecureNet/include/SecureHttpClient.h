@@ -1,5 +1,6 @@
 #pragma once
 #if defined(ESP_PLATFORM)
+#include <esp_log.h>
 #include <esp_wifi.h>  // inkbrowser fork: before any namespace
 #endif
 
@@ -40,7 +41,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -59,7 +62,20 @@ inline int netDiagRssi() {
   wifi_ap_record_t ap;
   return esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
 }
-#define NETDIAG(...) Serial.printf("[NetDiag] " __VA_ARGS__)
+// The app's lib/Logging redefines `Serial` to MySerialImpl::instance (declared, never defined), so printing through the
+// macro from an inline function that ends up emitted in an app translation unit fails to link, and removing the macro
+// leaves `Serial` undeclared (the core defines it as a macro too). Print through the IDF logger instead (tag NetDiag).
+__attribute__((format(printf, 1, 2))) inline void netDiagPrintf(const char* fmt, ...) {
+  char buf[192];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  size_t n = strlen(buf);
+  while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+  esp_log_write(ESP_LOG_INFO, "NetDiag", "[NetDiag] %s\n", buf);
+}
+#define NETDIAG(...) ::freeink::netDiagPrintf(__VA_ARGS__)
 #else
 inline int netDiagRssi() { return 0; }
 #define NETDIAG(...) ((void)0)
