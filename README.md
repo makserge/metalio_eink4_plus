@@ -314,12 +314,21 @@ This fork adds a web browser, a reader API, an optional proxy client, FB2 books 
 - [Lexbor](https://github.com/lexbor/lexbor) (Apache-2.0) — HTML parser used by the web browser (`lib/lexbor/`, see its `LICENSE-lexbor` and `NOTICE-lexbor`).
 - [ArduinoJson](https://arduinojson.org) (MIT) — JSON for the reader API and the proxy client.
 
-**Reviewed for ideas (no code copied so far; this list will name any code that is ported)**
+- Third-party libraries as used by CrossPoint itself (wolfSSL, FreeType and stb_truetype, expat, JPEGDEC, PNGdec, miniz and others): see their licences under `licenses/` and in the library folders.
 
-- [CrossInk](https://github.com/uxjulia/CrossInk), [CrossDink](https://github.com/prokrypt/CrossDink), [YACP](https://github.com/Sichroteph/YACP) — other CrossPoint forks (all MIT).
-- Metalio forks and SDK forks: [crossink-xray](https://github.com/glaucon1984/crossink-xray), [OrbitInk](https://github.com/Springwip/OrbitInk), [freeink-sdk (SpeedInk branches)](https://github.com/gregbarbosa/freeink-sdk), [metalio-crosspoint-public](https://github.com/bartiprime/metalio-crosspoint-public).
+**Code and ideas adapted from other projects (all MIT; each source file names its origin in a comment)**
 
-**Services used by default:** [Hacker News](https://news.ycombinator.com) as the start page and [Project Gutenberg](https://www.gutenberg.org) as an example OPDS catalog.
+- [CrossDink](https://github.com/prokrypt/CrossDink) (prokrypt) — structure of the SD write-behind buffer (`src/network/SdWriteBehind.*`) and of the overlapped chapter inflate on the second core (`lib/Epub/Epub/HtmlInflateStream.*`).
+- [freeink-sdk, SpeedInk branches](https://github.com/gregbarbosa/freeink-sdk) (gregbarbosa) — the PSRAM sector read cache of the SD driver (commits 7ca3648 and f0fad7a).
+- [crossink-xray / its freeink-sdk fork](https://github.com/glaucon1984/freeink-sdk) (glaucon1984) — the shorter TPS65185 wake wait (3c3f4c3) and the early panel power-up with `expectFrame()` (fb0bf8d, d68d01e).
+- [YACP](https://github.com/Sichroteph/YACP) (Sichroteph) — the idea of joining Wi-Fi with the scanned BSSID and channel.
+
+**Reviewed for ideas only, no code copied**
+
+- [CrossInk](https://github.com/uxjulia/CrossInk), [OrbitInk](https://github.com/Springwip/OrbitInk), [metalio-crosspoint-public](https://github.com/bartiprime/metalio-crosspoint-public).
+- [Book32 / InkDeck](https://github.com/rolohaun/Book32) is AGPL-3.0: it was read for ideas only and no code from it is in this tree.
+
+**Services used by default:** [Hacker News](https://news.ycombinator.com) as the browser start page and as a test RSS feed, [BBC News](https://feeds.bbci.co.uk/news/rss.xml) and [Habr](https://habr.com) as test RSS feeds, and [Project Gutenberg](https://www.gutenberg.org) as an example OPDS catalog.
 
 Licences stay with their authors; see `LICENSE` and `licenses/`.
 

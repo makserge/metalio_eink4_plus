@@ -650,6 +650,41 @@ bool syncAll(const Jobs& jobs, Results& out, const Options& options, const Progr
     if (!out[jobs.size()].ok) progress.failedFeeds++;
     if (onProgress) onProgress(progress);
   }
+  // Retry of feeds that failed at the transport level (right after a Wi-Fi join the router may stall the first
+  // connections). Once per feed: fresh connection, short pause, abort polled during the wait.
+  PsVector<uint16_t> retryable;       // transport failures not retried yet (visited after the first pass)
+  PsVector<uint8_t> retried(jobs.size(), 0);
+  const auto isTransportFailure = [](const FeedResult& r) {
+    // syncFeed maps every http.GET() < 0 (connect / TLS handshake failure or timeout, empty read) to status 0
+    // + "no answer"; HTTP statuses, parse errors, "time limit", "cancelled", memory errors have other texts.
+    return !r.ok && r.status == 0 && r.error == "no answer";
+  };
+  const auto pauseAbortable = [&](const uint32_t ms) {
+    const uint32_t t = millis();
+    while (millis() - t < ms) {
+      if (options.shouldAbort && options.shouldAbort()) return false;
+      vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return !(options.shouldAbort && options.shouldAbort());
+  };
+  // One extra attempt for jobs[i] (out[i] holds the failed first result). Replaces out[i]; true when it is ok now.
+  const auto retryFeed = [&](const uint16_t i) {
+    retried[i] = 1;
+    http->end();  // fresh connection
+    if (!pauseAbortable(1500)) return false;
+    FeedContext ctx{*http, jobs[i], options, progress, onProgress, images};
+    FeedResult second = syncFeed(ctx);
+    LOG_INF("RSS", "retry %s: %s%s%s", std::string(jobs[i].url.c_str()).c_str(), second.ok ? "ok" : "failed",
+            second.ok ? "" : ", ", second.ok ? "" : second.error.c_str());
+    if (!second.ok) {
+      const std::string merged = std::string(out[i].error.c_str()) + "; retry: " + std::string(second.error.c_str());
+      second.error.assign(merged.data(), merged.size());
+    }
+    out[i] = std::move(second);
+    return out[i].ok;
+  };
+
+  bool firstFeed = true;
   for (const uint16_t i : order) {
     if (options.shouldAbort && options.shouldAbort()) {
       aborted = true;
@@ -660,8 +695,33 @@ bool syncAll(const Jobs& jobs, Results& out, const Options& options, const Progr
     if (onProgress) onProgress(progress);
     FeedContext ctx{*http, jobs[i], options, progress, onProgress, images};
     out[i] = syncFeed(ctx);
+    if (firstFeed && isTransportFailure(out[i]) && !(options.shouldAbort && options.shouldAbort())) {
+      // The very first feed hit the stall: consume it now with one immediate extra attempt.
+      setLabel(progress, "Retrying first feed");
+      if (onProgress) onProgress(progress);
+      retryFeed(i);
+    } else if (isTransportFailure(out[i])) {
+      retryable.push_back(i);
+    }
+    firstFeed = false;
     if (!out[i].ok) progress.failedFeeds++;
     if (onProgress) onProgress(progress);
+  }
+  // Retry pass (no total time budget exists in Options; each retry has its own per-feed limit).
+  if (!aborted && !retryable.empty()) {
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "Retrying %u feeds", (unsigned)retryable.size());
+    setLabel(progress, buf);
+    if (onProgress) onProgress(progress);
+    for (const uint16_t i : retryable) {
+      if (options.shouldAbort && options.shouldAbort()) {
+        aborted = true;
+        break;
+      }
+      if (retried[i] || !isTransportFailure(out[i])) continue;
+      if (retryFeed(i) && progress.failedFeeds > 0) progress.failedFeeds--;
+      if (onProgress) onProgress(progress);
+    }
   }
   if (aborted) {
     for (FeedResult& r : out)
