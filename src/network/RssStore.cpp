@@ -113,8 +113,21 @@ std::string RssStore::normalizeUrl(const std::string& in) {
 
 bool RssStore::load() {
   release();
+  seeded_ = false;
   PsBuffer buf;
-  if (!readFileToPs("RSS", RssPaths::FEEDS, MAX_FILE_BYTES, buf)) return !Storage.exists(RssPaths::FEEDS);
+  if (!readFileToPs("RSS", RssPaths::FEEDS, MAX_FILE_BYTES, buf)) {
+    if (Storage.exists(RssPaths::FEEDS)) return false;
+    // First load ever (no feeds.json): seed the test feed once. The "seeded" marker in feeds.json keeps it
+    // from coming back after the user removes it.
+    RssFeed f;
+    f.url = SEED_FEED_URL;
+    f.title = SEED_FEED_TITLE;
+    f.hash = fnv1a32(f.url.data(), f.url.size());
+    feeds_.push_back(std::move(f));
+    seeded_ = true;
+    if (!save()) LOG_ERR("RSS", "default feed not saved (kept in memory)");
+    return true;
+  }
   JsonDocument doc(JsonPsramAllocator::instance());
   const DeserializationError err = deserializeJson(doc, buf.data(), buf.size());
   buf.release();
@@ -122,6 +135,7 @@ bool RssStore::load() {
     LOG_ERR("RSS", "feeds.json unreadable: %s", err.c_str());
     return false;
   }
+  seeded_ = doc["seeded"] | false;
   JsonArrayConst arr = doc["feeds"].as<JsonArrayConst>();
   feeds_.reserve(std::min(arr.size(), MAX_FEEDS));
   for (JsonObjectConst o : arr) {
@@ -148,6 +162,7 @@ bool RssStore::load() {
 bool RssStore::save() const {
   JsonDocument doc(JsonPsramAllocator::instance());
   doc["v"] = FILE_VERSION;
+  if (seeded_) doc["seeded"] = true;
   JsonArray arr = doc["feeds"].to<JsonArray>();
   for (const RssFeed& f : feeds_) {
     JsonObject o = arr.add<JsonObject>();

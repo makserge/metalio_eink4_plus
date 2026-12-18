@@ -93,10 +93,161 @@ std::string resolveImage(const RssItem& it, const PsString& articleLink, const s
   return img;
 }
 
+// ---- feed autodiscovery (a plain site address answers with an HTML page) ---------------------------------------
+
+constexpr size_t HTML_SCAN_BYTES = 64 * 1024;  // how much of the page is kept and scanned for <link rel=alternate>
+constexpr size_t MAX_TAG_BYTES = 2048;         // a <link ...> tag longer than this is ignored
+
+inline bool isWs(const char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f'; }
+inline char lower(const char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; }
+
+// Case-insensitive: does [s, s+n) start with the (lower-case) literal?
+bool startsWithCi(const char* s, const size_t n, const char* lit) {
+  const size_t m = std::strlen(lit);
+  if (n < m) return false;
+  for (size_t i = 0; i < m; i++)
+    if (lower(s[i]) != lit[i]) return false;
+  return true;
+}
+
+bool equalsCi(const char* s, const size_t n, const char* lit) {
+  return std::strlen(lit) == n && startsWithCi(s, n, lit);
+}
+
+// First bytes of a body without leading BOM / white space.
+void skipLead(const char*& s, size_t& n) {
+  if (n >= 3 && static_cast<uint8_t>(s[0]) == 0xEF && static_cast<uint8_t>(s[1]) == 0xBB &&
+      static_cast<uint8_t>(s[2]) == 0xBF) {
+    s += 3;
+    n -= 3;
+  }
+  while (n > 0 && isWs(*s)) {
+    s++;
+    n--;
+  }
+}
+
+// The answer is an HTML page (not a feed): Content-Type text/html unless the body is clearly XML, or the body
+// starts with <!doctype html / <html.
+bool looksLikeHtml(const char* d, size_t n, const std::string& contentType) {
+  skipLead(d, n);
+  if (startsWithCi(d, n, "<!doctype html") || startsWithCi(d, n, "<html")) return true;
+  if (contentType.find("text/html") == std::string::npos) return false;
+  return !(startsWithCi(d, n, "<?xml") || startsWithCi(d, n, "<rss") || startsWithCi(d, n, "<feed") ||
+           startsWithCi(d, n, "<rdf"));
+}
+
+// Replaces "&amp;" by "&" (the only entity that matters in an address).
+void unescapeAmp(std::string& s) {
+  size_t p = 0;
+  while ((p = s.find("&amp;", p)) != std::string::npos) s.replace(p, 5, "&"), p++;
+}
+
+// Looks at one <link ...> tag body [p, e) (after "<link"): true and `href` set when it is
+// rel=alternate with type application/rss+xml or application/atom+xml.
+bool feedLinkTag(const char* p, const char* e, std::string& href) {
+  bool rel = false, type = false;
+  std::string h;
+  while (p < e) {
+    while (p < e && (isWs(*p) || *p == '/')) p++;
+    const char* name = p;
+    while (p < e && !isWs(*p) && *p != '=' && *p != '/') p++;
+    const size_t nameLen = static_cast<size_t>(p - name);
+    while (p < e && isWs(*p)) p++;
+    const char* val = p;
+    size_t valLen = 0;
+    if (p < e && *p == '=') {
+      p++;
+      while (p < e && isWs(*p)) p++;
+      if (p < e && (*p == '"' || *p == '\'')) {
+        const char q = *p++;
+        val = p;
+        while (p < e && *p != q) p++;
+        valLen = static_cast<size_t>(p - val);
+        if (p < e) p++;
+      } else {
+        val = p;
+        while (p < e && !isWs(*p)) p++;
+        valLen = static_cast<size_t>(p - val);
+      }
+    } else {
+      valLen = 0;
+    }
+    if (nameLen == 0) continue;
+    if (equalsCi(name, nameLen, "rel")) {
+      // a space separated token list: "alternate", "alternate feed" ...
+      const char* t = val;
+      const char* te = val + valLen;
+      while (t < te) {
+        while (t < te && isWs(*t)) t++;
+        const char* s = t;
+        while (t < te && !isWs(*t)) t++;
+        if (equalsCi(s, static_cast<size_t>(t - s), "alternate")) rel = true;
+      }
+    } else if (equalsCi(name, nameLen, "type")) {
+      const char* te = val;
+      while (te < val + valLen && *te != ';' && !isWs(*te)) te++;
+      const size_t tl = static_cast<size_t>(te - val);
+      type = equalsCi(val, tl, "application/rss+xml") || equalsCi(val, tl, "application/atom+xml");
+    } else if (equalsCi(name, nameLen, "href")) {
+      h.assign(val, std::min(valLen, static_cast<size_t>(RssStore::MAX_URL_BYTES)));
+    }
+  }
+  if (!rel || !type || h.empty()) return false;
+  href = h;
+  return true;
+}
+
+// Scans the first bytes of an HTML page for the first <link rel="alternate" type="application/rss+xml|atom+xml"
+// href="...">. Bounded: single pass over `n` bytes, no allocation except the result. The address is resolved
+// against `base` (the page address) and must be http(s).
+bool discoverFeedUrl(const char* html, const size_t n, const std::string& base, std::string& out) {
+  const char* p = html;
+  const char* const end = html + n;
+  while (p < end) {
+    const char* lt = static_cast<const char*>(std::memchr(p, '<', static_cast<size_t>(end - p)));
+    if (!lt) break;
+    p = lt + 1;
+    if (startsWithCi(lt, static_cast<size_t>(end - lt), "<!--")) {  // comments may hold commented-out links
+      const char* c = lt + 4;
+      while (c + 2 < end && !(c[0] == '-' && c[1] == '-' && c[2] == '>')) c++;
+      p = c + 2 < end ? c + 3 : end;
+      continue;
+    }
+    if (!startsWithCi(lt, static_cast<size_t>(end - lt), "<link") || lt + 5 >= end || !(isWs(lt[5]) || lt[5] == '/'))
+      continue;
+    // find the closing '>' outside quotes, at most MAX_TAG_BYTES
+    const char* q = lt + 5;
+    const char* lim = std::min(end, lt + MAX_TAG_BYTES);
+    char quote = 0;
+    while (q < lim && (quote || *q != '>')) {
+      if (quote) {
+        if (*q == quote) quote = 0;
+      } else if (*q == '"' || *q == '\'') {
+        quote = *q;
+      }
+      q++;
+    }
+    if (q >= lim) continue;  // unterminated or too long
+    std::string href;
+    if (feedLinkTag(lt + 5, q, href)) {
+      unescapeAmp(href);
+      std::string abs;
+      if (freeink::SecureHttpClient::resolveUrl(base, href, abs) &&
+          (abs.rfind("http://", 0) == 0 || abs.rfind("https://", 0) == 0) && abs.size() <= RssStore::MAX_URL_BYTES) {
+        out = abs;
+        return true;
+      }
+    }
+    p = q;
+  }
+  return false;
+}
+
 // Saves the linked page of an article as raw HTML (<hash>.html) for WebPageProbe to extract on opening.
-uint32_t savePage(FeedContext& c, const std::string& link, const uint32_t itemHash,
+uint32_t savePage(FeedContext& c, const uint32_t feedHash, const std::string& link, const uint32_t itemHash,
                   const std::function<bool()>& abortFn) {
-  const std::string path = RssPaths::pagePath(c.job.hash, itemHash);
+  const std::string path = RssPaths::pagePath(feedHash, itemHash);
   const std::string part = path + ".part";
   if (Storage.exists(part.c_str())) Storage.remove(part.c_str());
   HalFile file;
@@ -135,7 +286,8 @@ uint32_t savePage(FeedContext& c, const std::string& link, const uint32_t itemHa
 FeedResult syncFeed(FeedContext& c) {
   FeedResult r;
   r.hash = c.job.hash;
-  const std::string url(c.job.url.c_str());
+  std::string url(c.job.url.c_str());   // replaced by the discovered feed address after an HTML answer
+  uint32_t feedHash = c.job.hash;       // names the article folder: follows `url` (r.hash keeps the job's hash)
   const uint32_t t0 = millis();
   bool timedOut = false;
   const std::function<bool()> abortFn = [&]() {
@@ -220,7 +372,7 @@ FeedResult syncFeed(FeedContext& c) {
     if (textBytes == 0) readable.append("<p>(The feed has no text for this article. Hold the article to fetch the web page.)</p>\n");
     RssText::toPlain(body.data(), body.size(), isHtml, a.snippet, SNIPPET_BYTES);
 
-    if (!writeFileAtomic("RSS", RssPaths::articlePath(c.job.hash, h), readable.data(), readable.size())) {
+    if (!writeFileAtomic("RSS", RssPaths::articlePath(feedHash, h), readable.data(), readable.size())) {
       writeFailed = true;
       return false;  // SD full or gone: stop this feed
     }
@@ -236,29 +388,44 @@ FeedResult syncFeed(FeedContext& c) {
     return true;
   };
 
+  int status = 0;
+  size_t bytes = 0;
+  // Two rounds at most: the address as given, then (one hop only) the feed found on an HTML page.
+  for (int hop = 0; hop < 2; hop++) {
   RssParser parser(onItem, MAX_ITEMS_PARSED);
   if (parser.failed()) {
     r.error = "out of memory";
     return r;
   }
   if (!c.http.begin(url)) {
-    r.error = "bad address";
+    r.error = hop == 0 ? "bad address" : "bad feed address";
     return r;
   }
   c.http.addHeader("Accept",
                    "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5");
-  if (!c.job.etag.empty()) c.http.addHeader("If-None-Match", c.job.etag.c_str());
-  if (!c.job.lastModified.empty()) c.http.addHeader("If-Modified-Since", c.job.lastModified.c_str());
+  if (hop == 0 && !c.job.etag.empty()) c.http.addHeader("If-None-Match", c.job.etag.c_str());
+  if (hop == 0 && !c.job.lastModified.empty()) c.http.addHeader("If-Modified-Since", c.job.lastModified.c_str());
 
-  size_t bytes = 0;
+  bytes = 0;
   size_t drained = 0;
   bool tooBig = false;
-  const int status = c.http.GET(
+  PsBuffer page(HTML_SCAN_BYTES);  // first bytes of an HTML answer (stays empty, no allocation, for a feed)
+  int kind = 0;                    // 0 = first chunk not seen, 1 = HTML page, 2 = feed
+  status = c.http.GET(
       [&](const uint8_t* d, const size_t n) {
         bytes += n;
         if (bytes > MAX_FEED_BYTES) {
           tooBig = true;
           return false;
+        }
+        if (kind == 0 && n > 0) {
+          kind = looksLikeHtml(reinterpret_cast<const char*>(d), n, c.http.getHeader("content-type")) ? 1 : 2;
+        }
+        if (kind == 1) {
+          if (!page.truncated()) page.append(reinterpret_cast<const char*>(d), n);  // the <head> is in the first 64 KB
+          if (!page.truncated()) return true;
+          drained += n;  // rest of the page is not needed: read on a little so the status stays valid
+          return drained < DRAIN_AFTER_STOP;
         }
         if (parser.stopped() || parser.failed()) {
           drained += n;  // keep the connection reusable for a while
@@ -269,6 +436,24 @@ FeedResult syncFeed(FeedContext& c) {
       },
       abortFn);
   r.status = static_cast<int16_t>(status < 0 ? 0 : status);
+
+  if (kind == 1 && status >= 200 && status < 300) {
+    std::string found;
+    if (hop == 0 && !abortFn() && discoverFeedUrl(page.data(), page.size(), url, found) && found != url) {
+      LOG_INF("RSS", "%s is a web page, feed found: %s", url.c_str(), found.c_str());
+      page.release();
+      url = found;
+      feedHash = fnv1a32(url.data(), url.size());
+      r.newUrl.assign(url.data(), url.size());
+      index.load(feedHash);
+      r.unread = index.unreadCount();
+      r.total = static_cast<uint16_t>(index.size());
+      Storage.mkdir(RssPaths::feedDir(feedHash).c_str());
+      continue;  // fetch the feed (no validators: they belong to the page)
+    }
+    r.error = hop == 0 ? "no feed found on this page" : "not a feed";
+    break;
+  }
 
   if (status == 304) {
     r.ok = true;
@@ -292,7 +477,7 @@ FeedResult syncFeed(FeedContext& c) {
     assignClean(r.title, parser.feedTitle().data(), parser.feedTitle().size(), RssStore::MAX_TITLE_BYTES);
     assignClean(r.siteLink, parser.siteLink().data(), parser.siteLink().size(), RssStore::MAX_URL_BYTES);
     if (!r.ok) {
-      r.error = writeFailed                              ? "SD card write failed"
+      r.error = writeFailed                             ? "SD card write failed"
                 : tooBig                                 ? "feed too large"
                 : timedOut                               ? "time limit (partly synced)"
                 : !complete                              ? (c.opt.shouldAbort && c.opt.shouldAbort() ? "cancelled"
@@ -310,6 +495,8 @@ FeedResult syncFeed(FeedContext& c) {
   }
   if (tooBig) r.error = "feed too large";
   if (timedOut && r.error.empty()) r.error = "time limit (partly synced)";
+  break;
+  }  // hop loop
 
   // Full pages of the new articles (same client: a page on the feed's host reuses the connection).
   for (const uint32_t h : pageWanted) {
@@ -322,7 +509,7 @@ FeedResult syncFeed(FeedContext& c) {
       c.http.end();
       if (!tlsHeapOk()) break;
     }
-    a.pageBytes = savePage(c, link, h, abortFn);
+    a.pageBytes = savePage(c, feedHash, link, h, abortFn);
     if (a.pageBytes) r.pages++;
   }
 
@@ -386,6 +573,18 @@ bool applyResults(RssStore& store, const Results& results) {
     f.unread = r.unread;
     f.total = r.total;
     if (r.ok) {
+      if (!r.newUrl.empty()) {
+        // Autodiscovery: later syncs go straight to the feed (its articles are already in the new folder).
+        const uint32_t nh = fnv1a32(r.newUrl.data(), r.newUrl.size());
+        if (store.indexOfHash(nh) >= 0) {
+          f.error = "feed already in the list";
+          continue;
+        }
+        const std::string oldDir = RssPaths::feedDir(f.hash);
+        if (Storage.exists(oldDir.c_str())) Storage.removeDir(oldDir.c_str());
+        f.url = r.newUrl;
+        f.hash = nh;
+      }
       f.error.clear();
       f.lastSync = nowUnix();
       if (!r.notModified) {

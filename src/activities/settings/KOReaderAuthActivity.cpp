@@ -9,6 +9,7 @@
 #include "KOReaderSyncClient.h"
 #include "MappedInputManager.h"
 #include "SilentRestart.h"
+#include "activities/CatalogActivity.h"  // inkbrowser fork: wifiGrace*() (main.cpp)
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -55,6 +56,7 @@ void KOReaderAuthActivity::performAuthentication() {
 
 void KOReaderAuthActivity::onEnter() {
   Activity::onEnter();
+  wifiGraceScreenEnter();  // inkbrowser fork: reuses a live connection; paired with Leave in onExit()
 
   // Check if already connected
   if (WiFi.status() == WL_CONNECTED) {
@@ -70,11 +72,8 @@ void KOReaderAuthActivity::onEnter() {
 void KOReaderAuthActivity::onExit() {
   Activity::onExit();
 
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(false);
-    delay(30);
-    silentRestart();
-  }
+  // inkbrowser fork: no restart on Back. The connection stays up for the Wi-Fi grace period (main.cpp).
+  wifiGraceScreenLeave();
 }
 
 void KOReaderAuthActivity::render(RenderLock&&) {

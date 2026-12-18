@@ -55,7 +55,9 @@ void RssFeedListActivity::onExit() {
   UiListActivity::onExit();
   rss::RssSync::Results drop;
   if (runner.finished()) runner.collect(drop);  // (the destructor waits for a still running task)
-  releaseRows();
+  // ActivityManager calls onExit() with the (non-recursive) render lock held: taking RenderLock here again
+  // would block this task forever (the Back-button hang). Use the unlocked variant.
+  releaseRowsLocked();
   store.release();
   // inkbrowser fork: no restart any more. A live connection (this screen's or one joined elsewhere)
   // stays up for the Wi-Fi grace period (main.cpp); finishSync() already switched off one this screen started.
@@ -133,6 +135,10 @@ void RssFeedListActivity::buildRows() {
 
 void RssFeedListActivity::releaseRows() {
   RenderLock lock(*this);
+  releaseRowsLocked();
+}
+
+void RssFeedListActivity::releaseRowsLocked() {
   rows.clear();
   rows.shrink_to_fit();
   rowStore.clear();

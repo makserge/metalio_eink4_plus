@@ -98,7 +98,10 @@ class RssStore {
   static std::string normalizeUrl(const std::string& in);
 
  private:
+  static constexpr const char* SEED_FEED_URL = "https://habr.com/ru/rss/articles/";
+  static constexpr const char* SEED_FEED_TITLE = "Habr";
   PsVector<RssFeed> feeds_;
+  bool seeded_ = false;  // the default feed was added once ("seeded" in feeds.json): never again
 };
 
 class RssIndex {

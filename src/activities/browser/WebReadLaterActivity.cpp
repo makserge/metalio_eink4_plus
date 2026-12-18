@@ -10,6 +10,7 @@
 
 #include "MappedInputManager.h"
 #include "SilentRestart.h"
+#include "activities/CatalogActivity.h"  // inkbrowser fork: wifiGrace*() (main.cpp)
 #include "activities/RenderLock.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/reader/DictionaryDefinitionActivity.h"
@@ -36,6 +37,7 @@ const char* WebReadLaterActivity::headerTitle() const { return mode == Mode::Lin
 
 void WebReadLaterActivity::onEnter() {
   UiListActivity::onEnter();
+  wifiGraceScreenEnter();  // inkbrowser fork: reuses a live connection; cancels the grace timer
   if (!queue.load()) {
     LOG_ERR("WRL", "OOM: queue");
     notice = "Memory error";
@@ -47,13 +49,9 @@ void WebReadLaterActivity::onEnter() {
 void WebReadLaterActivity::onExit() {
   UiListActivity::onExit();
   queue.release();  // free the PSRAM block now
-  // Same as the other catalog screens: Wi-Fi that this screen started is switched off by a restart
-  // (it frees the internal RAM Wi-Fi holds). Wi-Fi joined at boot is left alone.
-  if (wifiStarted && WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(false);
-    delay(30);
-    silentRestart();
-  }
+  // inkbrowser fork: no restart on Back. The connection (this screen's or one joined elsewhere) stays up
+  // for the Wi-Fi grace period (main.cpp), which switches it off without a restart.
+  wifiGraceScreenLeave();
 }
 
 // ---- rows -----------------------------------------------------------------------------------------

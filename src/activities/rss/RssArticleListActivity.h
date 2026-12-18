@@ -58,6 +58,7 @@ class RssArticleListActivity final : public UiListActivity {
 
   void buildRows();
   void releaseRows();
+  void releaseRowsLocked();  // render lock already held (onExit runs under ActivityManager's lock)
   void openImageCache();
   void freeThumbsLocked();  // render lock held
   void loadThumbs();

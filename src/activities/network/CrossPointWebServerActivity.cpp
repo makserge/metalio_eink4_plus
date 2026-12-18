@@ -13,6 +13,7 @@
 #include "MappedInputManager.h"
 #include "NetworkModeSelectionActivity.h"
 #include "SilentRestart.h"
+#include "activities/CatalogActivity.h"  // inkbrowser fork: wifiGrace*() (main.cpp)
 #include "WifiSelectionActivity.h"
 #include "activities/network/CalibreConnectActivity.h"
 #include "components/UITheme.h"
@@ -123,7 +124,8 @@ void CrossPointWebServerActivity::onExit() {
   // session in place, so re-read event subscriptions here.
   pluginevents::refreshSubscriptions();
 
-  // Skip reboot if WiFi was never activated (e.g. user backed out of mode selection).
+  // inkbrowser fork: no restart on Back. This screen sets up Wi-Fi itself, from off (goToFileTransfer()
+  // ends any grace connection first): switch it off now. Nothing to do when Wi-Fi was never activated.
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     if (isApMode) {
       WiFi.softAPdisconnect(true);
@@ -131,7 +133,7 @@ void CrossPointWebServerActivity::onExit() {
       WiFi.disconnect(false);
     }
     delay(30);
-    silentRestart();
+    wifiGraceEndNow("file transfer closed");
   }
 
   LOG_DBG("WEBACT", "Free heap at onExit end: %d bytes", ESP.getFreeHeap());

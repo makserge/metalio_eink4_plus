@@ -21,6 +21,7 @@
 #include "MappedInputManager.h"
 #include "SdCardFontSystem.h"
 #include "SilentRestart.h"
+#include "activities/CatalogActivity.h"  // inkbrowser fork: wifiGrace*() (main.cpp)
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
@@ -76,6 +77,7 @@ void FontDownloadActivity::onBackButton() {
 
 void FontDownloadActivity::onEnter() {
   UiListActivity::onEnter();
+  wifiGraceScreenEnter();  // inkbrowser fork: paired with wifiGraceScreenLeave() in onExit()
   WiFi.mode(WIFI_STA);
   startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
                          [this](const ActivityResult& result) { onWifiSelectionComplete(!result.isCancelled); });
@@ -84,11 +86,9 @@ void FontDownloadActivity::onEnter() {
 void FontDownloadActivity::onExit() {
   Activity::onExit();
 
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(false);
-    delay(30);
-    silentRestart();
-  }
+  // inkbrowser fork: no restart on Back. This screen starts Wi-Fi itself: off at once, no restart.
+  wifiGraceScreenLeave();
+  wifiGraceEndNow("font download closed");
 }
 
 void FontDownloadActivity::onWifiSelectionComplete(const bool success) {

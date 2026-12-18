@@ -11,12 +11,14 @@
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "SilentRestart.h"
+#include "activities/CatalogActivity.h"  // inkbrowser fork: wifiGrace*() (main.cpp)
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
 void ClockSyncActivity::onEnter() {
   Activity::onEnter();
+  wifiGraceScreenEnter();  // inkbrowser fork: paired with wifiGraceScreenLeave() in onExit()
   state = SYNCING;
   syncedTime[0] = '\0';
 
@@ -32,11 +34,10 @@ void ClockSyncActivity::onEnter() {
 void ClockSyncActivity::onExit() {
   Activity::onExit();
 
-  if (shouldTearDownWifiOnExit && WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(false);
-    delay(30);
-    silentRestart();
-  }
+  // inkbrowser fork: no restart on Back. Wi-Fi that this screen started goes off at once; a connection
+  // that was already live is left to the grace period.
+  wifiGraceScreenLeave();
+  if (shouldTearDownWifiOnExit) wifiGraceEndNow("clock sync closed");
 }
 
 void ClockSyncActivity::launchWifiSelection() {

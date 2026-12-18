@@ -49,6 +49,7 @@ struct FeedResult {
   PsString etag;              // new validators (only meaningful when ok)
   PsString lastModified;
   PsString error;             // short reason when !ok
+  PsString newUrl;            // autodiscovery: the feed address found on the HTML page (applyResults adopts it)
   uint16_t newItems = 0;
   uint16_t pages = 0;         // full pages saved
   uint16_t images = 0;        // article pictures fetched into the thumbnail cache

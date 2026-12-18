@@ -59,7 +59,9 @@ void RssArticleListActivity::onEnter() {
 
 void RssArticleListActivity::onExit() {
   UiListActivity::onExit();
-  releaseRows();  // also frees the thumbnails
+  // ActivityManager calls onExit() with the (non-recursive) render lock held: RenderLock here would block
+  // this task forever (the Back-button hang). Use the unlocked variant.
+  releaseRowsLocked();  // also frees the thumbnails
   index.release();  // read flags were saved when they changed; the feed list re-reads the counts
   if (cacheOpen) {
     CoverCache::cancelAll();
@@ -149,6 +151,10 @@ void RssArticleListActivity::buildRows() {
 
 void RssArticleListActivity::releaseRows() {
   RenderLock lock(*this);
+  releaseRowsLocked();
+}
+
+void RssArticleListActivity::releaseRowsLocked() {
   freeThumbsLocked();
   thumbBufs.clear();
   thumbBufs.shrink_to_fit();

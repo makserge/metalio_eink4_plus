@@ -6,6 +6,7 @@
 
 #include "MappedInputManager.h"
 #include "SilentRestart.h"
+#include "activities/CatalogActivity.h"  // inkbrowser fork: wifiGrace*() (main.cpp)
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -74,6 +75,7 @@ void OtaUpdateActivity::onWifiSelectionComplete(const bool success) {
 
 void OtaUpdateActivity::onEnter() {
   Activity::onEnter();
+  wifiGraceScreenEnter();  // inkbrowser fork: paired with wifiGraceScreenLeave() in onExit()
 
   // Turn on WiFi immediately
   LOG_DBG("OTA", "Turning on WiFi...");
@@ -92,11 +94,9 @@ void OtaUpdateActivity::onExit() {
   // (loop() above) so the new firmware boots normally. Back-out paths land
   // here with wifi still active; silent-restart to free the LWIP/mbedTLS
   // fragmentation, same as the other wifi activities.
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(false);
-    delay(30);
-    silentRestart();
-  }
+  // inkbrowser fork: Back no longer restarts; this screen starts Wi-Fi itself, so switch it off now.
+  wifiGraceScreenLeave();
+  wifiGraceEndNow("ota closed");
 }
 
 void OtaUpdateActivity::render(RenderLock&&) {

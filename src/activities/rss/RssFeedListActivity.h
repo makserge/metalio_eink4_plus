@@ -67,6 +67,7 @@ class RssFeedListActivity final : public UiListActivity {
   void finishRows();
   void buildRows();
   void releaseRows();
+  void releaseRowsLocked();  // render lock already held (onExit runs under ActivityManager's lock)
   void setStatus(std::string s1, std::string s2, std::string s3);
 
   void openFeed(size_t feed);

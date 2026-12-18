@@ -7,6 +7,7 @@
 
 #include "MappedInputManager.h"
 #include "SilentRestart.h"
+#include "activities/CatalogActivity.h"  // inkbrowser fork: wifiGrace*() (main.cpp)
 #include "WifiSelectionActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -18,6 +19,7 @@ constexpr const char* HOSTNAME = "crosspoint";
 
 void CalibreConnectActivity::onEnter() {
   Activity::onEnter();
+  wifiGraceScreenEnter();  // inkbrowser fork: paired with wifiGraceScreenLeave() in onExit()
 
   requestUpdate();
   state = CalibreConnectState::WIFI_SELECTION;
@@ -55,11 +57,9 @@ void CalibreConnectActivity::onExit() {
   webServer.reset();
   MDNS.end();
 
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(false);
-    delay(30);
-    silentRestart();
-  }
+  // inkbrowser fork: no restart on Back. The server is down; Wi-Fi goes off at once (no restart).
+  wifiGraceScreenLeave();
+  wifiGraceEndNow("calibre connect closed");
 }
 
 void CalibreConnectActivity::onWifiSelectionComplete(const bool connected) {
