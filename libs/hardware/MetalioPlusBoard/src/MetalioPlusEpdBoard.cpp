@@ -189,10 +189,27 @@ bool powerOnOnce(epd_ctrl_state_t* state) {
   tpsPwrup = false;
   tpsVcomCtrl = false;
   boardSetCtrl(state, &mask);
-  delay(50);
 
+  // The TPS65185 needs about 1.8 ms from WAKEUP to I2C; the vendor firmware
+  // waits 4 ms. A chip still finishing the previous power-down can take
+  // longer, so poll REVID every 2 ms for up to the old fixed 50 ms before the
+  // attempt counts as failed. Bounded by elapsed time, not by step count.
+  // After glaucon1984/freeink-sdk (xray) commit 3c3f4c3, MIT.
+  constexpr uint32_t kWakeupDelayMs = 4;
+  constexpr uint32_t kWakeupLimitMs = 50;  // the fixed wait this replaced
+  const uint32_t wakeStart = millis();
+  delay(kWakeupDelayMs);
   uint8_t revision = 0;
-  if (!tpsRead(TPS_REVID, revision)) {
+  bool answered = tpsRead(TPS_REVID, revision);
+  while (!answered && millis() - wakeStart < kWakeupLimitMs) {
+    delay(2);
+    answered = tpsRead(TPS_REVID, revision);
+  }
+  if (answered && (revision == 0x00 || revision == 0xFF)) {
+    // Acknowledged, so the chip is there; only note the odd value.
+    ESP_LOGW(TAG, "TPS65185 REVID 0x%02X looks implausible", revision);
+  }
+  if (!answered) {
     ESP_LOGE(TAG, "TPS65185 does not answer at 0x%02X", TPS65185_ADDR);
     return false;
   }

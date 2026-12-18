@@ -1,6 +1,7 @@
 #include "SecureClient.h"
 
 #include <Network.h>
+#include <esp_timer.h>
 
 // wolfSSL is only pulled in when explicitly enabled. This keeps the default SDK
 // build free of the wolfSSL dependency while leaving a single, well-defined
@@ -165,7 +166,16 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   // timeout cost 75 s, while a new attempt completes in under a second. Handshakes take 0.2-3 s.
   const uint32_t deadline = millis() + (timeoutMs < 5000 ? timeoutMs : 5000);
   int ret;
-  while ((ret = wolfSSL_connect(ssl)) != WOLFSSL_SUCCESS) {
+  // inkbrowser fork: time spent INSIDE wolfSSL_connect only (the IO callbacks never block), i.e. crypto + parsing
+  // CPU time, separate from network round-trips. Used to decide if S31 hardware crypto is worth it.
+  uint64_t cryptoUs = 0;
+  uint32_t rounds = 0;
+  for (;;) {
+    const int64_t t0 = esp_timer_get_time();
+    ret = wolfSSL_connect(ssl);
+    cryptoUs += static_cast<uint64_t>(esp_timer_get_time() - t0);
+    rounds++;
+    if (ret == WOLFSSL_SUCCESS) break;
     const int err = wolfSSL_get_error(ssl, ret);
     if (!isWantIo(err)) {
       if (Serial) Serial.printf("[SecureClient] wolfSSL_connect failed (%s): %d\n", label, err);
@@ -192,6 +202,8 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
     Serial.printf("[SecureClient] handshake ok (%s): %s / %s in %lu ms (dns+tcp %lu ms, tls %lu ms)\n", label,
                   wolfSSL_get_version(ssl), wolfSSL_get_cipher(ssl), (unsigned long)(millis() - started),
                   (unsigned long)(tcpDone - started), (unsigned long)(millis() - tcpDone));
+    Serial.printf("[SecureClient] handshake cpu: %lu ms in wolfSSL_connect, %lu calls (rest = network wait)\n",
+                  (unsigned long)(cryptoUs / 1000), (unsigned long)rounds);
   }
   return 1;
 }
