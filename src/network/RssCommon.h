@@ -21,6 +21,11 @@ constexpr size_t MAX_ARTICLE_BYTES = 192 * 1024;
 constexpr size_t MAX_PAGE_BYTES = 1024 * 1024;
 // Raw feed XML streamed per sync (parsed on the fly, never held whole).
 constexpr size_t MAX_FEED_BYTES = 4 * 1024 * 1024;
+// Article images: CoverCache namespace folder and the list thumbnail box (CoverCache keys by url + size).
+constexpr const char* IMAGE_DIR = "/cache/nav/rss/img";
+constexpr uint16_t THUMB_W = 64;
+constexpr uint16_t THUMB_H = 48;
+constexpr size_t MAX_IMAGE_URL_BYTES = 1024;
 
 // STL allocator for PSRAM (falls back to any 8-bit heap). -fno-exceptions: a failed allocation abort()s, like
 // std::allocator does in this build, so every container that uses it is size-capped by its owner.

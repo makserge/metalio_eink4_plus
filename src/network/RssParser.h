@@ -36,6 +36,10 @@ struct RssItem {
   PsBuffer content;    // content:encoded / atom:content
   BodyKind summaryKind = BodyKind::Html;
   BodyKind contentKind = BodyKind::Html;
+  // One picture for the list thumbnail, as found (may be relative: RssSync resolves it against the link).
+  // Only http(s)/relative addresses of JPEG/PNG/GIF (by type or extension; see RssText::imageAcceptable).
+  PsString image;
+  uint8_t imageRank = 0;  // 4 media:thumbnail, 3 media:content, 2 enclosure, 1 first <img> of the body
 
   void reset();
   // The best body: content when present, else the summary.
@@ -89,6 +93,7 @@ class RssParser {
   void end(const char* name);
   void text(const char* s, size_t len);
   void beginField(Field f, BodyKind kind, bool xhtml);
+  void offerImage(const char* url, uint8_t rank);
   void endItem();
   void stop();
 
@@ -128,6 +133,13 @@ void appendEscaped(PsBuffer& out, const char* s, size_t n);
 uint32_t parseDate(const char* s);
 // "2026-12-18" (UTC) or "" for 0.
 void formatDate(uint32_t unixSeconds, char out[11]);
+// True for an image the cover pipeline can decode: a MIME type image/jpeg|png|gif (type may be null or
+// empty), else a .jpg/.jpeg/.png/.gif path. Never WebP/AVIF/SVG (also not via ?format=webp hints); an
+// address without a telling type or extension is refused. Non-http(s) absolute schemes (data:, ftp:) are
+// refused; relative addresses pass (RssSync resolves them and keeps http(s) only).
+bool imageAcceptable(const char* url, const char* type);
+// The src of the first acceptable, non-tracking <img> in HTML (entities &amp; decoded). False when none.
+bool firstImage(const char* html, size_t n, PsString& out, size_t maxBytes);
 }  // namespace RssText
 
 }  // namespace rss

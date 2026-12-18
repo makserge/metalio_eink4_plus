@@ -4,6 +4,9 @@
 //          progress (Back = stop). Opens the Wi-Fi picker first when Wi-Fi is down; Wi-Fi that this
 //          screen started is switched off when the sync is done.
 //   Row 1 ">> Add feed": address entry on the keyboard (RSS or Atom address, "https://" is added).
+//   Row 2 ">> Add server" / "Server: <host>": a Fever aggregator (FreshRSS / Miniflux, see network/RssFever.h).
+//          Tap = its articles (or the entry keyboards when none is set), hold = Change / Remove / Mark all read.
+//          Sync now fetches the server first, then the feeds below.
 //   Next rows: the feeds with unread / total counts and the last error. Tap = its articles
 //          (RssArticleListActivity, works offline). Hold (or swipe) = Mark all read / Full pages / Remove.
 #include <cstdint>
@@ -26,12 +29,14 @@ class RssFeedListActivity final : public UiListActivity {
 
  private:
   enum class Mode : uint8_t { List, Syncing };
-  static constexpr int FIRST_FEED_ROW = 2;
+  static constexpr int SERVER_ROW = 2;
+  static constexpr int FIRST_FEED_ROW = 3;
 
   Mode mode = Mode::List;
   rss::RssStore store;                           // PSRAM
   rss::PsVector<rss::PsString> lines;            // owned row text (2 strings per row), PSRAM
   rss::PsVector<freeink::ui::ListItem> rows;
+  rss::PsVector<int16_t> rowStore;                // store index of each feed row, -1 = not a feed row
   OptionPopup popup;
   std::string notice;
 
@@ -41,6 +46,7 @@ class RssFeedListActivity final : public UiListActivity {
   bool stopping = false;
   std::string status1, status2, status3;
   bool wifiStarted = false;                      // this screen opened the Wi-Fi picker
+  std::string pendingBase, pendingUser;           // server entry in progress (password is never kept here)
 
   int listCount() const override { return static_cast<int>(rows.size()); }
   const char* headerTitle() const override { return "News"; }
@@ -50,7 +56,8 @@ class RssFeedListActivity final : public UiListActivity {
   void onRowLongPress(int index) override;
 #if FREEINK_CAP_TOUCH
   bool canSwipeDelete(int index) const override {
-    return mode == Mode::List && index >= FIRST_FEED_ROW && index < FIRST_FEED_ROW + static_cast<int>(store.size());
+    return mode == Mode::List && index >= FIRST_FEED_ROW && index < static_cast<int>(rowStore.size()) &&
+           rowStore[static_cast<size_t>(index)] >= 0;
   }
   void swipeDelete(int index) override { onRowLongPress(index); }
 #endif
@@ -65,6 +72,11 @@ class RssFeedListActivity final : public UiListActivity {
   void openFeed(size_t feed);
   void showActions(size_t feed);
   void addFeed();
+  void editServer();        // keyboards: address, user, password (chained)
+  void askServerUser();
+  void askServerPassword();
+  void showServerActions();
+  void ensureServerFeed();  // virtual feed of the configured server in the store
   void launchWifi();
   void startSync();
   void pollSync();

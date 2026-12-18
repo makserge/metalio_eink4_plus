@@ -5,6 +5,9 @@
 //        (<hash>.html), it is extracted with WebPageProbe ("sd:" address, lexbor in PSRAM) and shown instead
 //        of the feed's own text.
 //   Hold (or swipe): Mark read/unread, Mark all read, Delete.
+//   Rows of articles with a picture show its thumbnail (CoverCache namespace rss::IMAGE_DIR, filled by
+//   RssSync): a blank box first, the 1-bit icon once read from the SD card (outside the render lock). While
+//   Wi-Fi is up, missing pictures are queued to the cover worker and filled in when they land.
 #include <cstdint>
 #include <string>
 
@@ -19,6 +22,7 @@ class RssArticleListActivity final : public UiListActivity {
 
   void onEnter() override;
   void onExit() override;
+  void loop() override;
   void render(RenderLock&&) override;
 
  private:
@@ -29,6 +33,17 @@ class RssArticleListActivity final : public UiListActivity {
   rss::PsVector<freeink::ui::ListItem> rows;
   OptionPopup popup;
   std::string notice;
+
+  // Thumbnails, one slot per row (UI task only; rows[i].icon is swapped under the render lock).
+  enum : uint8_t { THUMB_LOAD = 0, THUMB_SHOWN = 1, THUMB_NONE = 2, THUMB_WAIT = 3 };
+  rss::PsVector<uint8_t*> thumbBufs;   // PSRAM 1-bit icons (heap_caps_free), nullptr = blank / none
+  rss::PsVector<uint8_t> thumbState;
+  bool thumbsPending = false;  // some row is THUMB_LOAD
+  bool cacheOpen = false;      // CoverCache serves rss::IMAGE_DIR for this screen
+  bool cacheWorker = false;    // ... with its worker (Wi-Fi was up)
+  uint32_t thumbGenSeen = 0;
+  unsigned long thumbPollMs = 0;
+  int thumbVisibleTop = -1;
 
   int listCount() const override { return static_cast<int>(rows.size()); }
   const char* headerTitle() const override { return feedTitle.c_str(); }
@@ -43,6 +58,10 @@ class RssArticleListActivity final : public UiListActivity {
 
   void buildRows();
   void releaseRows();
+  void openImageCache();
+  void freeThumbsLocked();  // render lock held
+  void loadThumbs();
+  void requestVisibleThumbs();
   void openArticle(size_t i);
   void showActions(size_t i);
 };

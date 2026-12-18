@@ -4,7 +4,8 @@
 //   /cache/nav/rss/feeds.json               feed list (ArduinoJson): address, title, ETag, Last-Modified,
 //                                           last result, unread/total counts (so the list needs no index reads)
 //   /cache/nav/rss/<feedhash>/index.json    the feed's articles, newest first: title, link, date, snippet,
-//                                           read flag, sizes
+//                                           read flag, sizes, picture address ("img", optional)
+//   /cache/nav/rss/img/                     list thumbnails of the pictures (CoverCache namespace)
 //   /cache/nav/rss/<feedhash>/<itemhash>.xhtml  article text as readable XHTML (WebTextViewActivity input)
 //   /cache/nav/rss/<feedhash>/<itemhash>.html   optional: the full web page of the article (raw HTML),
 //                                           extracted with WebPageProbe ("sd:" address) when opened
@@ -35,6 +36,8 @@ struct RssFeed {
   uint16_t total = 0;
   bool fullPages = false; // also download the linked web page of every new article
 
+  // The virtual feed of the Fever server (url "fever:<base address>", see RssFever.h): never fetched as RSS.
+  bool isServer() const { return url.size() > 6 && std::memcmp(url.data(), "fever:", 6) == 0; }
   const char* displayTitle() const { return title.empty() ? url.c_str() : title.c_str(); }
 };
 
@@ -42,12 +45,15 @@ struct RssArticle {
   PsString title;
   PsString link;
   PsString snippet;       // first ~140 bytes of plain text
+  PsString image;         // absolute http(s) address of the article's picture, empty = none ("img")
   uint32_t hash = 0;      // RssItem::identityHash()
   uint32_t published = 0; // unix seconds, 0 = unknown
   uint32_t fetched = 0;   // unix seconds when saved (0 = clock unknown); orders undated items
+  uint64_t extId = 0;     // id on the Fever server (0 = plain RSS article)
   uint32_t bodyBytes = 0; // size of the .xhtml file
   uint32_t pageBytes = 0; // size of the .html page file, 0 = none
   bool read = false;
+  bool extSent = false;   // the read state is known to the Fever server (no mark-as-read pending)
 };
 
 namespace RssPaths {
@@ -81,6 +87,9 @@ class RssStore {
 
   // Adds an http(s) address (saved at once). "example.com/feed" gets "https://".
   AddResult addFeed(const std::string& url, const std::string& title = "");
+  // Adds / finds the virtual feed of the Fever server (url = "fever:<base>", title as shown in lists).
+  // Returns its index, -1 when the list is full or cannot be saved.
+  int ensureServerFeed(const std::string& url, const std::string& title);
   // Removes the feed and its folder (saved at once).
   bool removeFeed(size_t index);
   // Re-reads the counts of one feed from its index (after the article screen changed read flags).
@@ -95,7 +104,7 @@ class RssStore {
 class RssIndex {
  public:
   static constexpr size_t MAX_ITEMS = 100;          // per feed; older articles (and their files) are dropped
-  static constexpr size_t MAX_FILE_BYTES = 192 * 1024;
+  static constexpr size_t MAX_FILE_BYTES = 320 * 1024;  // PSRAM; room for the "img" addresses
 
   // Missing index = empty (true). feedHash names the folder.
   bool load(uint32_t feedHash);

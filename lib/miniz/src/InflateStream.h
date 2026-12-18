@@ -74,6 +74,27 @@ class InflateStream {
   // Decompress up to maxLen bytes into dest; *produced gets the byte count.
   Status readAtMost(uint8_t* dest, size_t maxLen, size_t* produced);
 
+  // Allocation policy for background inflate workers (thread-local, so only the
+  // task that holds the guard is affected). A worker that runs beside a
+  // FrameBufferLoan must never claim the lent build scratch -- the loan can end
+  // while the worker still inflates -- and should keep its buffers out of the
+  // small internal heap. While a guard lives on a task, init() on that task
+  // skips buildscratch and places state + window in PSRAM, and allocateBuffer()
+  // prefers PSRAM. Both fall back to malloc() when PSRAM is unavailable.
+  class ScopedWorkerAllocations {
+   public:
+    ScopedWorkerAllocations();
+    ~ScopedWorkerAllocations();
+    ScopedWorkerAllocations(const ScopedWorkerAllocations&) = delete;
+    ScopedWorkerAllocations& operator=(const ScopedWorkerAllocations&) = delete;
+
+   private:
+    bool previous_;
+  };
+  static bool workerAllocationsActive();
+  // malloc() replacement that honours the worker policy above. Release with free().
+  static void* allocateBuffer(size_t bytes);
+
  private:
   tinfl_decompressor_tag* state = nullptr;  // ~8KB: heap, or inside the claimed build scratch
   uint8_t* window = nullptr;                // 32KB ring, streaming mode only

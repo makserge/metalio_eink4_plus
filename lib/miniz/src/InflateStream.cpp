@@ -20,7 +20,29 @@ void logAllocationFailure(const char* allocation, size_t bytes) {
   LOG_ERR("ZIP", "Inflate %s OOM (%zu bytes): heap %zu free/%zu max, PSRAM %zu free/%zu total", allocation, bytes,
           heap.freeBytes, heap.largestBlockBytes, psram.freeBytes, psram.totalBytes);
 }
+// Set by InflateStream::ScopedWorkerAllocations on the task that owns it.
+thread_local bool tlsWorkerAllocations = false;
+
+// PSRAM first (worker policy), heap otherwise. HalMemory's buffer is released
+// with heap_caps_free(), which on ESP-IDF is the allocator free() uses too, so
+// callers keep releasing with free().
+void* allocateWorkerPreferred(const size_t bytes) {
+  if (tlsWorkerAllocations) {
+    if (void* p = HalMemory::allocatePsram(bytes).release()) return p;
+  }
+  return malloc(bytes);
+}
 }  // namespace
+
+InflateStream::ScopedWorkerAllocations::ScopedWorkerAllocations() : previous_(tlsWorkerAllocations) {
+  tlsWorkerAllocations = true;
+}
+
+InflateStream::ScopedWorkerAllocations::~ScopedWorkerAllocations() { tlsWorkerAllocations = previous_; }
+
+bool InflateStream::workerAllocationsActive() { return tlsWorkerAllocations; }
+
+void* InflateStream::allocateBuffer(const size_t bytes) { return allocateWorkerPreferred(bytes); }
 
 InflateStream::~InflateStream() { deinit(); }
 
@@ -32,8 +54,10 @@ bool InflateStream::init(const bool streaming) {
   // During a framebuffer loan the lent 48KB is up for grabs: state (~8KB) +
   // window (32KB) fit inside it, so a chapter-build inflate costs the heap
   // nothing. Absent (or already claimed): plain heap, freed in deinit().
+  // A background worker (ScopedWorkerAllocations) never claims the scratch: the
+  // loan that lent it can end while the worker is still inflating.
   const size_t needed = STATE_ALIGNED + (streaming ? WINDOW_SIZE : 0);
-  arenaBase = buildscratch::claim(needed);
+  arenaBase = tlsWorkerAllocations ? nullptr : buildscratch::claim(needed);
   if (arenaBase) {
     state = reinterpret_cast<tinfl_decompressor*>(arenaBase);
     window = streaming ? arenaBase + STATE_ALIGNED : nullptr;
@@ -41,13 +65,13 @@ bool InflateStream::init(const bool streaming) {
     // Raw malloc (not makeUniqueNoThrow): the header keeps tinfl_decompressor
     // an incomplete type so consumers never include miniz; both blocks are
     // freed in deinit()/the destructor.
-    state = static_cast<tinfl_decompressor*>(malloc(sizeof(tinfl_decompressor)));
+    state = static_cast<tinfl_decompressor*>(allocateWorkerPreferred(sizeof(tinfl_decompressor)));
     if (!state) {
       logAllocationFailure("state", sizeof(tinfl_decompressor));
       return false;
     }
     if (streaming) {
-      window = static_cast<uint8_t*>(malloc(WINDOW_SIZE));
+      window = static_cast<uint8_t*>(allocateWorkerPreferred(WINDOW_SIZE));
       if (!window) {
         logAllocationFailure("window", WINDOW_SIZE);
         deinit();

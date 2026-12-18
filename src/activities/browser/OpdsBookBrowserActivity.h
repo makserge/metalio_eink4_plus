@@ -59,6 +59,11 @@ class OpdsBookBrowserActivity final : public CatalogActivity {
   void storeFeedInCache(const std::string& key);
   void rememberFeedView();
   void retryBrowse() override;
+  // Refresh while browsing (hold Confirm, or touch-hold a row): invalidates the NavCache entry of the
+  // feed on screen and refetches it via retryBrowse(), keeping the selected row when it still exists.
+  void refreshFeed();
+  void onRowLongPress(int index) override;
+  int refreshSelection = -1;  // row to re-select after a refresh; consumed by the next fetchFeed()
   void removeDetailCoverTemp();
   std::vector<std::string> navigationHistory;
   std::string currentPath;

@@ -87,6 +87,10 @@ class Epub {
   // Extract an item to a file on SD. On failure the partial file is removed.
   bool extractItemToFile(const std::string& itemHref, const std::string& destPath) const;
   bool getItemSize(const std::string& itemHref, size_t* size) const;
+  // True when itemHref is a plain (unencrypted) ZIP entry of an EPUB file, so a background task may
+  // inflate it straight from the archive (ZipFile(getPath()).readFileToStream(*zipPath, ...)) with
+  // exactly *inflatedSize output bytes. False for TXT/MD/FB2 books and encrypted entries.
+  bool getPlainZipItem(const std::string& itemHref, std::string* zipPath, size_t* inflatedSize) const;
   BookMetadataCache::SpineEntry getSpineItem(int spineIndex) const;
   BookMetadataCache::TocEntry getTocItem(int tocIndex) const;
   int getSpineItemsCount() const;

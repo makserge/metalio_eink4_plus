@@ -23,6 +23,7 @@
 #include <string>
 
 #include "HttpDownloader.h"
+#include "RssFever.h"
 #include "RssParser.h"
 #include "RssStore.h"
 #include "WifiPowerSaveGuard.h"
@@ -31,7 +32,9 @@ namespace rss {
 namespace RssSync {
 
 namespace {
-constexpr uint32_t STACK_BYTES = 12 * 1024;  // as CoverCache (wolfSSL handshake + expat + SD)
+// CoverCache's worker runs the image converters on 12 KB; here they run below syncAll/syncFeed frames
+// (fetchWith), so 4 KB more (the stack is in PSRAM when the IDF allows it).
+constexpr uint32_t STACK_BYTES = 16 * 1024;
 constexpr UBaseType_t TASK_PRIORITY = 1;
 constexpr size_t MAX_ITEMS_PARSED = 300;     // items looked at per feed (new or known)
 constexpr size_t DRAIN_AFTER_STOP = 256 * 1024;  // keep reading a stopped feed this far to keep the socket
@@ -72,7 +75,23 @@ struct FeedContext {
   const Options& opt;
   Progress& progress;
   const ProgressFn& onProgress;
+  bool images;  // the CoverCache picture namespace is open (CoverCache::begin succeeded)
 };
+
+// Absolute http(s) address of an item's picture (relative ones against the article link, else the feed).
+std::string resolveImage(const RssItem& it, const PsString& articleLink, const std::string& feedUrl) {
+  if (it.image.empty()) return std::string();
+  std::string img(it.image.c_str());
+  const auto isHttp = [](const std::string& u) { return u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0; };
+  if (!isHttp(img)) {
+    const std::string base = articleLink.empty() ? feedUrl : std::string(articleLink.c_str());
+    std::string abs;
+    if (!freeink::SecureHttpClient::resolveUrl(base, img, abs)) return std::string();
+    img = abs;
+  }
+  if (!isHttp(img) || img.size() > MAX_IMAGE_URL_BYTES) return std::string();
+  return img;
+}
 
 // Saves the linked page of an article as raw HTML (<hash>.html) for WebPageProbe to extract on opening.
 uint32_t savePage(FeedContext& c, const std::string& link, const uint32_t itemHash,
@@ -150,6 +169,7 @@ FeedResult syncFeed(FeedContext& c) {
 
   PsBuffer readable(MAX_ARTICLE_BYTES);
   PsVector<uint32_t> pageWanted;
+  PsVector<uint32_t> imageWanted;
   bool writeFailed = false;
   bool capHit = false;  // more new articles than maxNewItemsPerFeed: keep no validators, fetch the rest next time
 
@@ -171,6 +191,10 @@ FeedResult syncFeed(FeedContext& c) {
         if (freeink::SecureHttpClient::resolveUrl(url, link, abs)) link = abs;
       }
       a.link.assign(link.data(), std::min(link.size(), static_cast<size_t>(1024)));
+    }
+    {
+      const std::string img = resolveImage(it, a.link, url);
+      if (!img.empty()) a.image.assign(img.data(), img.size());
     }
     a.published = it.published;
     a.fetched = nowUnix();
@@ -204,6 +228,7 @@ FeedResult syncFeed(FeedContext& c) {
     const bool wantPage = !a.link.empty() &&
                           (c.job.fullPages || (c.opt.pageWhenBodyBelow && textBytes < c.opt.pageWhenBodyBelow));
     if (wantPage && pageWanted.size() < c.opt.maxPagesPerFeed) pageWanted.push_back(h);
+    if (c.images && !a.image.empty() && imageWanted.size() < c.opt.maxImagesPerFeed) imageWanted.push_back(h);
     index.insert(std::move(a));
     r.newItems++;
     c.progress.newArticles++;
@@ -301,6 +326,22 @@ FeedResult syncFeed(FeedContext& c) {
     if (a.pageBytes) r.pages++;
   }
 
+  // Pictures of the new articles: same client (a picture on an already open host reuses the session),
+  // CoverCache converts, stores and LRU-evicts them. Last, with what is left of the feed's time.
+  for (const uint32_t h : imageWanted) {
+    if (abortFn()) break;
+    const int i = index.indexOfHash(h);
+    if (i < 0) continue;
+    const std::string img(index.at(static_cast<size_t>(i)).image.c_str());
+    if (img.rfind("https://", 0) == 0 && !tlsHeapOk()) {
+      c.http.end();  // the kept-alive session of another host may hold the memory
+      if (!tlsHeapOk()) break;
+    }
+    const CoverCache::FetchResult fr = CoverCache::fetchWith(c.http, img, THUMB_W, THUMB_H, abortFn);
+    if (fr == CoverCache::FetchResult::Ok) r.images++;
+    if (fr == CoverCache::FetchResult::NotReady || fr == CoverCache::FetchResult::Aborted) break;
+  }
+
   if (r.newItems > 0 || r.pages > 0) {
     index.trim();
     if (!index.save()) {
@@ -310,9 +351,9 @@ FeedResult syncFeed(FeedContext& c) {
   }
   r.unread = index.unreadCount();
   r.total = static_cast<uint16_t>(index.size());
-  LOG_INF("RSS", "%s: HTTP %d, %u B, %u new, %u pages, %u ms%s%s", url.c_str(), status, (unsigned)bytes,
-          (unsigned)r.newItems, (unsigned)r.pages, (unsigned)(millis() - t0), r.error.empty() ? "" : ", ",
-          r.error.c_str());
+  LOG_INF("RSS", "%s: HTTP %d, %u B, %u new, %u pages, %u images, %u ms%s%s", url.c_str(), status, (unsigned)bytes,
+          (unsigned)r.newItems, (unsigned)r.pages, (unsigned)r.images, (unsigned)(millis() - t0),
+          r.error.empty() ? "" : ", ", r.error.c_str());
   return r;
 }
 
@@ -364,9 +405,11 @@ bool applyResults(RssStore& store, const Results& results) {
 
 bool syncAll(const Jobs& jobs, Results& out, const Options& options, const ProgressFn& onProgress) {
   out.clear();
-  out.resize(jobs.size());
+  const bool useServer = options.useServer && fever::store().configured();
+  out.resize(jobs.size() + (useServer ? 1 : 0));
   for (size_t i = 0; i < jobs.size(); i++) out[i].hash = jobs[i].hash;
-  if (jobs.empty()) return true;
+  if (useServer) out[jobs.size()].hash = fever::feedHash();  // the server result is the last element
+  if (jobs.empty() && !useServer) return true;
 
   // Visit feeds grouped by origin (first appearance order) so the kept-alive connection is reused.
   PsVector<std::string> origins;
@@ -392,11 +435,22 @@ bool syncAll(const Jobs& jobs, Results& out, const Options& options, const Progr
   }
   auto* http = new (mem) freeink::SecureHttpClient();
   configure(*http, options);
+  // Picture namespace of the cover cache, index only (no second worker / TLS session): this task fetches.
+  const bool images = options.images && CoverCache::begin(imageCacheConfig(false));
+  if (options.images && !images) LOG_ERR("RSS", "picture cache not available: no thumbnails this time");
 
   Progress progress;
-  progress.feedCount = static_cast<uint16_t>(jobs.size());
+  progress.feedCount = static_cast<uint16_t>(jobs.size() + (useServer ? 1 : 0));
   bool aborted = false;
   uint16_t step = 0;
+  if (useServer) {
+    // The aggregator first: its articles and read marks are what the user cares about most.
+    progress.feedIndex = ++step;
+    if (onProgress) onProgress(progress);
+    out[jobs.size()] = fever::sync(*http, options, progress, onProgress, images);
+    if (!out[jobs.size()].ok) progress.failedFeeds++;
+    if (onProgress) onProgress(progress);
+  }
   for (const uint16_t i : order) {
     if (options.shouldAbort && options.shouldAbort()) {
       aborted = true;
@@ -405,7 +459,7 @@ bool syncAll(const Jobs& jobs, Results& out, const Options& options, const Progr
     progress.feedIndex = ++step;
     setLabel(progress, hostOf(std::string(jobs[i].url.c_str())).c_str());
     if (onProgress) onProgress(progress);
-    FeedContext ctx{*http, jobs[i], options, progress, onProgress};
+    FeedContext ctx{*http, jobs[i], options, progress, onProgress, images};
     out[i] = syncFeed(ctx);
     if (!out[i].ok) progress.failedFeeds++;
     if (onProgress) onProgress(progress);
@@ -414,10 +468,21 @@ bool syncAll(const Jobs& jobs, Results& out, const Options& options, const Progr
     for (FeedResult& r : out)
       if (!r.ok && r.error.empty()) r.error = "cancelled";
   }
+  if (images) CoverCache::end();  // saves the picture index
   http->end();
   http->~SecureHttpClient();
   heap_caps_free(mem);
   return !aborted && !(options.shouldAbort && options.shouldAbort());
+}
+
+CoverCache::Config imageCacheConfig(const bool worker) {
+  CoverCache::Config cfg;
+  cfg.dir = IMAGE_DIR;
+  cfg.maxBytes = 6u * 1024 * 1024;  // ~4.6 KB per 64x48 thumbnail (1-bit + gray copy): ~1300 pictures
+  cfg.maxEntries = 1500;
+  cfg.maxDownloadBytes = 768u * 1024;  // article pictures are larger than OPDS thumbnails
+  cfg.startWorker = worker;
+  return cfg;  // beginWaitMs: default (a UI caller should lower it, see RssArticleListActivity)
 }
 
 // ---- Runner ---------------------------------------------------------------------------------------------------
@@ -433,7 +498,7 @@ bool Runner::start(Jobs&& jobs, const Options& options, const BaseType_t core) {
   done_.store(false);
   completed_ = false;
   progress_ = Progress{};
-  progress_.feedCount = static_cast<uint16_t>(jobs_.size());
+  progress_.feedCount = static_cast<uint16_t>(jobs_.size() + (options.useServer ? 1 : 0));
 
   BaseType_t ok = pdFAIL;
 #if RSSSYNC_PSRAM_STACK

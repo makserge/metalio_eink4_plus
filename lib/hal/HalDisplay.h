@@ -69,6 +69,9 @@ class HalDisplay {
   void setReaderRefresh(bool reading) { einkDisplay.setReaderRefresh(reading); }
   // True asks text-overlay gray passes for every gray level (image pages).
   void setOverlayFullTone(bool fullTone) { einkDisplay.setOverlayFullTone(fullTone); }
+  // inkbrowser fork: a frame is about to be asked for (tap or key); EPDiy panels
+  // start their power-up now (see PanelDriver::expectFrame). Any task, never blocks.
+  void expectFrame() { einkDisplay.expectFrame(); }
   bool displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool restore) {
     return einkDisplay.displayRetainedGrayscaleOverlay(x, y, w, h, restore);
   }

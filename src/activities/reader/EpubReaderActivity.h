@@ -2,6 +2,7 @@
 
 #include <Epub.h>
 #include <Epub/FootnoteEntry.h>
+#include <Epub/Page.h>
 #include <Epub/PageLink.h>
 #include <Epub/Section.h>
 #include <HalMemory.h>
@@ -63,6 +64,25 @@ class EpubReaderActivity final : public ReaderActivity {
   int idlePrewarmPage = -1;
   int idlePrewarmOffset = 0;
   bool idlePrewarmBackward = false;
+
+  // Idle page pre-load: the page after (and before) the one on screen, already read from the
+  // section cache so a turn skips Section::loadPage(). Two slots at most (bounded memory).
+  // Touched only under the RenderLock (idlePrewarmTick, render()).
+  struct PrefetchedPage {
+    std::unique_ptr<Page> page;
+    const Section* owner = nullptr;  // identity check only; never dereferenced
+    int spine = -1;
+    int pageNo = -1;
+    uint16_t pageCount = 0;
+    int fontId = 0;
+    uint16_t viewportW = 0;
+    uint16_t viewportH = 0;
+  };
+  PrefetchedPage prefetchNext;
+  PrefetchedPage prefetchPrev;
+  void discardPrefetch();
+  bool prefetchMatches(const PrefetchedPage& slot, int pageNo) const;
+  void fillPrefetchSlot(PrefetchedPage& slot, int pageNo);
   unsigned long lastRenderCompleteMs = 0;
   bool bookmarkRemoved = false;
   std::vector<BookmarkEntry> cachedBookmarks;

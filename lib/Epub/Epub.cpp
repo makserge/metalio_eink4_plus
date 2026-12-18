@@ -1323,6 +1323,20 @@ bool Epub::getItemSize(const std::string& itemHref, size_t* size) const {
   return ZipFile(filepath).getInflatedFileSize(path.c_str(), size);
 }
 
+bool Epub::getPlainZipItem(const std::string& itemHref, std::string* zipPath, size_t* inflatedSize) const {
+  if (itemHref.empty() || !zipPath || !inflatedSize) return false;
+  // TXT/MD and FB2 books synthesize their HTML; its size is not a ZIP entry size.
+  if (Txt::isTxtOrMd(filepath) || Fb2Book::isFb2(filepath)) return false;
+  std::string path = FsHelpers::normalisePath(itemHref);
+  // Encrypted entries are decoded in memory through the decryptor; keep them on the existing path.
+  if (decryptor && decryptor->isEncrypted(path)) return false;
+  size_t size = 0;
+  if (!ZipFile(filepath).getInflatedFileSize(path.c_str(), &size)) return false;
+  *zipPath = std::move(path);
+  *inflatedSize = size;
+  return true;
+}
+
 int Epub::getSpineItemsCount() const {
   if (!bookMetadataCache || !bookMetadataCache->isLoaded()) {
     return 0;

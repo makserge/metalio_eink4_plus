@@ -2,9 +2,11 @@
 
 #include <HalDisplay.h>
 #include <HalStorage.h>
+#include <HwJpeg.h>
 #include <JPEGDEC.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -12,6 +14,13 @@
 #include <cstring>
 
 #include "BmpStreamWriter.h"
+
+// Hardware JPEG decode (lib/HwJpeg) before JPEGDEC. Only active where HwJpeg::available() is true (chips with a
+// JPEG codec, e.g. the ESP32-S31); elsewhere HwJpeg is a stub and every image goes to JPEGDEC. -DJPEG_USE_HW=0
+// compiles the hardware path out.
+#ifndef JPEG_USE_HW
+#define JPEG_USE_HW 1
+#endif
 
 namespace {
 
@@ -235,6 +244,36 @@ int bmpDrawCallback(JPEGDRAW* pDraw) {
   return ctx->error ? 0 : 1;
 }
 
+#if JPEG_USE_HW
+// Streams a hardware-decoded gray picture through the same size rules, GrayRowScaler (box scaling) and
+// BmpStreamWriter (1-bit / 2-bit dithering, gray8) as the JPEGDEC baseline path. Any failure here happens after the
+// BMP stream may have started, so the caller must return the result and never fall back into the same Print.
+bool grayImageToBmp(const HwJpeg::GrayImage& img, Print& bmpOut, const int targetWidth, const int targetHeight,
+                    const bool oneBit, const bool crop, const bool originalThresholds, const bool gray8, int& outWidth,
+                    int& outHeight) {
+  outWidth = img.width;
+  outHeight = img.height;
+  if (targetWidth > 0 && targetHeight > 0 &&
+      !calculateBmpOutputSize(img.width, img.height, targetWidth, targetHeight, crop, outWidth, outHeight)) {
+    return false;
+  }
+
+  BmpStreamWriter output;
+  GrayRowScaler scaler;
+  if (!output.begin(bmpOut, outWidth, outHeight, oneBit, originalThresholds, gray8)) return false;
+  if (!scaler.begin(img.width, img.height, output)) return false;
+
+  for (int y = 0; y < img.height; y++) {
+    if (!scaler.writeRow(img.row(y), y)) {
+      LOG_ERR("JPG", "BMP write failed at source row %d (hardware decode)", y);
+      return false;
+    }
+    if ((y & 127) == 127) yieldToIdle();
+  }
+  return true;
+}
+#endif
+
 }  // namespace
 
 // Internal implementation with configurable target size and bit depth
@@ -244,6 +283,32 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(HalFile& jpegFile, Print& b
   // 8-bit output is used only for the gray copies stored after covers and thumbnails, on gray-UI builds.
   const bool gray8 = CROSSPOINT_GRAY_UI && gray8Requested;
   LOG_DBG("JPG", "Converting JPEG to %s BMP (target: %dx%d)", oneBit ? "1-bit" : "2-bit", targetWidth, targetHeight);
+  [[maybe_unused]] const int64_t startUs = esp_timer_get_time();
+
+#if JPEG_USE_HW
+  if (HwJpeg::available()) {
+    // Returns false before any output (no codec, progressive / CMYK / odd subsampling, too big, low memory, busy,
+    // driver error); the file is then back at position 0 and JPEGDEC below handles the picture unchanged.
+    HwJpeg::GrayImage img;
+    if (HwJpeg::decodeFileToGray(jpegFile, img)) {
+      [[maybe_unused]] const int64_t decodedUs = esp_timer_get_time();
+      int outWidth = 0;
+      int outHeight = 0;
+      const bool ok = grayImageToBmp(img, bmpOut, targetWidth, targetHeight, oneBit, crop, originalThresholds, gray8,
+                                     outWidth, outHeight);
+      [[maybe_unused]] const int64_t endUs = esp_timer_get_time();
+      if (ok) {
+        LOG_INF("JPG", "%dx%d -> %dx%d %s BMP: hardware JPEG, decode %lld ms, total %lld ms", img.width, img.height,
+                outWidth, outHeight, gray8 ? "gray8" : (oneBit ? "1-bit" : "2-bit"),
+                (long long)((decodedUs - startUs) / 1000), (long long)((endUs - startUs) / 1000));
+      } else {
+        LOG_ERR("JPG", "Hardware-decoded JPEG %dx%d: BMP output failed", img.width, img.height);
+      }
+      return ok;  // never fall back here: the BMP stream may already be partly written
+    }
+    jpegFile.seek(0);
+  }
+#endif
 
   if (ESP.getFreeHeap() < MIN_FREE_HEAP) {
     LOG_ERR("JPG", "Not enough heap for JPEG decoder (%u free, need %u)", ESP.getFreeHeap(), MIN_FREE_HEAP);
@@ -359,7 +424,9 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(HalFile& jpegFile, Print& b
     return false;
   }
 
-  LOG_DBG("JPG", "Successfully converted JPEG to BMP");
+  LOG_INF("JPG", "%dx%d -> %dx%d %s BMP: software JPEGDEC%s, total %lld ms", srcWidth, srcHeight, outWidth, outHeight,
+          gray8 ? "gray8" : (oneBit ? "1-bit" : "2-bit"), progressiveDecode ? " (progressive, 1/8)" : "",
+          (long long)((esp_timer_get_time() - startUs) / 1000));
   return true;
 }
 

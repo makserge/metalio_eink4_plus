@@ -4,6 +4,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace rss {
@@ -56,6 +57,16 @@ void trim(Str& s) {
   if (a > 0 || b < s.size()) s = s.substr(a, b - a);
 }
 
+// width="1" / height="0": a tracking pixel, not a picture.
+bool tinyDimension(const char* v) {
+  if (!v) return false;
+  while (*v == ' ') v++;
+  if (*v < '0' || *v > '9') return false;
+  return std::atoi(v) <= 2;
+}
+
+bool isImageType(const char* type) { return type && std::strncmp(type, "image/", 6) == 0; }
+
 }  // namespace
 
 // ---- RssItem ---------------------------------------------------------------------------------------------
@@ -70,6 +81,8 @@ void RssItem::reset() {
   content.clear();
   summaryKind = BodyKind::Html;
   contentKind = BodyKind::Html;
+  image.clear();
+  imageRank = 0;
 }
 
 uint32_t RssItem::identityHash() const {
@@ -203,6 +216,12 @@ void RssParser::start(const char* name, const char** atts) {
 
   // Inside an Atom xhtml body: keep the markup (tag names only) for RssText.
   if (field_ != Field::None && xhtml_ && depth_ > fieldDepth_) {
+    // The re-serialized markup keeps tag names only: take an <img> picture here, while its attributes exist.
+    if (itemDepth_ >= 0 && item_.imageRank < 1 && std::strcmp(localName(name), "img") == 0 &&
+        !tinyDimension(attr(atts, "width")) && !tinyDimension(attr(atts, "height"))) {
+      const char* src = attr(atts, "src");
+      if (src && RssText::imageAcceptable(src, nullptr)) offerImage(src, 1);
+    }
     PsBuffer& b = field_ == Field::Summary ? item_.summary : item_.content;
     b.push('<');
     b.append(localName(name));
@@ -238,6 +257,28 @@ void RssParser::start(const char* name, const char** atts) {
     return;
   }
 
+  // Pictures (Media RSS may nest them in <media:group>, so any depth inside the item).
+  if (is(name, "media:thumbnail")) {
+    const char* url = attr(atts, "url");
+    if (url && RssText::imageAcceptable(url, attr(atts, "type"))) offerImage(url, 4);
+    return;
+  }
+  if (is(name, "media:content")) {
+    const char* url = attr(atts, "url");
+    const char* medium = attr(atts, "medium");
+    const char* type = attr(atts, "type");
+    const bool image = (medium && is(medium, "image")) || isImageType(type);
+    const bool other = (medium && !is(medium, "image")) || (type && *type && !isImageType(type));
+    if (url && image && !other && RssText::imageAcceptable(url, type)) offerImage(url, 3);
+    return;
+  }
+  if (is(name, "enclosure")) {
+    const char* url = attr(atts, "url");
+    const char* type = attr(atts, "type");
+    if (url && isImageType(type) && RssText::imageAcceptable(url, type)) offerImage(url, 2);
+    return;
+  }
+
   if (depth_ != itemDepth_ + 1) return;  // only direct children of the item
 
   if (isAtom(name, "title")) {
@@ -249,6 +290,10 @@ void RssParser::start(const char* name, const char** atts) {
       const char* rel = attr(atts, "rel");
       const bool alternate = !rel || is(rel, "alternate");
       if (alternate && (item_.link.empty() || rel)) item_.link.assign(href, strnlen(href, MAX_LINK_BYTES));
+      if (rel && is(rel, "enclosure")) {  // Atom enclosure
+        const char* type = attr(atts, "type");
+        if (isImageType(type) && RssText::imageAcceptable(href, type)) offerImage(href, 2);
+      }
     } else {
       item_.link.clear();
       beginField(Field::Link, BodyKind::Text, false);
@@ -360,6 +405,16 @@ void RssParser::text(const char* s, const size_t len) {
   }
 }
 
+void RssParser::offerImage(const char* url, const uint8_t rank) {
+  if (!url || rank <= item_.imageRank) return;  // the first picture of each kind wins
+  while (*url && static_cast<unsigned char>(*url) <= 0x20) url++;
+  size_t n = strnlen(url, MAX_IMAGE_URL_BYTES + 1);
+  while (n > 0 && static_cast<unsigned char>(url[n - 1]) <= 0x20) n--;
+  if (n == 0 || n > MAX_IMAGE_URL_BYTES) return;
+  item_.image.assign(url, n);
+  item_.imageRank = rank;
+}
+
 void RssParser::endItem() {
   itemDepth_ = -1;
   field_ = Field::None;
@@ -371,6 +426,16 @@ void RssParser::endItem() {
   }
   item_.published = RssText::parseDate(item_.dateText.c_str());
   if (item_.title.empty() && item_.link.empty() && item_.body().empty()) return;  // nothing to show
+  // No media element: the first picture of the HTML text (content first, then the summary).
+  if (item_.imageRank == 0) {
+    if (item_.contentKind == BodyKind::Html && !item_.content.empty() &&
+        RssText::firstImage(item_.content.data(), item_.content.size(), item_.image, MAX_IMAGE_URL_BYTES)) {
+      item_.imageRank = 1;
+    } else if (item_.summaryKind == BodyKind::Html && !item_.summary.empty() &&
+               RssText::firstImage(item_.summary.data(), item_.summary.size(), item_.image, MAX_IMAGE_URL_BYTES)) {
+      item_.imageRank = 1;
+    }
+  }
   items_++;
   const bool more = onItem_ ? onItem_(item_) : true;
   item_.reset();
@@ -858,6 +923,169 @@ void formatDate(const uint32_t unixSeconds, char out[11]) {
   const unsigned m = mp < 10 ? mp + 3 : mp - 9;
   const int64_t y = static_cast<int64_t>(yoe) + era * 400 + (m <= 2);
   std::snprintf(out, 11, "%04d-%02u-%02u", static_cast<int>(y), m, d);
+}
+
+// ---- images ---------------------------------------------------------------------------------------------------
+
+namespace {
+
+bool containsNoCase(const char* s, size_t n, const char* needle) {
+  const size_t k = std::strlen(needle);
+  for (size_t i = 0; i + k <= n; i++)
+    if (startsWithNoCase(s + i, n - i, needle)) return true;
+  return false;
+}
+
+// Tracking pixels and counters that are not the article's picture.
+bool isTrackerUrl(const char* s, size_t n) {
+  static const char* const kTrackers[] = {"feedburner.com/~", "/~ff/",          "/~r/",         "pixel.wp.com",
+                                          "stats.wordpress",  "doubleclick.net", "/pixel.",      "/pixel?",
+                                          "/tracking/",       "/beacon",         "gravatar.com/avatar"};
+  for (const char* t : kTrackers)
+    if (containsNoCase(s, n, t)) return true;
+  return false;
+}
+
+// Appends an attribute value with the entities a URL usually carries decoded (&amp; &#38; &#x26;).
+void appendUrlDecoded(PsString& out, const char* v, const size_t n, const size_t maxBytes) {
+  for (size_t i = 0; i < n && out.size() <= maxBytes; i++) {
+    if (v[i] == '&') {
+      if (startsWithNoCase(v + i, n - i, "&amp;")) {
+        out.push_back('&');
+        i += 4;
+        continue;
+      }
+      if (startsWithNoCase(v + i, n - i, "&#38;")) {
+        out.push_back('&');
+        i += 4;
+        continue;
+      }
+      if (startsWithNoCase(v + i, n - i, "&#x26;")) {
+        out.push_back('&');
+        i += 5;
+        continue;
+      }
+    }
+    if (static_cast<unsigned char>(v[i]) < 0x20) continue;
+    out.push_back(v[i]);
+  }
+}
+
+}  // namespace
+
+bool imageAcceptable(const char* url, const char* type) {
+  if (!url) return false;
+  while (*url && static_cast<unsigned char>(*url) <= 0x20) url++;
+  const size_t n = std::strlen(url);
+  if (n == 0) return false;
+  // An absolute address must be http(s); "//host/x.jpg" and relative paths are resolved by RssSync.
+  const char* colon = std::strchr(url, ':');
+  const char* slash = std::strchr(url, '/');
+  if (colon && (!slash || colon < slash) && !startsWithNoCase(url, n, "http://") &&
+      !startsWithNoCase(url, n, "https://"))
+    return false;
+  // Format hints of image CDNs ("?format=webp", "fm=avif", ".jpg.webp").
+  if (containsNoCase(url, n, "webp") || containsNoCase(url, n, "avif")) return false;
+  if (type && *type) {
+    if (!startsWithNoCase(type, std::strlen(type), "image/")) return false;
+    const char* sub = type + 6;
+    const size_t sn = std::strlen(sub);
+    static const char* const kTypes[] = {"jpeg", "jpg", "pjpeg", "png", "gif"};
+    for (const char* t : kTypes) {
+      const size_t tn = std::strlen(t);
+      if (startsWithNoCase(sub, sn, t) && (sub[tn] == '\0' || sub[tn] == ';' || sub[tn] == ' ')) return true;
+    }
+    return false;  // image/webp, image/avif, image/svg+xml, ...
+  }
+  // By the extension of the path (query and fragment cut off).
+  const size_t pathEnd = std::strcspn(url, "?#");
+  size_t dot = pathEnd;
+  while (dot > 0 && url[dot - 1] != '.' && url[dot - 1] != '/') dot--;
+  if (dot == 0 || url[dot - 1] != '.') return false;  // no extension: unknown format
+  const char* ext = url + dot;
+  const size_t en = pathEnd - dot;
+  static const char* const kExt[] = {"jpg", "jpeg", "jpe", "png", "gif"};
+  for (const char* e : kExt)
+    if (en == std::strlen(e) && startsWithNoCase(ext, en, e)) return true;
+  return false;
+}
+
+bool firstImage(const char* html, const size_t n, PsString& out, const size_t maxBytes) {
+  PsString cand;
+  for (size_t i = 0; i + 4 < n; i++) {
+    if (html[i] != '<' || !startsWithNoCase(html + i + 1, n - i - 1, "img")) continue;
+    size_t k = i + 4;
+    if (k < n && !(std::isspace(static_cast<unsigned char>(html[k])) || html[k] == '/' || html[k] == '>')) continue;
+    // Attributes up to '>' (quoted values may contain '>').
+    const char* src = nullptr;
+    size_t srcLen = 0;
+    const char* lazy = nullptr;  // data-src / data-lazy-src: the real picture behind a placeholder src
+    size_t lazyLen = 0;
+    bool tiny = false;
+    while (k < n && html[k] != '>') {
+      while (k < n && (std::isspace(static_cast<unsigned char>(html[k])) || html[k] == '/')) k++;
+      if (k >= n || html[k] == '>') break;
+      const size_t ns = k;
+      while (k < n && !std::isspace(static_cast<unsigned char>(html[k])) && html[k] != '=' && html[k] != '>' &&
+             html[k] != '/')
+        k++;
+      const size_t nl = k - ns;
+      if (nl == 0) {  // stray character (a quote): step over it
+        k++;
+        continue;
+      }
+      while (k < n && std::isspace(static_cast<unsigned char>(html[k]))) k++;
+      const char* v = nullptr;
+      size_t vl = 0;
+      if (k < n && html[k] == '=') {
+        k++;
+        while (k < n && std::isspace(static_cast<unsigned char>(html[k]))) k++;
+        if (k < n && (html[k] == '"' || html[k] == '\'')) {
+          const char q = html[k++];
+          v = html + k;
+          while (k < n && html[k] != q) k++;
+          vl = static_cast<size_t>(html + k - v);
+          if (k < n) k++;
+        } else {
+          v = html + k;
+          while (k < n && !std::isspace(static_cast<unsigned char>(html[k])) && html[k] != '>') k++;
+          vl = static_cast<size_t>(html + k - v);
+        }
+      }
+      const char* name = html + ns;
+      if (!v) continue;
+      if (nl == 3 && startsWithNoCase(name, nl, "src")) {
+        src = v;
+        srcLen = vl;
+      } else if ((nl == 8 && startsWithNoCase(name, nl, "data-src")) ||
+                 (nl == 13 && startsWithNoCase(name, nl, "data-lazy-src"))) {
+        lazy = v;
+        lazyLen = vl;
+      } else if ((nl == 5 && startsWithNoCase(name, nl, "width")) || (nl == 6 && startsWithNoCase(name, nl, "height"))) {
+        size_t d = 0;
+        while (d < vl && v[d] == ' ') d++;
+        if (d < vl && v[d] >= '0' && v[d] <= '9') {
+          int num = 0;
+          while (d < vl && v[d] >= '0' && v[d] <= '9' && num < 10000) num = num * 10 + (v[d++] - '0');
+          if (num <= 2) tiny = true;
+        }
+      }
+    }
+    i = k;  // continue after this tag
+    if (tiny) continue;
+    const char* picks[2] = {src, lazy};
+    const size_t lens[2] = {srcLen, lazyLen};
+    for (int p = 0; p < 2; p++) {
+      if (!picks[p] || lens[p] == 0 || lens[p] > maxBytes * 2) continue;
+      cand.clear();
+      appendUrlDecoded(cand, picks[p], lens[p], maxBytes);
+      if (cand.empty() || cand.size() > maxBytes) continue;
+      if (isTrackerUrl(cand.data(), cand.size()) || !imageAcceptable(cand.c_str(), nullptr)) continue;
+      out = cand;
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace RssText

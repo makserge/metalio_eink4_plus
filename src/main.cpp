@@ -281,6 +281,71 @@ void restartToHomeAfterStorageHandoff() {
   ESP.restart();
 }
 
+// inkbrowser fork: Wi-Fi grace period (declared in activities/CatalogActivity.h). Leaving the last Wi-Fi
+// screen used to restart the chip (heap defrag), so every next query paid a full join plus the router's
+// 45-60 s warm-up. Now Wi-Fi stays joined for kWifiGraceMs; loop() switches it off (no restart) when the
+// time is up and no Wi-Fi screen is open. Sleep, opening a book, Settings, file transfer and USB switch it
+// off at once (wifiGraceEndNow()).
+static constexpr unsigned long kWifiGraceMs = 600000;          // 10 minutes (user decision)
+static constexpr uint32_t kReaderMinMaxAllocAfterWifi = 24000;  // below: restart into the book for a clean heap
+static int wifiScreensActive = 0;                               // open Wi-Fi screens (CatalogActivity, News)
+static bool wifiGraceArmed = false;
+static unsigned long wifiGraceStartMs = 0;
+
+static void wifiGraceArm(const char* why) {
+  wifiGraceArmed = true;
+  wifiGraceStartMs = millis();
+  LOG_INF("WIFI", "Wi-Fi grace period started (%s, %lu s)", why, kWifiGraceMs / 1000);
+}
+
+void wifiGraceScreenEnter() {
+  wifiScreensActive++;
+  wifiGraceArmed = false;
+}
+
+void wifiGraceScreenLeave() {
+  if (wifiScreensActive > 0) wifiScreensActive--;
+  // enterDeepSleep() switches Wi-Fi off itself, after the sleep plugin delivery that may reuse it.
+  if (wifiScreensActive > 0 || deepSleepInProgress || WiFi.getMode() == WIFI_MODE_NULL) return;
+  wifiGraceArm("Wi-Fi screen closed");
+}
+
+bool wifiGraceEndNow(const char* why) {
+  wifiGraceArmed = false;
+  if (WiFi.getMode() == WIFI_MODE_NULL) return false;
+  ReaderApi::shared().stop();  // its server must not outlive the network (no-op when stopped)
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  LOG_INF("WIFI", "Wi-Fi off (%s): free=%u max_block=%u", why, static_cast<unsigned>(ESP.getFreeHeap()),
+          static_cast<unsigned>(ESP.getMaxAllocHeap()));
+  return true;
+}
+
+void wifiGraceBeforeReader(const std::string& bookPath) {
+  if (!wifiGraceEndNow("opening a book")) return;
+  const uint32_t maxBlock = ESP.getMaxAllocHeap();
+  if (maxBlock >= kReaderMinMaxAllocAfterWifi || bookPath.empty()) return;
+  LOG_INF("WIFI", "Largest block %u < %u after Wi-Fi off: restarting into the book",
+          static_cast<unsigned>(maxBlock), static_cast<unsigned>(kReaderMinMaxAllocAfterWifi));
+  // Same as EpubReaderActivity's restart path: setup() reopens APP_STATE.openEpubPath.
+  APP_STATE.openEpubPath = bookPath;
+  APP_STATE.saveToFile();
+  silentRestartToReader();  // returns only when deep sleep supersedes it; the book then opens in place
+}
+
+// Cheap check from loop(). Waits while a Wi-Fi screen is open, and while the current screen keeps the
+// device awake (work in progress that might be using the connection).
+static void wifiGraceTick() {
+  if (!wifiGraceArmed) return;
+  if (wifiScreensActive > 0) {
+    wifiGraceArmed = false;
+    return;
+  }
+  if (millis() - wifiGraceStartMs < kWifiGraceMs) return;
+  if (activityManager.preventAutoSleep()) return;
+  wifiGraceEndNow("grace period over");
+}
+
 void toggleFrontlight() {
   if (!Frontlight.present()) return;
   const bool lightOn = !Frontlight.isOn();
@@ -677,10 +742,8 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   // Tear down WiFi so the modem power domain isn't held alive across deep sleep.
   // Wake from deep sleep is effectively a chip reset, so no state needs to survive.
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);
-  }
+  // inkbrowser fork: also ends a Wi-Fi grace period (whose live connection the sleep delivery above reused).
+  wifiGraceEndNow("sleep");
 
 #if FREEINK_DEVICE_PICCO
   const bool wakeOnHeldButton = holdSleepWhileUsbPowered();
@@ -1101,6 +1164,8 @@ static bool parseSerialNumber(const char* start, const char* end, long& value) {
 // Wi-Fi network a few seconds after boot so that time has passed by the time the browser is opened.
 static void startEarlyWifiJoin() {
   if (WiFi.getMode() != WIFI_MODE_NULL) return;
+  // Never on while reading (boot or a heap-guard restart resumed a book); the browser joins by itself.
+  if (activityManager.isReaderActivity()) return;
   if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 90000) return;  // not enough room for Wi-Fi
   WIFI_STORE.loadFromFile();
   const auto credential = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
@@ -1108,6 +1173,8 @@ static void startEarlyWifiJoin() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(credential->ssid.c_str(), credential->password.c_str());
   LOG_INF("MAIN", "Early Wi-Fi join started");
+  // Unused, it goes off after the grace period; opening the browser/OPDS/News in time cancels that.
+  if (wifiScreensActive == 0) wifiGraceArm("early join");
 }
 
 void loop() {
@@ -1117,6 +1184,7 @@ void loop() {
     earlyJoinDone = true;
     startEarlyWifiJoin();
   }
+  wifiGraceTick();  // inkbrowser fork: Wi-Fi off once the grace period is over
   static unsigned long maxLoopDuration = 0;
   const unsigned long loopStartTime = millis();
   static unsigned long lastMemPrint = 0;

@@ -13,6 +13,7 @@ class Page;
 class GfxRenderer;
 class ChapterHtmlSlimParser;
 class CssParser;
+class HtmlInflateStream;
 
 class Section {
   std::shared_ptr<Epub> epub;
@@ -38,6 +39,10 @@ class Section {
   // doubling past 1024 pages needs 24 KB contiguous, and a failed allocation aborts. The deque
   // (like the parser's anchor list) takes one ~0.5 KB node as soon as the build starts.
   struct BuildContext {
+    // Overlapped inflate (first build of a chapter): the worker that fills the parser's input.
+    // Declared before `parser` so the parser, which reads it, is destroyed first; its destructor
+    // stops and joins the worker and frees the PSRAM buffer. Null on the inflate-first path.
+    std::unique_ptr<HtmlInflateStream> inflate;
     std::unique_ptr<ChapterHtmlSlimParser> parser;
     std::deque<PageLutEntry> lut;
     std::string parsePath;
@@ -80,6 +85,13 @@ class Section {
   // the partially-written tmp .bin without disturbing the build's write cursor.
   std::unique_ptr<Page> loadPageDuringBuild(int page);
   bool openAnchorMap(HalFile& anchorFile, uint16_t& count) const;
+  // Overlapped inflate bookkeeping (no-ops on the inflate-first path). The parser must no
+  // longer be reading the stream when settle runs: it joins the worker (waiting for it to
+  // finish, or stopping it), promotes the complete temp HTML to the cache or removes a partial
+  // one, and frees the buffer. promote... does the promotion early, without blocking, once the
+  // worker has finished, so a build that never finalizes still caches its HTML.
+  void settleOverlappedInflate(bool waitForCompletion);
+  void promoteOverlappedHtmlIfReady();
 
  public:
   uint16_t pageCount = 0;

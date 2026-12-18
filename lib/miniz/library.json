@@ -4,6 +4,7 @@
   "description": "Vendored miniz (tinfl inflate only) + InflateStream wrapper",
   "build": {
     "srcDir": "src",
-    "includeDir": "src"
+    "includeDir": "src",
+    "flags": ["-O2"]
   }
 }

@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include "Epub/css/CssParser.h"
+#include "HtmlInflateStream.h"
 #include "Page.h"
 #include "hyphenation/Hyphenator.h"
 #include "parsers/ChapterHtmlSlimParser.h"
@@ -115,7 +116,68 @@ constexpr uint32_t HEADER_SIZE = sizeof(uint8_t) + sizeof(int) + sizeof(float) +
                                  sizeof(uint8_t) + sizeof(bool) + sizeof(uint32_t) + sizeof(uint32_t) +
                                  sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(int8_t) +
                                  sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint8_t);
+
+// Overlapped inflate (adapted from prokrypt/CrossDink, MIT: lib/Epub/Epub/Section.cpp, the
+// HtmlInflateStream block of createSectionFile). Chapter whose overlapped inflate failed in this
+// session; its next build inflates first, with the retries of that path. Touched only by the task
+// that builds sections.
+std::string overlapFailedKey;
+
+std::string overlapKey(const Epub& epub, const int spineIndex) {
+  return epub.getCachePath() + "#" + std::to_string(spineIndex);
+}
+
+void noteOverlappedInflateFailed(const Epub& epub, const int spineIndex) {
+  overlapFailedKey = overlapKey(epub, spineIndex);
+}
+
+// Starts the worker that inflates the chapter into PSRAM (and into tmpHtmlPath) while the parser
+// consumes it. Null when the overlap does not apply; the caller then inflates first.
+std::unique_ptr<HtmlInflateStream> startOverlappedInflate(const Epub& epub, const int spineIndex,
+                                                          const std::string& localPath, const ReaderRenderSpec& spec,
+                                                          const std::string& tmpHtmlPath) {
+  // The Accents body-font probe rewinds the parser input, which needs the file.
+  if (spec.publisherFonts == PublisherFonts::Accents) return nullptr;
+  if (!HtmlInflateStream::worthSplitting()) return nullptr;
+  if (overlapFailedKey == overlapKey(epub, spineIndex)) return nullptr;
+  std::string zipPath;
+  size_t itemBytes = 0;
+  // TXT/FB2 books and encrypted entries are not plain ZIP entries; larger chapters inflate first.
+  if (!epub.getPlainZipItem(localPath, &zipPath, &itemBytes) || itemBytes == 0 ||
+      itemBytes > HtmlInflateStream::MAX_ITEM_BYTES) {
+    return nullptr;
+  }
+  auto stream = makeUniqueNoThrow<HtmlInflateStream>();
+  if (!stream || !stream->start(epub.getPath(), zipPath, itemBytes, tmpHtmlPath)) return nullptr;
+  return stream;
+}
 }  // namespace
+
+void Section::promoteOverlappedHtmlIfReady() {
+  if (!build_ || !build_->inflate || build_->reusedHtml || !build_->inflate->ended()) return;
+  // Non-blocking: the worker has ended. A failed inflate is left for the parser to report.
+  if (!build_->inflate->join(/*stopEarly=*/false)) return;
+  // The parser keeps reading the PSRAM copy, so the temp file can move under it.
+  if (Storage.rename(build_->tmpHtmlPath.c_str(), build_->htmlPath.c_str())) {
+    build_->reusedHtml = true;  // htmlPath is now the live cache: cleanup paths leave it alone
+  }
+}
+
+void Section::settleOverlappedInflate(const bool waitForCompletion) {
+  if (!build_ || !build_->inflate) return;
+  const bool complete = build_->inflate->join(/*stopEarly=*/!waitForCompletion);
+  if (!build_->reusedHtml) {
+    if (complete && Storage.rename(build_->tmpHtmlPath.c_str(), build_->htmlPath.c_str())) {
+      build_->reusedHtml = true;
+    } else if (!complete) {
+      // Stopped or failed: the worker closed a partial file; never cache it.
+      Storage.remove(build_->tmpHtmlPath.c_str());
+    }
+    // complete but rename failed: the temp stays for the existing cleanup/promotion code.
+  }
+  if (build_->parser) build_->parser->setStreamInput(nullptr);
+  build_->inflate.reset();  // frees the PSRAM buffer
+}
 
 // Out-of-line so the unique_ptr<ChapterHtmlSlimParser> in BuildContext can be
 // constructed/destroyed where the parser's full definition is visible.
@@ -360,10 +422,22 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   // reopen skip the multi-second inflate. If htmlPath exists it is known-complete.
   const bool reusedHtml = Storage.exists(htmlPath.c_str());
   bool htmlCached = reusedHtml;
+  // First build of a chapter: when possible, inflate it on the other core into PSRAM while this
+  // task parses (see HtmlInflateStream). The worker also writes tmpHtmlPath, which is promoted to
+  // htmlPath once complete, so the HTML cache behaves as before. Null -> inflate first, as before.
+  std::unique_ptr<HtmlInflateStream> overlapped;
   if (reusedHtml) {
     LOG_DBG("SCT", "Reusing cached HTML %s", htmlPath.c_str());
   } else {
     Storage.mkdir(htmlDir.c_str());
+    overlapped = startOverlappedInflate(*epub, spineIndex, localPath, spec, tmpHtmlPath);
+    if (overlapped) {
+      LOG_DBG("SCT", "Overlapped inflate of %s (%u B) started", localPath.c_str(),
+              static_cast<unsigned>(overlapped->totalBytes()));
+    }
+  }
+  if (!reusedHtml && !overlapped) {
+    // Inflate-first path: the whole entry goes to the temp file before the parse starts.
 
     // Retry logic for SD card timing issues
     bool streamed = false;
@@ -416,6 +490,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   }
 
   if (!Storage.openFileForWrite("SCT", binTmpPath(), file)) {
+    overlapped.reset();  // stop + join the worker before deleting the file it writes
     if (!reusedHtml) Storage.remove(tmpHtmlPath.c_str());
     return false;
   }
@@ -427,9 +502,11 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
     LOG_ERR("SCT", "OOM: BuildContext");
     file.close();
     Storage.remove(binTmpPath().c_str());
+    overlapped.reset();
     if (!reusedHtml) Storage.remove(tmpHtmlPath.c_str());
     return false;
   }
+  ctx->inflate = std::move(overlapped);
   // htmlCached == "htmlPath is the live cache" (reused, or just promoted). finalizeBuild/abandonBuild
   // then leave the cached HTML alone; only an un-promoted temp (rename failed) is theirs to clean up.
   ctx->reusedHtml = htmlCached;
@@ -451,6 +528,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
         ctx->cssParser->clear();
         file.close();
         Storage.remove(binTmpPath().c_str());
+        ctx->inflate.reset();  // stop + join the worker before deleting the file it writes
         if (!ctx->reusedHtml) Storage.remove(ctx->tmpHtmlPath.c_str());
         return false;
       }
@@ -494,10 +572,13 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
     if (ctx->cssParser) ctx->cssParser->clear();
     file.close();
     Storage.remove(binTmpPath().c_str());
+    ctx->inflate.reset();
     if (!reusedHtml) Storage.remove(tmpHtmlPath.c_str());
     return false;
   }
 
+  // Overlapped inflate: the parser reads the PSRAM buffer instead of opening parsePath.
+  if (ctx->inflate) ctx->parser->setStreamInput(ctx->inflate.get());
   ctx->parser->setTextSpacing(spec.characterSpacing, spec.wordSpacingPercent);
   ctx->parser->setParagraphIndentSpaces(spec.paragraphIndentSpaces);
   ctx->parser->setPublisherFonts(spec.publisherFonts);
@@ -537,6 +618,7 @@ bool Section::buildSomeMore(const int maxPages, bool (*yieldNow)()) {
     // as the caller has something more urgent to do.
     if ((maxPages > 0 && (builtPageCount_ - startCount) >= maxPages) || (yieldNow && yieldNow())) {
       build_->bytesConsumed = build_->parser->parseBytesConsumed();
+      promoteOverlappedHtmlIfReady();
       return true;
     }
   }
@@ -777,6 +859,10 @@ bool Section::finalizeBuild() {
     return false;
   }
 
+  // Overlapped inflate: the parse is complete; let the worker finish its tail (it may still be
+  // writing the cache file, e.g. when the parse ended early at </html>) and promote the HTML.
+  settleOverlappedInflate(/*waitForCompletion=*/true);
+
   if (!build_->reusedHtml) {
     // Parse succeeded: promote the freshly unzipped HTML to the persistent cache so future
     // rebuilds skip zip inflation. If promotion fails, drop the temp -- the build still succeeded.
@@ -832,6 +918,8 @@ void Section::suspendBuild() {
   }
 
   if (build_->parser) build_->parser->abortParse();
+  // Stop the inflate worker (keeping its HTML if it already finished) before touching the temp file.
+  settleOverlappedInflate(/*waitForCompletion=*/false);
   if (build_->cssParser) build_->cssParser->clear();
   if (!committed && file) {
     // Explicit close() required before remove (member variable, O_RDWR handle).
@@ -850,6 +938,12 @@ void Section::suspendBuild() {
 void Section::abandonBuild() {
   if (!build_) return;
   if (build_->parser) build_->parser->abortParse();
+  if (build_->inflate && build_->inflate->failed()) {
+    // The inflate itself failed (corrupt entry, SD error): use the inflate-first path, with its
+    // retries, the next time this chapter is built in this session.
+    noteOverlappedInflateFailed(*epub, spineIndex);
+  }
+  settleOverlappedInflate(/*waitForCompletion=*/false);
   if (build_->cssParser) build_->cssParser->clear();
   if (file) {
     // Explicit close() required before remove (member variable, O_RDWR handle).

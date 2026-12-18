@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "ChapterByteSource.h"
 #include "Epub/FootnoteEntry.h"
 #include "Epub/ParsedText.h"
 #include "Epub/ReaderRenderSpec.h"
@@ -190,6 +191,11 @@ class ChapterHtmlSlimParser {
     uint16_t prefWidth[MAX_GRID_TABLE_COLUMNS] = {};  // longest unwrapped line
     uint8_t columns = 0;
   };
+  // Byte source for measureTableColumns(): read returns 0 at end of input.
+  struct TableScanSource {
+    size_t (*read)(void* ctx, char* dst, size_t maxBytes);
+    void* ctx;
+  };
 
   // A font-size span that opens a block and holds all of its text sizes the whole block,
   // e.g. <p><span class="big">Chapter One</span></p>. Text after the span cancels it.
@@ -258,6 +264,10 @@ class ChapterHtmlSlimParser {
   XML_Parser xmlParser_ = nullptr;
   HalFile parseFile_;
   uint32_t parseStartTime_ = 0;
+  // When set (Section's overlapped inflate), the parse reads this instead of opening `filepath`.
+  // Not owned; must outlive the parse. streamActive_ marks beginParse()..finishParse()/abortParse().
+  ChapterByteSource* streamInput_ = nullptr;
+  bool streamActive_ = false;
 
   void updateEffectiveInlineStyle();
   void startNewTextBlock(const BlockStyle& blockStyle, bool paragraphEnd = true);
@@ -280,6 +290,7 @@ class ChapterHtmlSlimParser {
                           bool includeLastLine);
   static uint8_t dropCapLines(const CssStyle& style);
   bool measureTableColumns(HalFile& file, TableColumnMeasure& out) const;
+  bool measureTableColumns(const TableScanSource& source, TableColumnMeasure& out) const;
   void planTableColumns(const TableColumnMeasure& measure);
   void applyPendingPageBreak();
   void pushBlockStyle(const BlockStyle& accumulated);
@@ -348,6 +359,9 @@ class ChapterHtmlSlimParser {
   }
   void setParagraphIndentSpaces(const uint8_t spaces) { paragraphIndentSpaces = spaces; }
   void setPublisherFonts(const PublisherFonts mode) { publisherFonts = mode; }
+  // Parse from an in-memory source that is still being filled (call before beginParse()). The
+  // PublisherFonts::Accents body-font probe rewinds its input, so beginParse() refuses that combination.
+  void setStreamInput(ChapterByteSource* input) { streamInput_ = input; }
 
   // One-shot parse: builds every page before returning (begin + step* + finish).
   bool parseAndBuildPages();
@@ -371,6 +385,12 @@ class ChapterHtmlSlimParser {
   // Byte progress of the in-flight parse, used to estimate a still-building section's total page
   // count (a giant single-spine book never fully lays out, so its real count is unknown). Valid
   // between beginParse() and finishParse()/abortParse().
-  size_t parseBytesConsumed() { return parseFile_ ? parseFile_.position() : 0; }
-  size_t parseTotalBytes() { return parseFile_ ? parseFile_.size() : 0; }
+  size_t parseBytesConsumed() {
+    if (streamActive_) return streamInput_->bytesRead();
+    return parseFile_ ? parseFile_.position() : 0;
+  }
+  size_t parseTotalBytes() {
+    if (streamActive_) return streamInput_->totalBytes();
+    return parseFile_ ? parseFile_.size() : 0;
+  }
 };

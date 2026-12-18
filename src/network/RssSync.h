@@ -12,11 +12,8 @@
 // UI keeps drawing; the UI polls progress()/finished(), then collect()s the results, applies them to its
 // RssStore (applyResults) and may switch Wi-Fi off.
 //
-// TODO (not implemented): sync against an aggregator instead of the feeds themselves -- FreshRSS / Google
-// Reader API (/api/greader.php: ClientLogin, stream/contents, edit-tag for read state), Miniflux REST API
-// (/v1/entries?status=unread, PUT /v1/entries for read state, X-Auth-Token) and the Fever API (api_key =
-// md5(user:pass), ?items&since_id, mark=item&as=read). Each would be another FeedJob source plus a
-// two-way read-flag sync; credentials would belong in a store like OpdsTokenStore, never in feeds.json.
+// A Fever aggregator (FreshRSS / Miniflux) is synced first when Options::useServer is set: see RssFever.h.
+// Google Reader API and the Miniflux REST API are not implemented.
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -25,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 
+#include "CoverCache.h"
 #include "RssCommon.h"
 
 namespace rss {
@@ -53,6 +51,7 @@ struct FeedResult {
   PsString error;             // short reason when !ok
   uint16_t newItems = 0;
   uint16_t pages = 0;         // full pages saved
+  uint16_t images = 0;        // article pictures fetched into the thumbnail cache
   uint16_t unread = 0;        // counts after the merge
   uint16_t total = 0;
 };
@@ -72,8 +71,20 @@ struct Options {
   uint16_t maxPagesPerFeed = 10;
   // Fetch the linked page also for feeds without fullPages when the feed's own text is this short.
   uint32_t pageWhenBodyBelow = 0;    // 0 = only for fullPages feeds
+  // Article pictures: fetched after the feed and its pages, on the same kept-alive client, converted and
+  // stored by CoverCache (namespace IMAGE_DIR, THUMB_W x THUMB_H). They use what is left of perFeedTimeMs.
+  bool images = true;
+  uint16_t maxImagesPerFeed = 40;
+  // Fever server (RssFever.h): synced first when true (needs a configured ServerStore).
+  bool useServer = false;
+  uint32_t serverTimeMs = 120000;    // whole server sync (mark-read + item pages + pictures)
+  uint16_t maxServerItems = 100;     // new articles per sync (the rest follows with the next sync)
   std::function<bool()> shouldAbort; // true = stop as soon as possible (polled from the sync task)
 };
+
+// CoverCache configuration of the RSS picture namespace. worker = false: index only (the sync fetches
+// with its own client); true: the article list may queue missing pictures while Wi-Fi is up.
+CoverCache::Config imageCacheConfig(bool worker);
 
 using Jobs = PsVector<FeedJob>;
 using Results = PsVector<FeedResult>;

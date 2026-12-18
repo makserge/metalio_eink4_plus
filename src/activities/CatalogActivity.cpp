@@ -8,7 +8,6 @@
 #include <WiFi.h>
 
 #include "MappedInputManager.h"
-#include "SilentRestart.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/CatalogScreens.h"
@@ -18,15 +17,25 @@ void CatalogActivity::onEnter() {
   UiListActivity::onEnter();
   app.on(ACTION_SEARCH, &CatalogActivity::onSearchEvent, this);
   app.on(ACTION_CANCEL, &CatalogActivity::onCancelEvent, this);
+  // inkbrowser fork: a live connection (Wi-Fi grace period) is reused: checkAndConnectWifi() takes a
+  // connected station as is.
+  if (!wifiScreenCounted) {
+    wifiScreenCounted = true;
+    wifiGraceScreenEnter();
+  }
 }
 
+// inkbrowser fork: no disconnect and no heap-defrag restart here any more. Wi-Fi stays joined for the
+// grace period (main.cpp); sleep, opening a book, Settings, file transfer and USB switch it off at once.
 void CatalogActivity::onExit() {
   Activity::onExit();
-  if (WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(false);
-    delay(30);
-    silentRestart();
-  }
+  leaveWifiScreen();
+}
+
+void CatalogActivity::leaveWifiScreen() {
+  if (!wifiScreenCounted) return;
+  wifiScreenCounted = false;
+  wifiGraceScreenLeave();
 }
 
 bool CatalogActivity::wifiConnected() {

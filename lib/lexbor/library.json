@@ -17,6 +17,6 @@
       "+<lexbor/encoding/>",
       "+<lexbor/ports/posix/lexbor/core/memory.c>"
     ],
-    "flags": ["-DLEXBOR_STATIC", "-Os", "-w"]
+    "flags": ["-DLEXBOR_STATIC", "-O2", "-w"]
   }
 }

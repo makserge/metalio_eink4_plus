@@ -1189,6 +1189,15 @@ void ChapterHtmlSlimParser::addTableRowSeparator() {
 // longest word and longest unwrapped line, so every row can share one set of
 // widths. Returns false when the table is too long or too wide to plan.
 bool ChapterHtmlSlimParser::measureTableColumns(HalFile& file, TableColumnMeasure& out) const {
+  const TableScanSource source{[](void* ctx, char* dst, const size_t maxBytes) -> size_t {
+                                 const auto got = static_cast<HalFile*>(ctx)->read(dst, maxBytes);
+                                 return got > 0 ? static_cast<size_t>(got) : 0;  // -1 (SD error) ends the scan
+                               },
+                               &file};
+  return measureTableColumns(source, out);
+}
+
+bool ChapterHtmlSlimParser::measureTableColumns(const TableScanSource& source, TableColumnMeasure& out) const {
   out = TableColumnMeasure{};
   constexpr size_t MAX_SCAN_BYTES = 32 * 1024;
   const bool sdFont = renderer.isSdCardFont(fontId);
@@ -1270,7 +1279,7 @@ bool ChapterHtmlSlimParser::measureTableColumns(HalFile& file, TableColumnMeasur
 
   size_t scanned = 0;
   while (scanned < MAX_SCAN_BYTES) {
-    const size_t count = file.read(buffer, sizeof(buffer));
+    const size_t count = std::min(source.read(source.ctx, buffer, sizeof(buffer)), sizeof(buffer));
     if (count == 0) return false;
     scanned += count;
     for (size_t i = 0; i < count; ++i) {
@@ -1732,7 +1741,27 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     self->tableRowCells.reserve(MAX_GRID_TABLE_COLUMNS);
     self->tableBorder = CssBorderSide{};
     self->tableColumnCount = 0;
-    if (self->xmlParser_) {
+    if (self->xmlParser_ && self->streamActive_) {
+      // Overlapped inflate: the HTML file is still being written, so scan ahead in the in-memory
+      // copy instead (byte index == offset into the inflated entry). readAt() waits for the inflate
+      // to reach the table when the parser is ahead of it.
+      const XML_Index tableStart = XML_GetCurrentByteIndex(self->xmlParser_);
+      struct StreamCursor {
+        ChapterByteSource* source;
+        size_t offset;
+      } cursor{self->streamInput_, static_cast<size_t>(tableStart)};
+      const TableScanSource scan{[](void* ctx, char* dst, const size_t maxBytes) -> size_t {
+                                   auto* c = static_cast<StreamCursor*>(ctx);
+                                   const size_t got = c->source->readAt(c->offset, dst, maxBytes);
+                                   c->offset += got;
+                                   return got;
+                                 },
+                                 &cursor};
+      TableColumnMeasure measure;
+      if (tableStart >= 0 && self->measureTableColumns(scan, measure)) {
+        self->planTableColumns(measure);
+      }
+    } else if (self->xmlParser_) {
       // Rows stream in one at a time, so plan shared column widths from the raw markup first.
       HalFile tableFile;
       TableColumnMeasure measure;
@@ -3156,18 +3185,30 @@ bool ChapterHtmlSlimParser::beginParse() {
     return false;
   }
 
-  if (!Storage.openFileForRead("EHP", filepath, parseFile_)) {
+  const bool bodyFontProbe = publisherFonts == PublisherFonts::Accents && embeddedStyle && cssParser;
+  if (streamInput_) {
+    // Overlapped inflate (Section::startBuild): bytes arrive from memory while the entry inflates.
+    // The body-font probe rewinds its input, which a stream cannot do; Section never combines them.
+    if (bodyFontProbe) {
+      LOG_ERR("EHP", "Body font probe needs a seekable input; refusing stream input");
+      destroyXmlParser(xmlParser_);
+      xmlParser_ = nullptr;
+      return false;
+    }
+    streamActive_ = true;
+  } else if (!Storage.openFileForRead("EHP", filepath, parseFile_)) {
     destroyXmlParser(xmlParser_);
     xmlParser_ = nullptr;
     return false;
   }
 
   // Get file size to decide whether to show indexing popup.
-  if (popupFn && parseFile_.size() >= MIN_SIZE_FOR_POPUP) {
+  const size_t inputSize = streamActive_ ? streamInput_->totalBytes() : parseFile_.size();
+  if (popupFn && inputSize >= MIN_SIZE_FOR_POPUP) {
     popupFn();
   }
 
-  if (publisherFonts == PublisherFonts::Accents && embeddedStyle && cssParser && !detectBodyFont()) {
+  if (bodyFontProbe && !detectBodyFont()) {
     abortParse();
     return false;
   }
@@ -3197,14 +3238,31 @@ ChapterHtmlSlimParser::ParseStatus ChapterHtmlSlimParser::parseStep() {
     return ParseStatus::Error;
   }
 
-  const size_t len = parseFile_.read(buf, PARSE_BUFFER_SIZE);
+  size_t len = 0;
+  int done = 0;
+  if (streamActive_) {
+    // Blocks only while the inflate worker is behind the parser.
+    len = streamInput_->read(buf, PARSE_BUFFER_SIZE);
+    if (streamInput_->failed()) {
+      LOG_ERR("EHP", "Overlapped inflate failed");
+      return ParseStatus::Error;
+    }
+    done = streamInput_->drained() ? 1 : 0;
+    if (len == 0 && !done) {
+      LOG_ERR("EHP", "Stream input ended early");
+      return ParseStatus::Error;
+    }
+  } else {
+    const int got = parseFile_.read(buf, PARSE_BUFFER_SIZE);
+    len = got > 0 ? static_cast<size_t>(got) : 0;
 
-  if (len == 0 && parseFile_.available() > 0) {
-    LOG_ERR("EHP", "File read error");
-    return ParseStatus::Error;
+    if (len == 0 && parseFile_.available() > 0) {
+      LOG_ERR("EHP", "File read error");
+      return ParseStatus::Error;
+    }
+
+    done = parseFile_.available() == 0;
   }
-
-  const int done = parseFile_.available() == 0;
 
   if (XML_ParseBuffer(xmlParser_, static_cast<int>(len), done) == XML_STATUS_ERROR) {
     if (stopRequested) return ParseStatus::Error;
@@ -3229,6 +3287,8 @@ void ChapterHtmlSlimParser::abortParse() {
   if (parseFile_.isOpen()) {
     parseFile_.close();
   }
+  // The stream itself belongs to Section, which stops its worker after this returns.
+  streamActive_ = false;
 }
 
 void ChapterHtmlSlimParser::requestStop() {
@@ -3251,7 +3311,9 @@ bool ChapterHtmlSlimParser::finishParse() {
     destroyXmlParser(xmlParser_);
     xmlParser_ = nullptr;
   }
-  parseFile_.close();
+  // Stream input never opened parseFile_ (close() on a never-opened HalFile may assert).
+  if (parseFile_.isOpen()) parseFile_.close();
+  streamActive_ = false;
 
   // Process last page if there is still text
   if (currentTextBlock) {

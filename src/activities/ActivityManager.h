@@ -59,6 +59,11 @@ class ActivityManager {
   std::unique_ptr<Activity> pendingActivity;
   enum class PendingAction { None, Push, Pop, Replace, ReplaceForSleep };
   PendingAction pendingAction = PendingAction::None;
+  // inkbrowser fork: the reader screen goToReader() scheduled (identity only, never dereferenced) and its
+  // book. loop() switches Wi-Fi off right before that screen's onEnter (after the outgoing screen exited).
+  // Any later replace/push clears it.
+  const Activity* readerWifiCheck = nullptr;
+  std::string readerWifiCheckPath;
 
   // Task to render and display the activity
   TaskHandle_t renderTaskHandle = nullptr;

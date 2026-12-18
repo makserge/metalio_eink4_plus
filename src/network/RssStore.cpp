@@ -212,6 +212,23 @@ RssStore::AddResult RssStore::addFeed(const std::string& url, const std::string&
   return AddResult::Added;
 }
 
+int RssStore::ensureServerFeed(const std::string& url, const std::string& title) {
+  const uint32_t h = fnv1a32(url.data(), url.size());
+  const int found = indexOfHash(h);
+  if (found >= 0) return found;
+  if (feeds_.size() >= MAX_FEEDS || url.size() > MAX_URL_BYTES) return -1;
+  RssFeed f;
+  f.url.assign(url.data(), url.size());
+  assignClean(f.title, title.data(), title.size(), MAX_TITLE_BYTES);
+  f.hash = h;
+  feeds_.push_back(std::move(f));
+  if (!save()) {
+    feeds_.pop_back();
+    return -1;
+  }
+  return static_cast<int>(feeds_.size() - 1);
+}
+
 bool RssStore::removeFeed(const size_t index) {
   if (index >= feeds_.size()) return false;
   const uint32_t h = feeds_[index].hash;
@@ -254,11 +271,14 @@ bool RssIndex::load(const uint32_t feedHash) {
     assignJson(a.title, o["t"], 300);
     assignJson(a.link, o["l"], 1024);
     assignJson(a.snippet, o["s"], 200);
+    assignJson(a.image, o["img"], MAX_IMAGE_URL_BYTES);  // missing in older index files: no picture
     a.published = o["d"] | 0u;
     a.fetched = o["f"] | 0u;
     a.bodyBytes = o["b"] | 0u;
     a.pageBytes = o["p"] | 0u;
     a.read = (o["r"] | 0) != 0;
+    a.extSent = (o["xs"] | 0) != 0;
+    a.extId = std::strtoull(o["x"] | "0", nullptr, 10);  // Fever ids may exceed 2^53: kept as text
     items_.push_back(std::move(a));
   }
   return true;
@@ -276,11 +296,16 @@ bool RssIndex::save() const {
     o["t"] = a.title.c_str();
     if (!a.link.empty()) o["l"] = a.link.c_str();
     if (!a.snippet.empty()) o["s"] = a.snippet.c_str();
+    if (!a.image.empty()) o["img"] = a.image.c_str();
     if (a.published) o["d"] = a.published;
     if (a.fetched) o["f"] = a.fetched;
     o["b"] = a.bodyBytes;
     if (a.pageBytes) o["p"] = a.pageBytes;
     if (a.read) o["r"] = 1;
+    if (a.extId) {
+      o["x"] = std::to_string(a.extId);  // copied by ArduinoJson
+      if (a.extSent) o["xs"] = 1;
+    }
   }
   if (doc.overflowed()) {
     LOG_ERR("RSS", "index: out of memory");

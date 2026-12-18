@@ -38,9 +38,9 @@ std::string WebBrowserActivity::normalizeAddress(const std::string& address) {
   return "https://" + address;
 }
 
-// Number of open web pages on the activity stack. Leaving a nested page keeps Wi-Fi up: the
-// restart that CatalogActivity does on exit forces a new Wi-Fi join, and the first loads after
-// a join are slow or fail (measured 16-32 s, against 0.6 s within one Wi-Fi session).
+// Number of open web pages on the activity stack. Leaving a nested page keeps Wi-Fi up: a new
+// Wi-Fi join makes the first loads slow or fail (measured 16-32 s, against 0.6 s within one Wi-Fi
+// session). Leaving the last page starts the Wi-Fi grace period (CatalogActivity::onExit, main.cpp).
 static int openWebPages = 0;
 bool WebBrowserActivity::keepWifi = false;
 
@@ -48,6 +48,7 @@ void WebBrowserActivity::onExit() {
   saveViewState();  // the viewer page of this page survives in NavCache (L1, and SD when it is evicted)
   if (--openWebPages > 0 || keepWifi) {
     Activity::onExit();
+    leaveWifiScreen();  // balances this page's CatalogActivity::onEnter(); a parent page still holds Wi-Fi
     return;
   }
   openWebPages = 0;

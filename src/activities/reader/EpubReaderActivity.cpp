@@ -64,6 +64,7 @@
 #include "sync/SyncEngine.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
+#include "util/PerfTimer.h"
 #include "util/ScreenshotUtil.h"
 
 namespace {
@@ -252,6 +253,7 @@ EpubReaderActivity::~EpubReaderActivity() {
   // Safety net: onExit() normally flushed it already (then this is a no-op).
   flushPendingProgress();
 
+  discardPrefetch();
   section.reset();
   CLIPPINGS.unload();
 #if CROSSPOINT_VECTOR_FONTS
@@ -494,6 +496,33 @@ bool EpubReaderActivity::backgroundBuildTick() {
   return false;
 }
 
+void EpubReaderActivity::discardPrefetch() {
+  prefetchNext = PrefetchedPage{};
+  prefetchPrev = PrefetchedPage{};
+}
+
+// True when the slot was filled (or tried) for exactly this page of the current section and layout.
+bool EpubReaderActivity::prefetchMatches(const PrefetchedPage& slot, const int pageNo) const {
+  return section && slot.owner == section.get() && slot.spine == currentSpineIndex && slot.pageNo == pageNo &&
+         slot.pageCount == section->pageCount && slot.fontId == SETTINGS.getReaderFontId() &&
+         slot.viewportW == buildViewportWidth && slot.viewportH == buildViewportHeight;
+}
+
+// Caller holds the RenderLock and has checked that the section is complete (not building).
+void EpubReaderActivity::fillPrefetchSlot(PrefetchedPage& slot, const int pageNo) {
+  const auto t0 = millis();
+  slot = PrefetchedPage{};
+  slot.owner = section.get();
+  slot.spine = currentSpineIndex;
+  slot.pageNo = pageNo;
+  slot.pageCount = section->pageCount;
+  slot.fontId = SETTINGS.getReaderFontId();
+  slot.viewportW = buildViewportWidth;
+  slot.viewportH = buildViewportHeight;
+  slot.page = section->loadPage(pageNo);  // null on failure: slot stays "tried", the turn loads it itself
+  LOG_DBG("ERS", "Prefetch page %d %s in %lums", pageNo, slot.page ? "ok" : "failed", millis() - t0);
+}
+
 void EpubReaderActivity::idlePrewarmTick() {
   RenderLock lock(RenderLock::Mode::Try);
   if (!lock.ownsLock()) return;
@@ -514,7 +543,12 @@ void EpubReaderActivity::idlePrewarmTick() {
   auto* fcm = renderer.getFontCacheManager();
   if (!fcm) return;
   const int maxLookahead = fcm->getIdleLookaheadPages(SETTINGS.getReaderFontId());
-  if (idlePrewarmOffset >= maxLookahead) return;
+  // Page pre-load for the next turn (idea: CrossDink prerenderNextPage / crossink-xray prepareNextFrame,
+  // MIT; here only the page object is prepared, not the raster). Next page first, then the previous one.
+  const int curPage = section->currentPage;
+  const bool wantNext = curPage + 1 < static_cast<int>(section->pageCount) && !prefetchMatches(prefetchNext, curPage + 1);
+  const bool wantPrev = curPage > 0 && !prefetchMatches(prefetchPrev, curPage - 1);
+  if (idlePrewarmOffset >= maxLookahead && !wantNext && !wantPrev) return;
 
   // Single-page SD (.cpfont) reader fonts use a 400ms post-render debounce to protect
   // the SD card and avoid bus contention during rapid page turns (especially backward).
@@ -535,6 +569,17 @@ void EpubReaderActivity::idlePrewarmTick() {
     return;
   }
 
+  if (wantNext || wantPrev) {
+    // One SD page read per tick; input is polled again between ticks.
+    HalPowerManager::Lock prefetchPowerLock;
+    if (wantNext) {
+      fillPrefetchSlot(prefetchNext, curPage + 1);
+    } else {
+      fillPrefetchSlot(prefetchPrev, curPage - 1);
+    }
+    return;
+  }
+
   const int step = idlePrewarmOffset + 1;
   const int targetPage = idlePrewarmBackward ? section->currentPage - step : section->currentPage + step;
   if (targetPage < 0 || targetPage >= static_cast<int>(section->pageCount)) {
@@ -543,7 +588,17 @@ void EpubReaderActivity::idlePrewarmTick() {
   }
 
   HalPowerManager::Lock powerLock;
-  if (const auto p = section->loadPage(targetPage)) {
+  // Reuse the pre-loaded page object when it is the one to scan (Page::render does not consume it).
+  const PrefetchedPage& cached = (targetPage > section->currentPage) ? prefetchNext : prefetchPrev;
+  std::unique_ptr<Page> loadedForScan;
+  Page* scanPage = nullptr;
+  if (prefetchMatches(cached, targetPage) && cached.page) {
+    scanPage = cached.page.get();
+  } else {
+    loadedForScan = section->loadPage(targetPage);
+    scanPage = loadedForScan.get();
+  }
+  if (Page* p = scanPage) {
     const auto t0 = millis();
     auto scope = fcm->createPrewarmScope(true);
     p->render(renderer, SETTINGS.getReaderFontId(), 0, 0);
@@ -1152,6 +1207,7 @@ void EpubReaderActivity::loop() {
     return;
   }
 
+  PERF_MARK(turn_input);
   if (handleEndOfBookPageTurn(prevTriggered, nextTriggered)) {
     return;
   }
@@ -1837,7 +1893,9 @@ void EpubReaderActivity::renderBook() {
   const ReaderRenderSpec renderSpec = SETTINGS.readerRenderSpec(viewportWidth, viewportHeight);
 
   if (!section) {
+    PERF_MARK(chapter_open);
     idlePrewarmOffset = 0;
+    discardPrefetch();  // a new Section (chapter change, relayout, settings) never reuses old page objects
     const auto filepath = epub->getSpineItem(currentSpineIndex).href;
     LOG_DBG("ERS", "Loading file: %s, index: %d", filepath.c_str(), currentSpineIndex);
     section = std::unique_ptr<Section>(new Section(epub, currentSpineIndex, renderer));
@@ -2000,6 +2058,9 @@ void EpubReaderActivity::renderBook() {
       section->currentPage = newPage;
       pendingPercentJump = false;
     }
+    // Chapter open: section load/build start -> first page position resolved (page not yet loaded/drawn).
+    PERF_LAP(chapter_open, "chapter open (load/build -> first page ready)");
+    PERF_CLEAR(chapter_open);
   }
 
   // The two loops below build on until the page to show exists.
@@ -2073,9 +2134,30 @@ void EpubReaderActivity::renderBook() {
   updateBookmarkFlag();
 
   {
-    auto p = section->loadPage(section->currentPage);
+    // Take the idle-preloaded page object when it matches this page, section and layout.
+    std::unique_ptr<Page> p;
+    {
+      const int cur = section->currentPage;
+      PrefetchedPage* hit = nullptr;
+      if (prefetchNext.page && prefetchMatches(prefetchNext, cur)) {
+        hit = &prefetchNext;
+      } else if (prefetchPrev.page && prefetchMatches(prefetchPrev, cur)) {
+        hit = &prefetchPrev;
+      }
+      if (hit && !section->isBuilding()) {
+        p = std::move(hit->page);
+        *hit = PrefetchedPage{};
+        LOG_DBG("ERS", "Prefetch hit: page %d", cur);
+      }
+      // Drop slots that no longer sit next to the page on screen (bounded memory).
+      for (PrefetchedPage* slot : {&prefetchNext, &prefetchPrev}) {
+        if (slot->pageNo != cur - 1 && slot->pageNo != cur + 1) *slot = PrefetchedPage{};
+      }
+      if (!p) p = section->loadPage(cur);
+    }
     if (!p) {
       LOG_ERR("ERS", "Failed to load page from SD - clearing section cache");
+      discardPrefetch();
       automaticPageTurnActive = false;
       const bool giveUp = ++pageLoadRetryCount > MAX_PAGE_LOAD_RETRIES;
       section->abandonBuild();
@@ -2103,7 +2185,17 @@ void EpubReaderActivity::renderBook() {
     currentPageLinkMarginTop = orientedMarginTop;
 
     const auto start = millis();
+    PERF_MARK(turn_draw);
     renderContents(std::move(p), orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft);
+#if CROSSPOINT_PERF_LOG
+    if (PERF_PENDING(turn_input)) {
+      const long long inputToDraw = static_cast<long long>(perfMark_turn_draw - perfMark_turn_input);
+      const long long drawToRefresh = PERF_ELAPSED(turn_draw);
+      LOG_INF("PERF", "turn: input->draw %lld us, draw->refresh %lld us, total %lld us, page %d/%d", inputToDraw,
+              drawToRefresh, inputToDraw + drawToRefresh, section->currentPage + 1, section->estimatedTotalPages());
+      PERF_CLEAR(turn_input);
+    }
+#endif
     LOG_DBG("ERS", "Rendered page in %dms", millis() - start);
     lastRenderCompleteMs = millis();
     markPageRendered();

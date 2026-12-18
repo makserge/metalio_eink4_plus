@@ -5,6 +5,18 @@
 #include "UiListActivity.h"
 #include "network/HttpDownloader.h"
 
+// inkbrowser fork: Wi-Fi grace period (defined in main.cpp). Leaving the last Wi-Fi screen (web browser,
+// OPDS, News, other CatalogActivity screens) keeps the station joined for kWifiGraceMs instead of the old
+// heap-defrag restart, so the next Wi-Fi screen reuses the connection. main.cpp loop() ends it.
+void wifiGraceScreenEnter();  // a Wi-Fi screen opened: cancels the grace timer
+void wifiGraceScreenLeave();  // a Wi-Fi screen closed: starts the timer when it was the last one and Wi-Fi is on
+// Wi-Fi off now (disconnect(true) + WIFI_OFF, companion API stopped, heap logged); no restart.
+// Returns true when Wi-Fi was on.
+bool wifiGraceEndNow(const char* why);
+// Before a book opens: Wi-Fi off, then a silent restart into `bookPath` when the largest free
+// internal block is still too small for the reader.
+void wifiGraceBeforeReader(const std::string& bookPath);
+
 // Network catalogs share input, child screens, and transfer lifecycle. Each
 // catalog supplies its own feed/auth protocol and navigation destinations.
 class CatalogActivity : public UiListActivity {
@@ -59,6 +71,9 @@ class CatalogActivity : public UiListActivity {
            state == State::LOADING || state == State::DOWNLOADING || state == State::AUTH;
   }
   static bool wifiConnected();
+  // Ends this screen's share of the Wi-Fi grace bookkeeping (idempotent). onExit() calls it; a subclass
+  // whose onExit() skips CatalogActivity::onExit() must call it itself.
+  void leaveWifiScreen();
   // `detail` (e.g. "HTTP 404") follows the message when not empty.
   void fail(StrId message, const std::string& detail = {});
   void beginLoading();
@@ -86,6 +101,7 @@ class CatalogActivity : public UiListActivity {
   // Download input consumes home gestures before ActivityManager sees them.
   bool goHomeAfterCancel = false;
   bool searchPending = false;  // NavPrevious pressed on a searchable top row
+  bool wifiScreenCounted = false;  // this screen holds one wifiGraceScreenEnter()
   int lastRenderedPercent = -1;
   unsigned long lastProgressUpdateMs = 0;
 };

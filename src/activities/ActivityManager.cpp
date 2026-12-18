@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include "Activity.h"
+#include "CatalogActivity.h"  // inkbrowser fork: wifiGraceEndNow(), wifiGraceBeforeReader() (defined in main.cpp)
 #include "CrossPointSettings.h"
 #include "HapticFeedback.h"
 #include "OpdsServerStore.h"
@@ -253,6 +254,16 @@ void ActivityManager::loop() {
       pendingAction = PendingAction::None;
       currentActivity = std::move(pendingActivity);
 
+      // inkbrowser fork: no Wi-Fi while reading. The outgoing screen has exited, so the heap check in
+      // wifiGraceBeforeReader() sees the memory the book will get (it may restart into the book; held lock
+      // as for the old exit-time silentRestart()).
+      if (readerWifiCheck) {
+        const bool forReader = currentActivity.get() == readerWifiCheck;
+        readerWifiCheck = nullptr;
+        if (forReader) wifiGraceBeforeReader(readerWifiCheckPath);
+        readerWifiCheckPath.clear();
+      }
+
       lock.unlock();  // onEnter may acquire its own lock
       currentActivity->onEnter();
 
@@ -283,6 +294,7 @@ void ActivityManager::exitActivity(const RenderLock& lock) {
 
 void ActivityManager::replaceActivity(std::unique_ptr<Activity>&& newActivity) {
   mappedInput.resetHomeButtonInput();
+  readerWifiCheck = nullptr;  // a newer screen change supersedes a scheduled reader (goToReader re-arms it)
   // Note: no lock here, this is usually called by loop() and we may run into deadlock
   if (currentActivity) {
     // Defer launch if we're currently in an activity, to avoid deleting the current activity
@@ -298,17 +310,20 @@ void ActivityManager::replaceActivity(std::unique_ptr<Activity>&& newActivity) {
 }
 
 void ActivityManager::goToFileTransfer() {
+  wifiGraceEndNow("file transfer");  // inkbrowser fork: that screen sets up Wi-Fi itself, from off
   replaceActivity(std::make_unique<CrossPointWebServerActivity>(renderer, mappedInput));
 }
 
 void ActivityManager::goToJoinNetwork() {
   // Post heap-defrag reboot: enter the web-server activity straight in Join
   // Network mode (skips mode selection, does not reboot again).
+  wifiGraceEndNow("join network");  // inkbrowser fork
   replaceActivity(std::make_unique<CrossPointWebServerActivity>(renderer, mappedInput, /*startInJoinNetwork=*/true));
 }
 
 void ActivityManager::goToUsbDrive() {
 #if FREEINK_CAP_USB_MSC
+  wifiGraceEndNow("usb drive");  // inkbrowser fork
   auto activity = makeUniqueNoThrow<UsbDriveActivity>(renderer, mappedInput);
   if (!activity) {
     LOG_ERR("ACT", "OOM: USB Drive activity");
@@ -321,6 +336,8 @@ void ActivityManager::goToUsbDrive() {
 }
 
 void ActivityManager::goToSettings(const SettingsSection openSection) {
+  // inkbrowser fork: Settings' Wi-Fi/OTA flows start from Wi-Fi off and restart themselves, as before.
+  wifiGraceEndNow("settings");
   replaceActivity(std::make_unique<SettingsListActivity>(renderer, mappedInput, openSection));
 }
 
@@ -367,19 +384,33 @@ void ActivityManager::goToReader(std::string path, const bool allowFastInitialRe
     return;
   }
 
+  // inkbrowser fork: Wi-Fi goes off before the book opens (a Wi-Fi grace period may still hold it). With a
+  // current screen the replace is deferred, so loop() does it once that screen has exited; without one
+  // (boot) the replace runs right here and Wi-Fi is off already.
+  const std::string bookPath = currentActivity ? path : std::string();
+  const auto scheduleReader = [this, &bookPath](const Activity* reader) {
+    if (!currentActivity || pendingActivity.get() != reader) return;
+    readerWifiCheck = reader;
+    readerWifiCheckPath = bookPath;
+  };
+
   if (FsHelpers::hasImageExtension(path)) {
     auto activity = makeUniqueNoThrow<BmpViewerActivity>(renderer, mappedInput, std::move(path));
     if (!activity) {
       LOG_ERR("ACT", "OOM: bitmap viewer activity");
       return;
     }
+    const Activity* reader = activity.get();
     replaceActivity(std::move(activity));
+    scheduleReader(reader);
     return;
   }
 
   auto activity = ReaderActivity::create(renderer, mappedInput, std::move(path), allowFastInitialRefresh);
   if (activity) {
+    const Activity* reader = activity.get();
     replaceActivity(std::move(activity));
+    scheduleReader(reader);
   }
 }
 
@@ -439,6 +470,7 @@ void ActivityManager::goToCrashReport() { replaceActivity(std::make_unique<Crash
 
 void ActivityManager::pushActivity(std::unique_ptr<Activity>&& activity) {
   mappedInput.resetHomeButtonInput();
+  readerWifiCheck = nullptr;  // inkbrowser fork: a scheduled reader would be dropped below
   if (pendingActivity) {
     // Should never happen in practice
     LOG_ERR("ACT", "pendingActivity while pushActivity is not expected");

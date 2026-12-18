@@ -2,7 +2,7 @@
 // inkbrowser fork: OPDS cover / thumbnail cache (see CoverCacheDesign.md).
 //
 // Disk cache of covers that are already scaled and dithered, ready to blit:
-//   /cache/nav/opds/covers/<16 hex>.bmp
+//   /cache/nav/opds/covers/<16 hex>.bmp   (Config::dir; RSS images: /cache/nav/rss/img)
 // Each file is the 1-bit Atkinson-dithered BMP the converters write, followed
 // (gray-UI builds, JPEG/PNG only) by an 8-bit gray BMP of the same size whose
 // values are Floyd-Steinberg dithered to the panel's 16 levels (multiples of
@@ -17,12 +17,22 @@
 //
 // Threads: every public function may be called from the UI or render task.
 // lookup() takes a mutex for a few microseconds and never touches the SD card.
+// begin() and end() must not run concurrently with each other (one owner at a time).
+//
+// Namespaces: the cache serves one folder at a time (Config::dir). OPDS uses the
+// default DIR; the RSS reader uses its own folder (rss::IMAGE_DIR). begin() with
+// another folder ends the current one first (its index is saved).
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace freeink {
+class SecureHttpClient;
+}
 
 namespace CoverCache {
 
@@ -36,7 +46,17 @@ struct Config {
   uint32_t timeoutMs = 15000;   // per socket operation
   int coreId = 0;
   uint8_t taskPriority = 2;  // below the render and input tasks
+  // Cache folder (a string with static lifetime, shorter than 48 bytes). Default: the OPDS covers.
+  const char* dir = DIR;
+  // false: index only (lookup / readBw1 / fetchWith), no background worker; request() is ignored.
+  bool startWorker = true;
+  // begin(): longest wait for a worker that a previous end() left finishing (a TLS abort can take
+  // a while). A worker of the same folder that has not begun to exit is reused at once instead.
+  uint32_t beginWaitMs = 15000;
 };
+
+// Result of fetchWith().
+enum class FetchResult : uint8_t { Ok, Cached, Bad, Retry, Aborted, NotReady };
 
 enum class Priority : uint8_t { Visible = 0, Nearby = 1, Background = 2 };
 
@@ -60,11 +80,20 @@ struct Stats {
 };
 
 // Loads the index (or rebuilds it from the folder) and starts the worker.
-// Idempotent. False when the folder or the task cannot be created.
+// Idempotent for the same folder. False when the folder or the task cannot be
+// created, or a previous worker did not finish within config.beginWaitMs.
 bool begin(const Config& config = Config{});
-// Aborts the running job, stops the worker, saves the index, wipes credentials.
+// Does not block for long (at most ~300 ms): empties the queue, aborts the
+// running job, asks the worker to stop and wipes credentials. A worker that is
+// still inside a network call finishes on its own (closes its connection,
+// saves the index) and is reaped by the next begin()/end().
 void end();
+// The background worker is running.
 bool running();
+// begin() succeeded and end() was not called since (lookup/fetchWith usable).
+bool ready();
+// Folder of the current (or last) namespace.
+std::string activeDir();
 
 void setAuth(const Auth& auth);
 void clearAuth();
@@ -102,6 +131,14 @@ Stats stats();
 // the bit value of black. *data is PSRAM; free with heap_caps_free().
 // NOTE: BitmapRef's BW1 polarity was not checked; try inkIsOne = true first.
 bool readBw1(const std::string& path, uint8_t** data, uint16_t* w, uint16_t* h, bool inkIsOne = true);
+
+// Synchronous fetch on the CALLER's client and task (e.g. RssSync's kept-alive
+// connection): download (no credentials are sent), convert, write and index
+// like a worker job. Needs ready(). Cached = already in the index (or known bad
+// -> Bad). Bad results are remembered and never fetched again. The caller's
+// shouldAbort is polled during the transfer; end() also aborts it.
+FetchResult fetchWith(freeink::SecureHttpClient& http, const std::string& url, uint16_t w, uint16_t h,
+                      const std::function<bool()>& shouldAbort = nullptr);
 
 }  // namespace CoverCache
 

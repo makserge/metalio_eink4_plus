@@ -46,6 +46,8 @@ namespace fui = freeink::ui;
 
 namespace {
 constexpr unsigned long GO_HOME_MS = 1000;
+// Holding Confirm this long on the feed list reloads the feed from the server (refreshFeed()).
+constexpr unsigned long REFRESH_HOLD_MS = 1000;
 // ACTION_PAGE values: which pagination link a tab follows.
 constexpr int16_t PAGE_FIRST = 0;
 constexpr int16_t PAGE_PREV = 1;
@@ -102,7 +104,8 @@ fui::BitmapRef coverBitmap(const uint8_t* data, const uint16_t w, const uint16_t
 }
 
 // inkbrowser fork (NavCache): parsed-feed payload. Bump the version when the layout changes.
-constexpr uint8_t FEED_BLOB_VERSION = 1;
+// 2: entries carry thumbHref (version-1 payloads are rejected by applyCachedFeed() and refetched).
+constexpr uint8_t FEED_BLOB_VERSION = 2;
 constexpr uint32_t FEED_CACHE_TTL_SEC = 600;
 constexpr uint32_t FEED_CACHE_MAX_ENTRIES = 256;  // sanity bound when reading a payload back
 
@@ -118,6 +121,7 @@ void writeFeedEntry(NavCache::BlobWriter& w, const OpdsEntry& e) {
   w.str(e.selfHref);
   w.str(e.description);
   w.str(e.coverHref);
+  w.str(e.thumbHref);
 }
 
 bool readFeedEntry(NavCache::BlobReader& r, OpdsEntry& e) {
@@ -129,13 +133,17 @@ bool readFeedEntry(NavCache::BlobReader& r, OpdsEntry& e) {
   e.indirect = (flags & 2) != 0;
   e.lcpLicense = (flags & 4) != 0;
   return r.str(e.title) && r.str(e.author) && r.str(e.href) && r.str(e.id) && r.str(e.heading) && r.str(e.detail) &&
-         r.str(e.selfHref) && r.str(e.description) && r.str(e.coverHref);
+         r.str(e.selfHref) && r.str(e.description) && r.str(e.coverHref) && r.str(e.thumbHref);
 }
+
+// List rows use the feed's thumbnail rendition when it offers one, else the cover.
+const std::string& listCoverHref(const OpdsEntry& e) { return e.thumbHref.empty() ? e.coverHref : e.thumbHref; }
 }  // namespace
 
 OpdsBookBrowserActivity::OpdsBookBrowserActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                                  OpdsServer server)
-    : CatalogActivity("OpdsBookBrowser", renderer, mappedInput), server(std::move(server)) {}
+    : CatalogActivity("OpdsBookBrowser", renderer, mappedInput, /*wantsTouchLongPress=*/true),
+      server(std::move(server)) {}
 
 void OpdsBookBrowserActivity::onEnter() {
   CatalogActivity::onEnter();
@@ -280,6 +288,21 @@ void OpdsBookBrowserActivity::retryBrowse() {
   startBrowse();
 }
 
+// Refresh while browsing: drop the cached copy of the feed on screen and fetch it again from the
+// network, keeping the selected row (fetchFeed() restores it when it still exists). Navigation history
+// and the search term stay as they are: the same feed is reloaded in place. Without Wi-Fi the fetch
+// fails into the error screen, whose Retry offers the Wi-Fi picker (CatalogActivity).
+void OpdsBookBrowserActivity::refreshFeed() {
+  if (state != State::BROWSING || server.url.empty()) return;
+  app.clearTapFlash();
+  NavCache::invalidate(NavCache::Ns::Opds, feedCacheKey(UrlUtils::buildUrl(server.url, currentPath)).c_str());
+  refreshSelection = nav.selected.load();
+  LOG_INF("OPDS", "feed refresh requested");
+  retryBrowse();  // sets bypassFeedCache, releases the rows under the lock, fetches again
+}
+
+void OpdsBookBrowserActivity::onRowLongPress(int) { refreshFeed(); }
+
 // Rebuilds the feed from a NavCache payload (see storeFeedInCache()). Everything is parsed into locals
 // first, so a damaged payload leaves the current state untouched (returns false).
 bool OpdsBookBrowserActivity::applyCachedFeed(const uint8_t* data, const size_t size, const int selected) {
@@ -360,6 +383,12 @@ void OpdsBookBrowserActivity::activateIndex(const int index) {
 }
 
 bool OpdsBookBrowserActivity::handleCustomInput() {
+  // Holding Confirm reloads the feed from the server (touch: hold a row, onRowLongPress). Fires at the
+  // threshold; wasLongPressed() swallows the release, so the selected row is not opened as well.
+  if (state == State::BROWSING && mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, REFRESH_HOLD_MS)) {
+    refreshFeed();
+    return true;
+  }
   if (state == State::BROWSING &&
       (!pageNextHref.empty() || !pagePrevHref.empty() || !pageFirstHref.empty() || !pageLastHref.empty())) {
     // On a paginated feed the side buttons belong to feed pages exclusively.
@@ -508,8 +537,8 @@ void OpdsBookBrowserActivity::buildBrowsingScreen(UiScreen& screen) {
   props.items = rowItems.data();
   props.count = static_cast<uint16_t>(rowItems.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
-  props.valueInset = 8;               // air between the nav chevron and the row edge
+  props.inputMask = fui::InputTouch | fui::InputLongPress;  // hold a row: refresh the feed; buttons stay in loop()
+  props.valueInset = 8;              // air between the nav chevron and the row edge
   props.iconSize = static_cast<int16_t>(COVER_H);  // cover thumbnails (book rows only carry an icon)
   syncListViewport(screen, props);
   screen.list(props);
@@ -575,6 +604,9 @@ void OpdsBookBrowserActivity::downloadFinished(bool) {
 }
 
 void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
+  // Row a refresh wants re-selected (one-shot; -1 = top of the new feed).
+  const int keepSelection = refreshSelection;
+  refreshSelection = -1;
   if (server.url.empty()) {
     fail(StrId::STR_NO_SERVER_URL);
     return;
@@ -725,6 +757,10 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
     LOG_INF("OPDS", "Feed truncated to fit memory");
   }
 
+  // A refresh keeps the selected row when the reloaded feed still has it (entries are final here and
+  // the render lock is held, so selection and rows change together).
+  if (keepSelection > 0 && keepSelection < static_cast<int>(entries.size())) nav.reset(keepSelection);
+
   // Rows first: the render task reads rowItems once the state is BROWSING.
   rebuildRowItems();
   state = entries.empty() ? State::ERROR : State::BROWSING;
@@ -764,8 +800,9 @@ void OpdsBookBrowserActivity::rebuildRowItems() {
     if (entry.type == OpdsEntryType::BOOK && entry.purchase && !entry.detail.empty()) item.value = entry.detail.c_str();
     item.actionValue = static_cast<int16_t>(rowItems.size());
     std::string coverUrl;
-    if (entry.type == OpdsEntryType::BOOK && !entry.coverHref.empty()) {
-      coverUrl = UrlUtils::buildUrl(feedUrl, entry.coverHref);
+    const std::string& rowCoverHref = listCoverHref(entry);  // thumbnail rendition when the feed has one
+    if (entry.type == OpdsEntryType::BOOK && !rowCoverHref.empty()) {
+      coverUrl = UrlUtils::buildUrl(feedUrl, rowCoverHref);
       // data: URIs and other schemes are not fetched by the cover worker.
       if (coverUrl.rfind("http://", 0) != 0 && coverUrl.rfind("https://", 0) != 0) coverUrl.clear();
     }

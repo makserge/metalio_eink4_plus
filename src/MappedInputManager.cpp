@@ -3,6 +3,7 @@
 #include <BoardConfig.h>
 #include <FreeInkUICore.h>
 #include <GfxRenderer.h>
+#include <HalDisplay.h>
 #include <HalHaptics.h>
 
 #include <algorithm>
@@ -15,6 +16,14 @@
 namespace {
 // Same threshold as the vendor firmware's BOOT key (BOARD_BOOT_LONG_PRESS_MS).
 constexpr unsigned long SHORTCUT_BUTTON_LONG_PRESS_MS = 500;
+
+// inkbrowser fork: runs on the SDK's touch task the moment a finger lands, so an
+// EPDiy panel starts its power-up while the app is still deciding and drawing the
+// frame (see PanelDriver::expectFrame; after glaucon1984/freeink-sdk d68d01e, MIT).
+// expectFrame() never blocks and takes no display lock. InputManager keeps one
+// touch-down hook: a later setTouchDownHook() (e.g. haptic_feedback::touchDownHook)
+// replaces this one, so such a hook must call display.expectFrame() itself.
+void expectFrameOnTouchDown() { display.expectFrame(); }
 }  // namespace
 
 namespace fui = freeink::ui;
@@ -31,7 +40,16 @@ void MappedInputManager::discardBufferedTouch() const {
 
 void MappedInputManager::update(const bool deferHomeButtonAction) const {
   remoteInput.reset();
+  // Registered on the first update, after gpio.begin() in setup().
+  static bool touchDownHookSet = false;
+  if (!touchDownHookSet) {
+    gpio.setTouchDownHook(&expectFrameOnTouchDown);
+    touchDownHookSet = true;
+  }
   gpio.update();
+  // A key (or synthesized touch key) went down: a frame usually follows, so let
+  // the panel start powering up now. Without a frame the rails drop after ~500 ms.
+  if (gpio.wasAnyPressed()) display.expectFrame();
   const bool powerHeld = gpio.isPressed(HalGPIO::BTN_POWER);
   const bool powerReleased = gpio.wasReleased(HalGPIO::BTN_POWER);
   const bool sharedConfirmRelease =
