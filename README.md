@@ -66,6 +66,62 @@ Check [our Devices page](https://crosspointreader.com/devices) for the full list
 
 ---
 
+## inkbrowser fork for the Metalio E-Ink 4 Plus
+
+This fork adds a web browser, a news reader and many speed and Wi-Fi changes for the Metalio E-Ink 4 Plus (ESP32-S31). Full user guide: [docs/INKBROWSER-GUIDE.md](docs/INKBROWSER-GUIDE.md).
+
+### What the fork adds
+
+- **Web browser** as its own Home entry: Lexbor reader mode, numbered links, forms, cookies, images, bookmarks, history, read later, a back-button cache and reader-mode article detection.
+- **News**: RSS/Atom feeds and the Fever API (FreshRSS, Miniflux), offline articles, thumbnails and a retry pass for failed downloads.
+- **OPDS 2.0 first**, with cover thumbnails and refresh.
+- **Languages**: keyboard language key (EN/RU/DE); UI languages EN/RU/DE built in; hyphenation en/de/ru in this build env.
+- **Page turn speed** (Settings > Reader): Quality or Fast. Measured about 750 ms per turn in Quality and about 340 ms in Fast.
+- **Speed work**: idle next-page pre-load, hardware JPEG decode with software fallback, SD read cache, chapter inflate on the second core, early panel power-up.
+- **Wi-Fi and TLS**: Wi-Fi stays on for 10 minutes after you leave a network screen (no reboot on Back). TLS curves are limited to X25519 and P-256 (handshake CPU time on Wikipedia: 1.4 s to 0.18 s).
+- **Reading progress**: recovery and debounce.
+- **Reader network API** (port 80, no authentication): `GET /api/v1/status`, `GET /api/v1/bookmarks`, `GET /api/v1/readlater`, `POST /api/v1/readlater`. It is served only while the Web browser or File Transfer screen is open.
+
+### Companion projects (outside this repo)
+
+- `../companion-android`: Android "Send to reader" app.
+- `../companion-ha`: Home Assistant custom component `inkbrowser_reader`, plus an optional proxy in `companion-ha/proxy` (port 8099).
+
+Tested on 2026-12-18:
+
+- Phone app: share and read-later list against the real reader: passed.
+- Home Assistant component installed on a real Home Assistant: 4 entities and the `send_to_reader` action: passed.
+- Proxy: 21 offline tests only. Not yet tested end to end with the reader.
+
+### Build and flash
+
+PlatformIO environment `metalio_eink4_plus`. On Windows, set `PLATFORMIO_CORE_DIR` and use a UTF-8 console.
+
+```bash
+python -m platformio run -e metalio_eink4_plus
+```
+
+Flash only the app (the image is about 5.7 MB of the 6.25 MB app partition, 87%):
+
+```bash
+esptool.py --chip esp32s31 --port COMx --baud 921600 write-flash 0x10000 .pio/build/metalio_eink4_plus/firmware.bin
+```
+
+### Known issues
+
+- After a Wi-Fi join, the first connections can be lost for 5-60 s. With 802.11n off it was worse (about 50 s against about 18 s with 11b/g/n), so the 802.11n theory is rejected. The cause is still open.
+- The TCP window is fixed at 5.7 KB, so downloads run at about 75-125 KB/s.
+- Fast page-turn mode may ghost. Check it on the panel.
+- Habr RSS is unreachable on the owner's network.
+- Serial test commands exist only in builds with `CROSSPOINT_SERIAL_TEST_HOOKS`.
+
+### More information
+
+- [docs/INKBROWSER-GUIDE.md](docs/INKBROWSER-GUIDE.md)
+- Git tags `merged-build-ok`, `rss-retry-1`, `speed-batch-1`, `stall-batch-1`, `stall-batch-2` and branch `inkbrowser-wip`. The SDK submodule `freeink-sdk` is on its own branch `inkbrowser-wip`.
+
+---
+
 ## USB-locked devices (Xteink Unlocker)
 
 Some Xteink units purchased from third-party stores (e.g. AliExpress) ship with USB flashing locked from the factory.
@@ -305,7 +361,7 @@ Want to build your own device? Be sure to check out the [Silkscreen](https://sil
 
 ## Credits (inkbrowser fork for the Metalio E-Ink 4 Plus)
 
-This fork adds a web browser, a reader API, an optional proxy client, FB2 books and OPDS fixes on top of other people's work. Thank you to:
+This fork adds a web browser, News (RSS/Atom and Fever), a reader API, an optional proxy client, FB2 books and OPDS 2.0 support on top of other people's work. Thank you to:
 
 **Code used in this build**
 
