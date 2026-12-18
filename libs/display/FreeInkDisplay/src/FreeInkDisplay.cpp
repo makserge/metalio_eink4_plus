@@ -1333,6 +1333,11 @@ void FreeInkDisplay::setRefreshIdleHook(void (*hook)(void* ctx), void* ctx) {
   if (_driver) _driver->setRefreshIdleHook(hook, ctx);
 }
 
+void FreeInkDisplay::expectFrame() {
+  // No lock: called from the touch task while a display call may hold them.
+  if (_driver) _driver->expectFrame();
+}
+
 void FreeInkDisplay::skipInitialResync() {
   if (_driver) _driver->skipInitialResync();
 }

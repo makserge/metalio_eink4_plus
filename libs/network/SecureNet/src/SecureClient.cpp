@@ -198,6 +198,10 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
     delay(5);
   }
   _connected = true;
+  _rdUs = 0;
+  _rdBytes = 0;
+  _rdCalls = 0;
+  _connectedAtMs = millis();
   if (Serial) {
     Serial.printf("[SecureClient] handshake ok (%s): %s / %s in %lu ms (dns+tcp %lu ms, tls %lu ms)\n", label,
                   wolfSSL_get_version(ssl), wolfSSL_get_cipher(ssl), (unsigned long)(millis() - started),
@@ -271,8 +275,14 @@ size_t SecureClient::write(const uint8_t* buf, size_t size) {
 int SecureClient::read(uint8_t* buf, size_t size) {
   if (!_connected) return -1;
   auto* ssl = static_cast<WOLFSSL*>(_ssl);
+  const int64_t rdT0 = esp_timer_get_time();
   const int n = wolfSSL_read(ssl, buf, size);
-  if (n > 0) return n;
+  if (n > 0) {
+    _rdUs += static_cast<uint64_t>(esp_timer_get_time() - rdT0);
+    _rdBytes += static_cast<uint32_t>(n);
+    _rdCalls++;
+    return n;
+  }
 
   const int err = wolfSSL_get_error(ssl, n);
   if (isWantIo(err)) return 0;
@@ -297,6 +307,20 @@ int SecureClient::available() {
 }
 
 void SecureClient::stop() {
+  // inkbrowser fork: one summary line per connection that moved a meaningful amount of data.
+  if (_rdBytes >= 32768 && Serial) {
+    const uint32_t wallMs = millis() - _connectedAtMs;
+    const uint32_t cpuMs = static_cast<uint32_t>(_rdUs / 1000);
+    Serial.printf("[SecureClient] rx %lu KB: %lu ms in wolfSSL_read (%lu KB/s), %lu ms on the connection (%lu KB/s), "
+                  "crypto share %lu%%, %lu reads\n",
+                  (unsigned long)(_rdBytes / 1024), (unsigned long)cpuMs,
+                  (unsigned long)(cpuMs ? (uint64_t)_rdBytes * 1000 / cpuMs / 1024 : 0), (unsigned long)wallMs,
+                  (unsigned long)(wallMs ? (uint64_t)_rdBytes * 1000 / wallMs / 1024 : 0),
+                  (unsigned long)(wallMs ? (uint64_t)cpuMs * 100 / wallMs : 0), (unsigned long)_rdCalls);
+  }
+  _rdBytes = 0;
+  _rdUs = 0;
+  _rdCalls = 0;
   if (_ssl) { wolfSSL_free(static_cast<WOLFSSL*>(_ssl)); _ssl = nullptr; }
 #if defined(FREEINK_WOLFSSL_RETAIN_INPUT_BUFFER)
   // Release admission only after wolfSSL has freed its connection-owned memory.

@@ -2,6 +2,7 @@
 
 #include <OpdsLog.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -263,6 +264,12 @@ void Opds2Parser::onContainerStart(const bool isObject) {
       currentEntry = OpdsEntry{};
       pubAcqRank = -1;
       pubHasPlainEpub = false;
+      pubImageCount = 0;
+      pubCoverKey = -1;
+      pubThumbWidth = -1;
+      break;
+    case Scope::PUB_IMAGE:
+      resetImage();
       break;
     case Scope::GROUP:
       beginGroup();
@@ -301,6 +308,9 @@ void Opds2Parser::onContainerEnd() {
       break;
     case Scope::FACET_LINK:
       commitFacetLink();
+      break;
+    case Scope::PUB_IMAGE:
+      commitPubImage();
       break;
     case Scope::PUB:
       commitPublication();
@@ -396,9 +406,12 @@ void Opds2Parser::onStringValue(const char* value, const size_t len) {
       if (currentEntry.author.empty()) assignBounded(currentEntry.author, value, len, MAX_AUTHOR_CHARS);
       break;
     case Scope::PUB_IMAGE:
-      // First image entry is the cover, matching the publication-doc parser.
-      if (strcmp(pendingKey, "href") == 0 && currentEntry.coverHref.empty()) {
-        assignBounded(currentEntry.coverHref, value, len, MAX_HREF_CHARS);
+      // Collected per image object; judged at its end (commitPubImage()).
+      if (strcmp(pendingKey, "href") == 0) {
+        assignBounded(image.href, value, len, MAX_HREF_CHARS);
+      } else if (strcmp(pendingKey, "type") == 0) {
+        image.hasType = true;
+        image.typeDecodable = opdsImageDecodable(value, nullptr);
       }
       break;
     case Scope::PRICE:
@@ -428,8 +441,72 @@ void Opds2Parser::onNumberValue(const char* value) {
     case Scope::PRICE:
       if (strcmp(pendingKey, "value") == 0) link.priceValue.assign(value, strnlen(value, 16));
       break;
+    case Scope::PUB_IMAGE:
+      if (strcmp(pendingKey, "width") == 0) {
+        image.width = static_cast<int32_t>(strtol(value, nullptr, 10));
+      } else if (strcmp(pendingKey, "height") == 0) {
+        image.height = static_cast<int32_t>(strtol(value, nullptr, 10));
+      }
+      break;
     default:
       break;
+  }
+}
+
+// ---- publication images ----
+
+void Opds2Parser::resetImage() {
+  image.href.clear();
+  image.hasType = false;
+  image.typeDecodable = false;
+  image.width = -1;
+  image.height = -1;
+}
+
+// One `images` object closed. Undecodable images are dropped. The cover keeps
+// the largest image (an image without dimensions counts as full size: it is
+// usually the original); the thumbnail keeps the smallest image at least
+// THUMB_MIN_WIDTH wide, else the largest below it, among images whose size is
+// known. Ties keep the earlier image. Only two hrefs are held per publication.
+void Opds2Parser::commitPubImage() {
+  if (image.href.empty()) return;
+  const bool decodable = image.hasType ? image.typeDecodable : opdsImageDecodable(nullptr, image.href.c_str());
+  if (!decodable) return;
+  if (pubImageCount < UINT8_MAX) ++pubImageCount;
+
+  // Width, or an estimate from the height (book covers are about 2:3).
+  int32_t width = image.width > 0 ? image.width : -1;
+  if (width < 0 && image.height > 0) width = static_cast<int32_t>(static_cast<int64_t>(image.height) * 2 / 3);
+
+  const int32_t coverKey = width > 0 ? width : INT32_MAX;
+  if (coverKey > pubCoverKey) {
+    currentEntry.coverHref = image.href;
+    pubCoverKey = coverKey;
+  }
+
+  if (width > 0) {
+    bool better;
+    if (pubThumbWidth < 0) {
+      better = true;
+    } else if (width >= THUMB_MIN_WIDTH) {
+      better = pubThumbWidth < THUMB_MIN_WIDTH || width < pubThumbWidth;
+    } else {
+      better = pubThumbWidth < THUMB_MIN_WIDTH && width > pubThumbWidth;
+    }
+    if (better) {
+      currentEntry.thumbHref = image.href;
+      pubThumbWidth = width;
+    }
+  }
+  image.href.clear();
+}
+
+// Publication closed: a lone image (or a thumbnail that is the cover itself)
+// leaves thumbHref empty, so callers fall back to coverHref.
+void Opds2Parser::finishPubImages() {
+  if (pubImageCount < 2 || currentEntry.thumbHref == currentEntry.coverHref) {
+    currentEntry.thumbHref.clear();
+    currentEntry.thumbHref.shrink_to_fit();
   }
 }
 
@@ -557,6 +634,7 @@ void Opds2Parser::commitPublication() {
   // self (detail-page) link. Shop entries often carry only a self link plus a
   // non-downloadable buy link; they still browse to their detail page.
   if (currentEntry.title.empty() || (currentEntry.href.empty() && currentEntry.selfHref.empty())) return;
+  finishPubImages();
   // Grouped publications (stack ... GROUP > PUBS > [PUB just popped]) are a
   // preview: keep only the first MAX_GROUP_PREVIEW so a large group doesn't
   // starve the rest. Top-level (flat-feed) publications are not capped.

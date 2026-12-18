@@ -27,7 +27,12 @@
  *  - feed `links`: rel "search" (templated URI), "next"/"previous"/"prev",
  *    "first", "last"
  *
- * `images` and unknown extensions are skipped.
+ *  - publication `images`: each object's href/type/width/height is read;
+ *    undecodable types (WebP, AVIF, SVG) are skipped; the largest decodable
+ *    image becomes coverHref and the smallest at least THUMB_MIN_WIDTH wide
+ *    (else the largest below it) thumbHref (see OpdsEntry)
+ *
+ * Unknown extensions are skipped.
  */
 class Opds2Parser final : public Print {
  public:
@@ -71,8 +76,8 @@ class Opds2Parser final : public Print {
 
  private:
   // Semantic role of each open JSON container, decided from the parent scope
-  // and the key that introduced it. SKIP swallows entire subtrees (images,
-  // metadata we don't consume, unknown extensions).
+  // and the key that introduced it. SKIP swallows entire subtrees (metadata
+  // we don't consume, unknown extensions).
   enum class Scope : uint8_t {
     FEED,            // root object
     FEED_META,       // feed "metadata" object
@@ -132,6 +137,9 @@ class Opds2Parser final : public Print {
   void commitGroupLink();
   void commitFacetLink();
   void commitPublication();
+  void resetImage();
+  void commitPubImage();
+  void finishPubImages();
   void beginGroup();
   void endGroup();
   void applyRel(const char* rel);
@@ -190,6 +198,22 @@ class Opds2Parser final : public Print {
   // whether that href points at a plain EPUB (see commitPubLink()).
   int pubAcqRank = -1;
   bool pubHasPlainEpub = false;
+
+  // Accumulator for the publication image object being parsed. Its keys arrive
+  // in any order, so the image is judged only at the object's end
+  // (commitPubImage()).
+  struct {
+    std::string href;  // bounded by MAX_HREF_CHARS
+    bool hasType = false;
+    bool typeDecodable = false;  // valid when hasType
+    int32_t width = -1;          // -1: not stated
+    int32_t height = -1;
+  } image;
+  // Per publication: decodable images seen, and the size keys of the images
+  // currently held in currentEntry.coverHref / thumbHref (-1: none yet).
+  uint8_t pubImageCount = 0;
+  int32_t pubCoverKey = -1;
+  int32_t pubThumbWidth = -1;
 
   // Indices of top-level (non-group) navigation entries, for deduplication
   // against groups at flush().

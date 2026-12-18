@@ -40,6 +40,8 @@ bool SdmmcBlockDevice::readSectors(Sector_t, uint8_t*, size_t) {
 }
 bool SdmmcBlockDevice::writeSectors(Sector_t, const uint8_t*, size_t) { return false; }
 Sector_t SdmmcBlockDevice::sectorCount() { return _card && !_dmaBuffer ? 1024 : 0; }
+void SdmmcBlockDevice::dropCache() {}
+void SdmmcBlockDevice::logCacheStats() {}
 }  // namespace freeink
 
 int main() {

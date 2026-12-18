@@ -104,6 +104,11 @@ class SecureClient : public Client {
   void* _ssl = nullptr;  // WOLFSSL* (opaque to keep wolfSSL headers out of here)
   void* _ctx = nullptr;  // WOLFSSL_CTX*
   bool _connected = false;
+  // inkbrowser fork: receive-side crypto cost per connection (measure before deciding on S31 hardware AES).
+  uint64_t _rdUs = 0;         // time inside wolfSSL_read for calls that returned data (decrypt + copy)
+  uint32_t _rdBytes = 0;      // plaintext bytes returned
+  uint32_t _rdCalls = 0;
+  uint32_t _connectedAtMs = 0;
 };
 
 }  // namespace freeink

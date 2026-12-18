@@ -283,10 +283,18 @@ void XMLCALL OpdsParser::startElement(void* userData, const XML_Char* name, cons
             self->currentEntry.type = OpdsEntryType::NAVIGATION;
             assignBounded(self->currentEntry.href, href, MAX_HREF_CHARS);
           }
-        } else if (rel && strstr(rel, "opds-spec.org/image") != nullptr) {
-          // Cover art: prefer the full image; a thumbnail only fills a gap.
-          if (strstr(rel, "/thumbnail") == nullptr || self->currentEntry.coverHref.empty()) {
-            assignBounded(self->currentEntry.coverHref, href, MAX_HREF_CHARS);
+        } else if (rel && (strstr(rel, "opds-spec.org/image") != nullptr ||
+                           strstr(rel, "opds-spec.org/thumbnail") != nullptr ||
+                           strstr(rel, "opds-spec.org/cover") != nullptr ||
+                           strstr(rel, "x-stanza-cover-image") != nullptr)) {
+          // Cover art: rel .../image fills coverHref, rel .../image/thumbnail
+          // (and the older .../thumbnail, x-stanza-cover-image-thumbnail)
+          // thumbHref; the first decodable link of each kind wins. A lone
+          // thumbnail becomes the cover at </entry>.
+          if (opdsImageDecodable(type, href)) {
+            std::string& target =
+                strstr(rel, "thumbnail") != nullptr ? self->currentEntry.thumbHref : self->currentEntry.coverHref;
+            if (target.empty()) assignBounded(target, href, MAX_HREF_CHARS);
           }
         }
       }
@@ -346,6 +354,11 @@ void XMLCALL OpdsParser::endElement(void* userData, const XML_Char* name) {
 
   if (strcmp(name, "entry") == 0 || strstr(name, ":entry") != nullptr) {
     if (self->collectCurrentEntry && !self->currentEntry.title.empty() && !self->currentEntry.href.empty()) {
+      // A thumbnail alone is the cover (the detail page needs one); a single
+      // image, or a thumbnail equal to the cover, leaves thumbHref empty.
+      OpdsEntry& e = self->currentEntry;
+      if (e.coverHref.empty()) e.coverHref.swap(e.thumbHref);
+      if (e.thumbHref == e.coverHref) e.thumbHref.clear();
       self->entries.push_back(self->currentEntry);
     }
     self->inEntry = false;

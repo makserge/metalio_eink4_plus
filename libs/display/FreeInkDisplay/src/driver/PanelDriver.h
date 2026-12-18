@@ -310,6 +310,12 @@ class PanelDriver {
     (void)ctx;
   }
   virtual void skipInitialResync() {}
+  // A frame will be asked for within a few tens of milliseconds (a tap or key
+  // just landed): a driver that needs time before it can drive the panel (a
+  // supply to bring up) may start now. Safe from any task; must not block or
+  // take the facade's locks. If no frame follows, the driver undoes it.
+  // Default: ignored. (After glaucon1984/freeink-sdk d68d01e, MIT.)
+  virtual void expectFrame() {}
   // The glass shows this B/W frame (for example an image left on the panel
   // before a reboot). Drivers that track the glass level of each pixel draw
   // the next frame from it. Default: ignored.

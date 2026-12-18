@@ -110,6 +110,12 @@ FsBlockDeviceInterface* SDCardManager::detachFilesystemForRawAccess() {
   if (!initialized || !_dev) return nullptr;
   if (!syncFilesystem()) return nullptr;
   _vol.end();
+  // Raw USB-MSC owner from here on. Its reads/writes still pass through _dev (writes
+  // invalidate overlapping lines), but start it from an empty PSRAM read cache so nothing
+  // cached by the firmware's mount is ever served to the host. begin() after the session
+  // ends calls _dev->end(), which frees the cache, and re-allocates it empty.
+  _dev->logCacheStats();
+  _dev->dropCache();
   initialized = false;
   cachedTotalBytes = 0;
   cachedUsedBytes = 0;

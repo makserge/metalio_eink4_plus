@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -47,7 +48,17 @@ struct OpdsEntry {
   bool lcpLicense = false;
   // Feed-inline cover art href (OPDS 2.0 `images`, OPDS 1.x image rel links);
   // the detail page's cover source when the publication has no self document.
+  // OPDS 2.0: the largest decodable image (see opdsImageDecodable()).
+  // OPDS 1.x: the first decodable rel .../image link (a thumbnail when none).
   std::string coverHref;
+  // Feed-inline list thumbnail href: a smaller decodable rendition for list
+  // rows, so they do not download the full-size cover. OPDS 2.0: the smallest
+  // image at least OpdsLimits::THUMB_MIN_WIDTH px wide, else the largest below
+  // it (only images that state a width or height qualify). OPDS 1.x: the first
+  // decodable rel .../image/thumbnail link. Empty when the publication offers
+  // a single image or the thumbnail equals coverHref: callers fall back to
+  // coverHref.
+  std::string thumbHref;
 };
 
 // Entry id marking a group's "see all" link; the UI supplies the label.
@@ -76,6 +87,46 @@ inline int opdsAcquisitionRank(const char* rel) {
   return -1;  // preview/sample, or not an acquisition rel
 }
 
+namespace OpdsImageDetail {
+inline char lowerAscii(const char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; }
+// Case-insensitive: the first `len` chars of `s` end with `suffix` (lowercase).
+inline bool endsWithNoCase(const char* s, const size_t len, const char* suffix) {
+  const size_t n = strlen(suffix);
+  if (len < n) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (lowerAscii(s[len - n + i]) != suffix[i]) return false;
+  }
+  return true;
+}
+}  // namespace OpdsImageDetail
+
+/**
+ * Whether the device can decode a feed image: only JPEG, PNG and GIF. A stated
+ * media type decides (parameters such as ";q=1" are ignored, case-insensitive);
+ * without one the image is accepted unless the href path (before '?' / '#')
+ * ends in .webp, .avif or .svg. Either argument may be null.
+ */
+inline bool opdsImageDecodable(const char* type, const char* href) {
+  using OpdsImageDetail::lowerAscii;
+  if (type && type[0] != '\0') {
+    size_t n = 0;
+    while (type[n] != '\0' && type[n] != ';' && type[n] != ' ') ++n;
+    static const char* const kDecodable[] = {"image/jpeg", "image/jpg", "image/png", "image/gif"};
+    for (const char* ok : kDecodable) {
+      if (strlen(ok) != n) continue;
+      size_t i = 0;
+      while (i < n && lowerAscii(type[i]) == ok[i]) ++i;
+      if (i == n) return true;
+    }
+    return false;
+  }
+  if (!href) return true;
+  size_t len = 0;
+  while (href[len] != '\0' && href[len] != '?' && href[len] != '#') ++len;
+  return !(OpdsImageDetail::endsWithNoCase(href, len, ".webp") || OpdsImageDetail::endsWithNoCase(href, len, ".avif") ||
+           OpdsImageDetail::endsWithNoCase(href, len, ".svg"));
+}
+
 // Shared memory bounds for both feed parsers.
 namespace OpdsLimits {
 constexpr size_t ENTRY_STORAGE_CAPACITY = 64;
@@ -90,6 +141,9 @@ constexpr size_t MAX_FACET_ENTRIES = 24;
 // Per-entry description cap: enough for the detail page's visible lines while
 // bounding worst-case feed RAM (MAX_ENTRIES * this).
 constexpr size_t MAX_DESCRIPTION_CHARS = 500;
+// Smallest image width (px) preferred for OpdsEntry::thumbHref: about twice the
+// list's cover box, so the downscaled thumbnail stays sharp.
+constexpr int32_t THUMB_MIN_WIDTH = 96;
 
 // A parser is created once the response is flowing, when TLS has split the heap.
 // These size a vector to the largest free block instead of reserving the full

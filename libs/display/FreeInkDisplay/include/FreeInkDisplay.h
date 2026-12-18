@@ -350,6 +350,9 @@ class FreeInkDisplay {
   // Physical-pixel rectangle; restore=true removes the overlay from the retained gray image.
   bool displayRetainedGrayscaleOverlay(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool restore = false);
   void skipInitialResync();
+  // A frame will be asked for shortly (see PanelDriver::expectFrame). Safe from
+  // any task, never blocks; a no-op before begin() and on drivers without it.
+  void expectFrame();
   // The glass shows this B/W frame, e.g. an image left on the panel before a
   // reboot (see PanelDriver::setGlassFrame).
   void setGlassFrame(const uint8_t* bwBuffer);

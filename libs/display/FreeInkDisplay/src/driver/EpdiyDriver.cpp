@@ -65,6 +65,8 @@ RefreshMode g_baseMode = RefreshMode::Fast;
 // against holding VCOM on the glass, so the hold is kept short.
 constexpr uint64_t kPowerHoldUs = 1000 * 1000;
 bool g_powered = false;
+// When the rails came up ahead of a frame (prePowerTask), or 0.
+int64_t g_prePoweredUs = 0;
 esp_timer_handle_t g_powerOffTimer = nullptr;
 SemaphoreHandle_t g_powerLock = nullptr;
 
@@ -72,13 +74,89 @@ void powerOffLocked() {
   if (g_powerOffTimer) esp_timer_stop(g_powerOffTimer);
   if (g_powered) epd_poweroff();
   g_powered = false;
+  g_prePoweredUs = 0;
+}
+
+// When the armed power-off timer is due (esp_timer_get_time() time base).
+int64_t g_powerOffAtUs = 0;
+
+// (Re)arm the power-off timer; call with g_powerLock held. Stopped first:
+// esp_timer_start_once() refuses a timer that is still running.
+void armPowerOffLocked(uint64_t afterUs) {
+  esp_timer_stop(g_powerOffTimer);
+  esp_timer_start_once(g_powerOffTimer, afterUs);
+  g_powerOffAtUs = esp_timer_get_time() + static_cast<int64_t>(afterUs);
 }
 
 void powerOffTimerFired(void*) {
-  // A frame in progress holds the lock and re-arms the timer when it ends.
+  // A frame in progress holds the lock and re-arms the timer when it ends; the
+  // early power-up (prePowerTask) also re-arms it whenever it leaves the rails up.
   if (xSemaphoreTake(g_powerLock, 0) != pdTRUE) return;
   powerOffLocked();
   xSemaphoreGive(g_powerLock);
+}
+
+// Early power-up, adapted from glaucon1984/freeink-sdk (MIT), commits fb0bf8d
+// (rails brought up on a task of their own while the frame is prepared) and
+// d68d01e (expectFrame()). A host that knows a frame is coming (a tap or key
+// just landed, or a grayscale base was staged) wakes this task; it brings the
+// TPS65185 rails up through the same epd_poweron() path a frame uses, under
+// g_powerLock, so the frame finds them up instead of waiting the power-up
+// (measured there: about 38 ms; not measured on this tree). If no frame
+// follows within kPrePowerLimitUs the power-off timer drops them again.
+constexpr uint64_t kPrePowerLimitUs = 500 * 1000ULL;
+TaskHandle_t g_prePowerTask = nullptr;
+// Set by deepSleep(): nothing powers the panel early after it.
+bool g_asleep = false;
+// A hint is pending (expectFrame or a staged base). Written from any task.
+volatile bool g_frameExpected = false;
+// For the early-power log line: when the hint came, how long the task took to
+// start on it, and how long the power-up itself took.
+volatile int64_t g_prePowerAskedUs = 0;
+int64_t g_prePowerWaitUs = 0;
+int64_t g_prePowerTookUs = 0;
+
+void prePowerTask(void*) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    xSemaphoreTake(g_powerLock, portMAX_DELAY);
+    const bool wanted = g_frameExpected;
+    g_frameExpected = false;
+    if (wanted && !g_asleep) {
+      if (!g_powered) {
+        const int64_t beganUs = esp_timer_get_time();
+        g_prePowerWaitUs = beganUs - g_prePowerAskedUs;
+        epd_poweron();
+        g_prePowerTookUs = esp_timer_get_time() - beganUs;
+        g_powered = true;
+        if (metalioplus::panelPowerGood()) {
+          g_prePoweredUs = esp_timer_get_time();
+        } else {
+          // The frame powers up itself and reports the failure.
+          powerOffLocked();
+        }
+      }
+      // Rails up (now or held from the last frame): they drop kPrePowerLimitUs
+      // from now, or later if the last frame's hold runs longer, unless a frame
+      // takes over the timer. Re-armed here in every powered case, so a timer
+      // that fired while this task held the lock (and so skipped its power-off)
+      // cannot leave the rails up.
+      if (g_powered) {
+        const int64_t holdLeftUs = g_powerOffAtUs - esp_timer_get_time();
+        armPowerOffLocked(holdLeftUs > static_cast<int64_t>(kPrePowerLimitUs) ? static_cast<uint64_t>(holdLeftUs)
+                                                                               : kPrePowerLimitUs);
+      }
+    }
+    xSemaphoreGive(g_powerLock);
+  }
+}
+
+// Wake prePowerTask. Never blocks, takes no lock: safe from the touch task.
+void requestPrePower() {
+  if (!g_started || !g_prePowerTask) return;
+  g_prePowerAskedUs = esp_timer_get_time();
+  g_frameExpected = true;
+  xTaskNotifyGive(g_prePowerTask);
 }
 
 // One 1-bpp byte (MSB = leftmost pixel, set = white) as four 4-bpp bytes.
@@ -342,9 +420,19 @@ bool planGray16(const bool fast, const uint32_t changed, const uint32_t total, D
 void waitPass();
 
 bool drawFront(Draw how, const bool grayApprox = false, const EpdRect* window = nullptr) {
-  xSemaphoreTake(g_powerLock, portMAX_DELAY);
+  // Taken before the lock, so a wait for rails still coming up early
+  // (prePowerTask) counts as this frame's power-on time (as glaucon1984/freeink-sdk fb0bf8d, MIT).
   const int64_t startUs = esp_timer_get_time();
+  xSemaphoreTake(g_powerLock, portMAX_DELAY);
   esp_timer_stop(g_powerOffTimer);
+  g_asleep = false;
+  // The rails were brought up early for this frame (prePowerTask): how long ago.
+  const bool early = g_powered && g_prePoweredUs != 0;
+  const int64_t earlyUs = early ? esp_timer_get_time() - g_prePoweredUs : 0;
+  const int64_t prePowerWaitUs = g_prePowerWaitUs;
+  const int64_t prePowerTookUs = g_prePowerTookUs;
+  g_prePoweredUs = 0;
+  g_prePowerWaitUs = g_prePowerTookUs = 0;
   if (!g_powered) {
     epd_poweron();
     g_powered = true;
@@ -435,7 +523,7 @@ bool drawFront(Draw how, const bool grayApprox = false, const EpdRect* window = 
     if (err != EPD_DRAW_SUCCESS) g_resyncPending = true;
   }
   // The rails drop kPowerHoldUs after the last frame (see kPowerHoldUs).
-  esp_timer_start_once(g_powerOffTimer, kPowerHoldUs);
+  armPowerOffLocked(kPowerHoldUs);
   static const char* const kDrawNames[] = {"GC16 reinforced", "GC16 all", "GC16 clean", "tuned", "tuned clean",
                                            "tuned clean from front", "DU"};
   const int64_t endUs = esp_timer_get_time();
@@ -446,6 +534,12 @@ bool drawFront(Draw how, const bool grayApprox = false, const EpdRect* window = 
           static_cast<long long>((poweredUs - startUs) / 1000), static_cast<long long>((drawnUs - poweredUs) / 1000),
           waveName, epd_last_leading_skip(), epd_last_trailing_skip(),
           static_cast<unsigned>(err));
+  if (early) {
+    // power on above is then ~0, or what was left of the early power-up.
+    LOG_INF(TAG, "early power on: rails up %lld ms before the frame (power on %lld, started %lld after the hint)",
+            static_cast<long long>(earlyUs / 1000), static_cast<long long>(prePowerTookUs / 1000),
+            static_cast<long long>(prePowerWaitUs / 1000));
+  }
   if (window == nullptr) {
     // Panel-wide bookkeeping: only a full pass speaks for the whole glass.
     // A window pass drove just its rows, so it neither re-establishes a
@@ -605,6 +699,14 @@ void EpdiyDriver::begin(EpdBus& bus) {
   // from before the boot.
   epd_hl_set_all_white(&g_hl);
   if (!ensurePassTask()) LOG_ERR(TAG, "pass task unavailable; refreshes stay blocking");
+  // Created last, after measureVcomMv() (which calls epd_poweron() without
+  // g_powerLock). Sleeps through the rails' rise; without it expectFrame() is a no-op.
+  // Core 0 beside epdiy_pass (they serialize on g_powerLock anyway), leaving
+  // core 1 to the app that is drawing the frame meanwhile.
+  if (xTaskCreatePinnedToCore(prePowerTask, "epd_prepower", 4096, nullptr, 2, &g_prePowerTask, 0) != pdPASS) {
+    g_prePowerTask = nullptr;
+    LOG_ERR(TAG, "early power-up task unavailable; expectFrame() ignored");
+  }
   g_firstFrameAllPixels = true;
 }
 
@@ -634,9 +736,13 @@ void EpdiyDriver::deepSleep(EpdBus& bus) {
   if (g_started && g_glassMatchesFront && !g_deepInk) drawFront(Draw::Gc16All);
   if (!g_started) return;
   xSemaphoreTake(g_powerLock, portMAX_DELAY);
+  g_asleep = true;  // a late expectFrame() must not power the panel again
+  g_frameExpected = false;
   powerOffLocked();
   xSemaphoreGive(g_powerLock);
 }
+
+void EpdiyDriver::expectFrame() { requestPrePower(); }
 
 void EpdiyDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
   (void)bus;
@@ -734,6 +840,9 @@ void EpdiyDriver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMo
   g_baseMode = fallback;
   // Until displayGray() draws it, the glass no longer matches the front buffer.
   g_glassMatchesFront = false;
+  // The host now draws the gray planes; bring the rails up meanwhile
+  // (prePowerTask; glaucon1984/freeink-sdk fb0bf8d, MIT).
+  requestPrePower();
 }
 
 bool EpdiyDriver::setGray16Levels(EpdBus& bus, const uint8_t (*paths)[3]) {

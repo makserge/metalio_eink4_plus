@@ -11,6 +11,28 @@
 #include "esp_heap_caps.h"
 #include "sdmmc_cmd.h"
 
+// Use the firmware serial logger when available; IDF logs may use another console.
+#if __has_include(<Logging.h>)
+#include <Logging.h>
+#else
+#include "esp_log.h"
+#define LOG_INF ESP_LOGI
+#endif
+
+// PSRAM read cache. Adapted from gregbarbosa/freeink-sdk (MIT), branch speedink/v2.0,
+// commits 7ca3648 "PSRAM sector read cache" and f0fad7a "flag cached read failures".
+// Their write-behind buffer is deliberately NOT taken: writes here stay synchronous.
+// Changes vs. the reference: LRU instead of direct-mapped, multi-line read-ahead into an
+// internal DMA buffer, writes drop lines instead of patching them, full drop on errors and
+// on raw USB-MSC hand-over, and a mutex inside the device.
+//
+// Geometry: lines of kLineSectors (8 x 512 B = 4 KiB), aligned to 4 KiB on the card, so a
+// line fill is one CMD18 through the existing bounce buffer. A miss on the line right after
+// the previous fill (sequential stream), or a request spanning several lines, fetches up to
+// FREEINK_SDMMC_READAHEAD_KB of consecutive uncached lines in one command. Reference
+// measurement (X4 Pro, ~1.4 ms per card command): book open 8.6 s -> 6.5 s. Not measured on
+// this board.
+
 namespace freeink {
 
 bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
@@ -143,11 +165,15 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
     sdmmc_host_deinit();
     return false;
   }
+  std::lock_guard<std::mutex> lock(_ioMutex);
   _card = card;
+  cacheInitLocked();  // a fresh mount always starts with an empty cache
   return true;
 }
 
 void SdmmcBlockDevice::end() {
+  std::lock_guard<std::mutex> lock(_ioMutex);
+  cacheFreeLocked();  // card gone (sleep, USB hand-back remount): nothing cached survives
   if (_card) {
     free(_card);
     _card = nullptr;
@@ -164,12 +190,41 @@ void SdmmcBlockDevice::end() {
 // (PSRAM / arbitrary alignment), which makes sdmmc_read/write_sectors fail. Bounce
 // through a DMA-capable buffer. (heap_caps_aligned_alloc via MALLOC_CAP_DMA.)
 bool SdmmcBlockDevice::readSectors(Sector_t sector, uint8_t* dst, size_t ns) {
-  if (!_card || !_dmaBuffer || !dst || ns == 0) return false;
+  bool ok = false;
+  bool logNow = false;
+  CacheStats snap;
+  size_t lines = 0;
+  bool readError = false;
+  {
+    std::lock_guard<std::mutex> lock(_ioMutex);
+    if (!_card || !_dmaBuffer || !dst || ns == 0) return false;
+    if (_cacheLines == 0) return readUncachedLocked(sector, dst, ns);
+    ok = readCachedLocked(sector, dst, ns);
+    // Periodic stats: only while reads are happening, at most once per interval.
+    const uint32_t lookups = _stats.hits + _stats.misses;
+    const uint32_t now = millis();
+    if (FREEINK_SDMMC_CACHE_STATS_MS > 0 && lookups != _statsLastLookups &&
+        now - _statsLastMs >= static_cast<uint32_t>(FREEINK_SDMMC_CACHE_STATS_MS)) {
+      _statsLastMs = now;
+      _statsLastLookups = lookups;
+      snap = _stats;
+      lines = _cacheLines;
+      readError = _readError;
+      logNow = true;
+    }
+  }
+  if (logNow) logStats(snap, lines, readError);  // outside the lock: logging may block on the UART
+  return ok;
+}
+
+bool SdmmcBlockDevice::readUncachedLocked(Sector_t sector, uint8_t* dst, size_t ns) {
   while (ns > 0) {
     const size_t count = ns > kMaxTransferSectors ? kMaxTransferSectors : ns;
     const size_t bytes = count * kSectorSize;
     if (sdmmc_read_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count) != ESP_OK) {
       _readError = true;
+      _stats.readErrors++;
+      dropCacheLocked();  // the card misbehaved: trust nothing cached from it either
       return false;
     }
     memcpy(dst, _dmaBuffer, bytes);
@@ -180,13 +235,205 @@ bool SdmmcBlockDevice::readSectors(Sector_t sector, uint8_t* dst, size_t ns) {
   return true;
 }
 
+bool SdmmcBlockDevice::readCachedLocked(Sector_t sector, uint8_t* dst, size_t ns) {
+  const Sector_t total = sectorCount();
+  while (ns > 0) {
+    const uint32_t lineNo = static_cast<uint32_t>(sector / kLineSectors);
+    const size_t offset = static_cast<size_t>(sector % kLineSectors);
+    const size_t count = (kLineSectors - offset) < ns ? (kLineSectors - offset) : ns;
+    int slot = findLineLocked(lineNo);
+    if (slot < 0) {
+      const Sector_t first = static_cast<Sector_t>(lineNo) * kLineSectors;
+      if (first + kLineSectors > total) {
+        // Partial last line of the card: never cached, read the rest directly.
+        return readUncachedLocked(sector, dst, ns);
+      }
+      const size_t wantLines = (offset + ns + kLineSectors - 1) / kLineSectors;
+      slot = fillLinesLocked(lineNo, wantLines, total);
+      if (slot < 0) return false;  // _readError set, cache dropped
+      _stats.misses++;
+    } else {
+      _stats.hits++;
+      _cacheStamps[slot] = ++_lruClock;
+    }
+    memcpy(dst, _cache + static_cast<size_t>(slot) * kLineBytes + offset * kSectorSize, count * kSectorSize);
+    sector += count;
+    dst += count * kSectorSize;
+    ns -= count;
+  }
+  return true;
+}
+
+// Fetch lineNo and, for sequential access, the following uncached lines in one command.
+// Returns the slot holding lineNo, or -1 on a card error (sticky flag set, cache dropped).
+int SdmmcBlockDevice::fillLinesLocked(uint32_t lineNo, size_t wantLines, Sector_t total) {
+  size_t target = wantLines;
+  if (_lastFillEnd != kEmptyTag && lineNo == _lastFillEnd + 1) target = _raLines;  // sequential stream
+  if (target > _raLines) target = _raLines;
+  size_t n = 1;
+  while (n < target && (static_cast<Sector_t>(lineNo + n) + 1) * kLineSectors <= total &&
+         findLineLocked(lineNo + static_cast<uint32_t>(n)) < 0) {
+    n++;
+  }
+  uint8_t* buf = n > 1 ? _raBuffer : _dmaBuffer;
+  const Sector_t first = static_cast<Sector_t>(lineNo) * kLineSectors;
+  _stats.cardReads++;
+  if (sdmmc_read_sectors(static_cast<sdmmc_card_t*>(_card), buf, first, n * kLineSectors) != ESP_OK) {
+    // Reference f0fad7a: a failed cache fill must set the sticky flag too, so
+    // SDCardManager::begin() can report CardCommunicationFailure.
+    _readError = true;
+    _stats.readErrors++;
+    dropCacheLocked();
+    return -1;
+  }
+  int result = -1;
+  for (size_t i = 0; i < n; i++) {
+    const size_t v = victimLocked();  // never one of the lines just filled (fresh stamps)
+    _cacheTags[v] = lineNo + static_cast<uint32_t>(i);
+    _cacheStamps[v] = ++_lruClock;
+    memcpy(_cache + v * kLineBytes, buf + i * kLineBytes, kLineBytes);
+    if (i == 0) result = static_cast<int>(v);
+  }
+  _stats.aheadLines += static_cast<uint32_t>(n - 1);
+  _lastFillEnd = lineNo + static_cast<uint32_t>(n - 1);
+  return result;
+}
+
+int SdmmcBlockDevice::findLineLocked(uint32_t lineNo) const {
+  for (size_t i = 0; i < _cacheLines; i++) {
+    if (_cacheTags[i] == lineNo) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+size_t SdmmcBlockDevice::victimLocked() const {
+  size_t best = 0;
+  for (size_t i = 0; i < _cacheLines; i++) {
+    if (_cacheTags[i] == kEmptyTag) return i;
+    // Wrap-safe "older than": compare ages relative to the clock.
+    if (_lruClock - _cacheStamps[i] > _lruClock - _cacheStamps[best]) best = i;
+  }
+  return best;
+}
+
+void SdmmcBlockDevice::invalidateRangeLocked(Sector_t sector, size_t ns) {
+  if (_cacheLines == 0 || ns == 0) return;
+  const uint32_t firstLine = static_cast<uint32_t>(sector / kLineSectors);
+  const uint32_t lastLine = static_cast<uint32_t>((sector + ns - 1) / kLineSectors);
+  for (size_t i = 0; i < _cacheLines; i++) {
+    if (_cacheTags[i] != kEmptyTag && _cacheTags[i] >= firstLine && _cacheTags[i] <= lastLine) {
+      _cacheTags[i] = kEmptyTag;
+      _stats.invalidated++;
+    }
+  }
+  if (_lastFillEnd != kEmptyTag && _lastFillEnd >= firstLine && _lastFillEnd <= lastLine) _lastFillEnd = kEmptyTag;
+}
+
+void SdmmcBlockDevice::dropCacheLocked() {
+  for (size_t i = 0; i < _cacheLines; i++) _cacheTags[i] = kEmptyTag;
+  _lastFillEnd = kEmptyTag;
+  if (_cacheLines) _stats.drops++;
+}
+
+void SdmmcBlockDevice::dropCache() {
+  std::lock_guard<std::mutex> lock(_ioMutex);
+  dropCacheLocked();
+}
+
+void SdmmcBlockDevice::invalidateRange(Sector_t sector, size_t ns) {
+  std::lock_guard<std::mutex> lock(_ioMutex);
+  invalidateRangeLocked(sector, ns);
+}
+
+void SdmmcBlockDevice::cacheInitLocked() {
+  cacheFreeLocked();
+  _stats = CacheStats();
+  _statsLastMs = millis();
+  _statsLastLookups = 0;
+  const size_t lines = static_cast<size_t>(FREEINK_SDMMC_CACHE_KB) * 1024 / kLineBytes;
+  if (lines < 2) return;  // configured off
+  _cache = static_cast<uint8_t*>(heap_caps_malloc(lines * kLineBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  _cacheTags = static_cast<uint32_t*>(malloc(lines * sizeof(uint32_t)));
+  _cacheStamps = static_cast<uint32_t*>(malloc(lines * sizeof(uint32_t)));
+  if (!_cache || !_cacheTags || !_cacheStamps) {
+    cacheFreeLocked();  // degrade: every read goes to the card as before
+    LOG_INF("SD", "SDMMC read cache off (no PSRAM for %u KiB)", static_cast<unsigned>(FREEINK_SDMMC_CACHE_KB));
+    return;
+  }
+  for (size_t i = 0; i < lines; i++) {
+    _cacheTags[i] = kEmptyTag;
+    _cacheStamps[i] = 0;
+  }
+  _cacheLines = lines;
+  // Read-ahead needs a bigger DMA-capable bounce buffer in internal RAM; without it the
+  // cache still works one 4 KiB line per command.
+  size_t raLines = static_cast<size_t>(FREEINK_SDMMC_READAHEAD_KB) * 1024 / kLineBytes;
+  if (raLines > lines / 2) raLines = lines / 2;
+  if (raLines > 1) {
+    _raBuffer = static_cast<uint8_t*>(heap_caps_malloc(raLines * kLineBytes, MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+    _raLines = _raBuffer ? raLines : 1;
+  }
+  LOG_INF("SD", "SDMMC read cache %u KiB PSRAM (%u x 4 KiB lines, LRU), read-ahead %u KiB",
+          static_cast<unsigned>(lines * kLineBytes / 1024), static_cast<unsigned>(lines),
+          static_cast<unsigned>(_raLines > 1 ? _raLines * kLineBytes / 1024 : 0));
+}
+
+void SdmmcBlockDevice::cacheFreeLocked() {
+  if (_cache) heap_caps_free(_cache);
+  if (_cacheTags) free(_cacheTags);
+  if (_cacheStamps) free(_cacheStamps);
+  if (_raBuffer) heap_caps_free(_raBuffer);
+  _cache = nullptr;
+  _cacheTags = nullptr;
+  _cacheStamps = nullptr;
+  _raBuffer = nullptr;
+  _cacheLines = 0;
+  _raLines = 1;
+  _lastFillEnd = kEmptyTag;
+  _lruClock = 0;
+}
+
+void SdmmcBlockDevice::logCacheStats() {
+  CacheStats snap;
+  size_t lines;
+  bool readError;
+  {
+    std::lock_guard<std::mutex> lock(_ioMutex);
+    snap = _stats;
+    lines = _cacheLines;
+    readError = _readError;
+    _statsLastMs = millis();
+    _statsLastLookups = _stats.hits + _stats.misses;
+  }
+  logStats(snap, lines, readError);
+}
+
+void SdmmcBlockDevice::logStats(const CacheStats& s, size_t lines, bool readError) const {
+  const uint32_t lookups = s.hits + s.misses;
+  const unsigned pct = lookups ? static_cast<unsigned>((static_cast<uint64_t>(s.hits) * 100) / lookups) : 0;
+  LOG_INF("SD",
+          "SDMMC cache %u KiB: hits=%lu misses=%lu (%u%% hit) ahead_lines=%lu card_reads=%lu inval=%lu drops=%lu "
+          "read_errors=%lu sticky_err=%d",
+          static_cast<unsigned>(lines * kLineBytes / 1024), static_cast<unsigned long>(s.hits),
+          static_cast<unsigned long>(s.misses), pct, static_cast<unsigned long>(s.aheadLines),
+          static_cast<unsigned long>(s.cardReads), static_cast<unsigned long>(s.invalidated),
+          static_cast<unsigned long>(s.drops), static_cast<unsigned long>(s.readErrors), readError ? 1 : 0);
+}
+
 bool SdmmcBlockDevice::writeSectors(Sector_t sector, const uint8_t* src, size_t ns) {
+  std::lock_guard<std::mutex> lock(_ioMutex);
   if (!_card || !_dmaBuffer || !src || ns == 0) return false;
+  // Write-through, invalidate first: if the write fails halfway the card may hold either
+  // version, and no cached line can claim to know which.
+  invalidateRangeLocked(sector, ns);
   while (ns > 0) {
     const size_t count = ns > kMaxTransferSectors ? kMaxTransferSectors : ns;
     const size_t bytes = count * kSectorSize;
     memcpy(_dmaBuffer, src, bytes);
-    if (sdmmc_write_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count) != ESP_OK) return false;
+    if (sdmmc_write_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count) != ESP_OK) {
+      dropCacheLocked();  // card in an unknown state (removed / bus error)
+      return false;
+    }
     sector += count;
     src += bytes;
     ns -= count;

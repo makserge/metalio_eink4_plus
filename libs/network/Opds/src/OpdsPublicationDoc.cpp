@@ -169,6 +169,17 @@ struct PubDoc2Ctx {
   } link;
   int bestRank = -1;
 
+  // Accumulator for the current `images` object; judged at its end. Only the
+  // winning href is kept (largest decodable; no size counts as full size).
+  struct {
+    std::string href;
+    bool hasType = false;
+    bool typeDecodable = false;
+    int32_t width = -1;
+    int32_t height = -1;
+  } image;
+  int32_t coverKey = -1;
+
   // Preferred title language (primary subtag, lowercase) and per-title lock, so
   // a localized title object resolves to the UI language, not the first entry.
   char preferredLang[12] = {0};
@@ -267,8 +278,12 @@ void pubOnString(void* ud, const char* v, size_t len) {
       if (c.out->author.empty()) set(c.out->author, OpdsLimits::MAX_AUTHOR_CHARS);
       break;
     case PubScope::IMAGE:
-      // First image entry is the cover; keep its href.
-      if (strcmp(c.key, "href") == 0 && c.out->coverHref.empty()) set(c.out->coverHref, OpdsLimits::MAX_HREF_CHARS);
+      if (strcmp(c.key, "href") == 0) {
+        set(c.image.href, OpdsLimits::MAX_HREF_CHARS);
+      } else if (strcmp(c.key, "type") == 0) {
+        c.image.hasType = true;
+        c.image.typeDecodable = opdsImageDecodable(v, nullptr);
+      }
       break;
     case PubScope::LINK:
       if (strcmp(c.key, "href") == 0)
@@ -315,6 +330,12 @@ void pubOnNumber(void* ud, const char* v, size_t) {
     case PubScope::PRICE:
       if (strcmp(c.key, "value") == 0) c.link.priceValue.assign(v, strnlen(v, 16));
       break;
+    case PubScope::IMAGE:
+      if (strcmp(c.key, "width") == 0)
+        c.image.width = toInt(v);
+      else if (strcmp(c.key, "height") == 0)
+        c.image.height = toInt(v);
+      break;
     default:
       break;
   }
@@ -331,6 +352,7 @@ void pubOnObjStart(void* ud) {
     next = pubChildScope(c, c.cur(), true);
   }
   if (next == PubScope::LINK) c.link = {};
+  if (next == PubScope::IMAGE) c.image = {};
   if (next == PubScope::META_TITLE) c.titleLocked = false;
   c.stack[c.depth++] = next;
   c.key[0] = '\0';
@@ -370,10 +392,28 @@ void pubApplyLink(PubDoc2Ctx& c) {
   }
 }
 
+// One `images` object closed: same cover rule as the feed parser (Opds2Parser
+// commitPubImage): drop undecodable images, keep the largest; an image without
+// dimensions counts as full size; the earlier image wins ties.
+void pubCommitImage(PubDoc2Ctx& c) {
+  if (c.image.href.empty()) return;
+  const bool decodable =
+      c.image.hasType ? c.image.typeDecodable : opdsImageDecodable(nullptr, c.image.href.c_str());
+  if (!decodable) return;
+  int32_t width = c.image.width > 0 ? c.image.width : -1;
+  if (width < 0 && c.image.height > 0) width = static_cast<int32_t>(static_cast<int64_t>(c.image.height) * 2 / 3);
+  const int32_t key = width > 0 ? width : INT32_MAX;
+  if (key > c.coverKey) {
+    c.out->coverHref = c.image.href;
+    c.coverKey = key;
+  }
+}
+
 void pubOnObjEnd(void* ud) {
   auto& c = *static_cast<PubDoc2Ctx*>(ud);
   if (c.depth == 0) return;
   if (c.stack[c.depth - 1] == PubScope::LINK) pubApplyLink(c);
+  if (c.stack[c.depth - 1] == PubScope::IMAGE) pubCommitImage(c);
   --c.depth;
   c.key[0] = '\0';
 }

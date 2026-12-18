@@ -36,6 +36,9 @@ class EpdiyDriver : public PanelDriver {
 
   void begin(EpdBus& bus) override;
   void deepSleep(EpdBus& bus) override;
+  // Starts the TPS65185 power-up on a task of its own; the rails drop again
+  // after about 500 ms without a frame. Safe from any task, never blocks.
+  void expectFrame() override;
   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
   // Deferred split: the frame is expanded into EPDiy's own front buffer inline
   // and the waveform pass runs on a pinned worker task, so the caller stays
