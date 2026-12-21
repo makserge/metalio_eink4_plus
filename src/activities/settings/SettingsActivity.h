@@ -19,6 +19,7 @@ enum class SettingAction {
   RemapFrontButtons,
   CustomiseStatusBar,
   ClockSettings,
+  FrontlightPanel,
   KOReaderSync,
   OPDSBrowser,
   Network,

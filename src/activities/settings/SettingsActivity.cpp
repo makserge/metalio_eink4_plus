@@ -18,7 +18,10 @@
 #include "BleSettingsActivity.h"
 #include "ButtonRemapActivity.h"
 #include "ClearCacheActivity.h"
+#include <HalFrontlight.h>
+
 #include "ClockSettingsActivity.h"
+#include "activities/util/FrontlightPanelActivity.h"
 #include "CrossPointSettings.h"
 #include "FontDownloadActivity.h"
 #include "HomeButtonSettingsActivity.h"
@@ -189,6 +192,11 @@ void SettingsActivity::rebuildSettings() {
     addAction(SettingsSection::Display, StrId::STR_EEGO_A4_CALIBRATE_DISPLAY, SettingAction::CalibrateDisplay);
   }
 #endif
+
+  // Brightness / warmth sliders, as in the original firmware's Settings -> Frontlight.
+  if (Frontlight.present()) {
+    addAction(SettingsSection::Display, StrId::STR_FRONTLIGHT, SettingAction::FrontlightPanel);
+  }
 
   // Clock configuration only exists where the RTC probe found hardware.
   if (halClock.isAvailable()) {
@@ -411,6 +419,9 @@ void SettingsActivity::toggleSelectedSetting() {
         break;
       case SettingAction::CustomiseStatusBar:
         startActivityForResult(std::make_unique<StatusBarSettingsActivity>(renderer, mappedInput), resultHandler);
+        break;
+      case SettingAction::FrontlightPanel:
+        startActivityForResult(std::make_unique<FrontlightPanelActivity>(renderer, mappedInput), resultHandler);
         break;
       case SettingAction::ClockSettings:
         if (auto activity = makeUniqueNoThrow<ClockSettingsActivity>(renderer, mappedInput)) {

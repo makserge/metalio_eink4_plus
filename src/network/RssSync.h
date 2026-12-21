@@ -71,7 +71,7 @@ struct Options {
   uint16_t maxNewItemsPerFeed = 40;
   uint16_t maxPagesPerFeed = 10;
   // Fetch the linked page also for feeds without fullPages when the feed's own text is this short.
-  uint32_t pageWhenBodyBelow = 0;    // 0 = only for fullPages feeds
+  uint32_t pageWhenBodyBelow = 1500; // fetch the linked page when the feed text is shorter than this (0 = only fullPages feeds)
   // Article pictures: fetched after the feed and its pages, on the same kept-alive client, converted and
   // stored by CoverCache (namespace IMAGE_DIR, THUMB_W x THUMB_H). They use what is left of perFeedTimeMs.
   bool images = true;

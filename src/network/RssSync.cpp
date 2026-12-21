@@ -379,7 +379,9 @@ FeedResult syncFeed(FeedContext& c) {
     a.bodyBytes = static_cast<uint32_t>(readable.size());
     const bool wantPage = !a.link.empty() &&
                           (c.job.fullPages || (c.opt.pageWhenBodyBelow && textBytes < c.opt.pageWhenBodyBelow));
-    if (wantPage && pageWanted.size() < c.opt.maxPagesPerFeed) pageWanted.push_back(h);
+    // Feeds that only have a short text get at most a few pages per sync (a full-pages feed gets maxPagesPerFeed).
+    const size_t pageLimit = c.job.fullPages ? c.opt.maxPagesPerFeed : std::min<size_t>(c.opt.maxPagesPerFeed, 4);
+    if (wantPage && pageWanted.size() < pageLimit) pageWanted.push_back(h);
     if (c.images && !a.image.empty() && imageWanted.size() < c.opt.maxImagesPerFeed) imageWanted.push_back(h);
     index.insert(std::move(a));
     r.newItems++;

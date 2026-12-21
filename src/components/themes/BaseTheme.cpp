@@ -8,6 +8,7 @@
 #include <HalPowerManager.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <WiFi.h>
 
 #include <algorithm>
 #include <cmath>
@@ -356,6 +357,15 @@ void BaseTheme::applyHeaderStatus(const GfxRenderer& renderer, freeink::ui::Head
   props.titleOffsetY = static_cast<int16_t>(contentStrip / 2 + (BoardConfig::ACTIVE.headerOffsetY - shift) / 2);
   status.stripHeight = strip;
   status.clockCentered = false;
+
+  // Wi-Fi signal glyph while the station is associated (hidden otherwise).
+  if (WiFi.status() == WL_CONNECTED) {
+    const int rssi = WiFi.RSSI();
+    // RSSI 0 means "unknown" while the link changes state: show one bar rather than a full signal.
+    status.wifiBars = static_cast<int8_t>(rssi >= 0 ? 1 : rssi >= -60 ? 4 : rssi >= -70 ? 3 : rssi >= -80 ? 2 : 1);
+  } else {
+    status.wifiBars = -1;
+  }
 
   // The user's setting alone controls the clock; themes cannot hide or center it.
   static char clockText[10];

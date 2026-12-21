@@ -95,7 +95,7 @@ class MappedInputManager {
   bool wasLongPressed(Button button, unsigned long thresholdMs) const;
   bool consumeSuppressedRelease() const;
   bool isPressed(Button button) const;
-  bool hasTouch() const;
+  bool hasTouch() const { return gpio.hasTouch(); }
   // Ownership changed: queued touches must not activate the incoming screen.
   void discardBufferedTouch() const;
   bool wasScreenTapped(int& x, int& y) const;
