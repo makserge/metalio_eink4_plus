@@ -139,7 +139,7 @@ void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) 
     }
   }
   // Wi-Fi glyph: 4 ascending bars of 3 px with 2 px gaps, as tall as the strip allows.
-  const int16_t wifiW = status.wifiBars >= 0 ? static_cast<int16_t>(4 * 3 + 3 * 2) : 0;
+  const int16_t wifiW = status.wifiBars >= 0 ? static_cast<int16_t>(4 * 2 + 3 * 2) : 0;
   const int16_t wifiReserve = wifiW > 0 ? static_cast<int16_t>(wifiW + 8) : 0;
   int16_t clockWidth = 0;
   if (status.clockText) {
@@ -288,14 +288,14 @@ void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) 
                                                 : static_cast<int16_t>(rect.right() - statusInset - batteryReserve);
     const int16_t wifiX = status.batteryLeft ? static_cast<int16_t>(batteryX + batteryReserve + 8)
                                              : static_cast<int16_t>(batteryX - 8 - wifiW);
-    const int16_t maxH = static_cast<int16_t>(std::min<int>(14, statusStripH - 6));
+    const int16_t maxH = static_cast<int16_t>(std::min<int>(10, statusStripH - 6));
     const int16_t baseY = static_cast<int16_t>(rect.y + (statusStripH + maxH) / 2);
     for (int i = 0; i < 4; ++i) {
       const int16_t h = static_cast<int16_t>(maxH * (i + 1) / 4);
       const bool lit = i < status.wifiBars;
-      // A lit bar is solid; an unlit one is a 2 px stub so the glyph shape stays readable.
-      const int16_t barH = lit ? h : 2;
-      frame.target().fill(Rect{static_cast<int16_t>(wifiX + i * 5), static_cast<int16_t>(baseY - barH), 3, barH},
+      // A lit bar is solid; an unlit one is a 1 px stub so the glyph shape stays readable.
+      const int16_t barH = lit ? h : 1;
+      frame.target().fill(Rect{static_cast<int16_t>(wifiX + i * 4), static_cast<int16_t>(baseY - barH), 2, barH},
                           Paint::solid(Color::Black));
     }
   }
