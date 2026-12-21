@@ -13,7 +13,7 @@ At the top is the tile for your recent books. Under it is the menu:
 | Browse Files | The SD card file browser |
 | Library | The library list of your books |
 | OPDS Browser | Your OPDS book servers. Shown only when at least one server is saved and the plugin system is off. |
-| Web browser | The web browser (Direct, Lite or Stream; starts on Google by default) |
+| Web browser | The web browser (Direct, Lite or Stream; starts on a local start page by default) |
 | News | RSS/Atom feeds and an optional FreshRSS/Miniflux server |
 | File Transfer | Upload and manage files over Wi-Fi or USB |
 | Settings | All settings |
@@ -47,8 +47,9 @@ The browser has three ways to load a page. It is not a full desktop browser. Pic
 
 ### Start and open a page
 1. On Home choose **Web browser**. The reader joins Wi-Fi if needed ("Checking Wi-Fi...").
-2. The start page is Google by default. Change it in Settings > Network > Web start page (an address, `last`,
-   or empty for Google).
+2. The start page is a local file `/start.html` on the SD card. The reader creates it on first use (a search box
+   and a few links); you may edit it. Change the start page in Settings > Network > Web start page: empty = that
+   file, the word `last` = the last visited page, or any address.
 3. To go elsewhere, open **Go to address**, type an address and confirm.
    "example.com" becomes "https://example.com". Addresses starting with "http" are used as typed.
    An address starting with `sd:` opens a file on the SD card, for example `sd:/web/page.html`
@@ -71,6 +72,11 @@ them, as in Direct mode. If the proxy is down, see "Proxies" below.
 The proxy renders the page in headless Chromium and sends 684x1216 frames. Your taps, swipes and typed text
 go back to the page. Stream also shows the Home Assistant dashboard. Stream needs a paired proxy.
 
+How it works: the proxy sends the page as a 684x1216 PNG (first a fast 1-bit frame, then a 16-level frame when
+the page is still). Tap = click. The Next and Previous keys and a swipe scroll the page (about 80 percent of the
+screen). Hold the screen (or press Confirm) to open the keyboard and type text into the page; Confirm held for 0.8 s forces a full refresh. Back leaves Stream. The proxy renders with a zoom (add-on option
+`stream_zoom`, default 2.0), so the page is laid out at 342 CSS px and the text is large.
+
 ### The menu
 Menu rows come first, then forms. The rows include:
 | Row | What it does |
@@ -83,6 +89,9 @@ Menu rows come first, then forms. The rows include:
 | Add to read later | Adds this page. |
 | Links | Opens the proxy screen (see "Proxies"). Menu path: Web browser > Links > Proxy. |
 | Reload | Fetches this page again from the network, skipping the cache. Does nothing on a form result (POST). |
+
+Tap a link in the text viewer to open it. Hold the screen to open the Links menu (Go to address, Bookmarks,
+History, Read later, Proxy, Reload).
 
 Hold a link to add it to Read later. Pictures in Direct mode are shown full screen; tap or Back closes them.
 
@@ -98,8 +107,12 @@ The reader finds proxies by itself with mDNS (service `_einkproxy._tcp`, TXT `ty
 
 Home network mode is the default. In it a proxy needs no token for pages, images and Stream, and pairing is one
 tap. An optional token mode (`require_token` in the proxy) needs a token that you type yourself. The Home
-Assistant dashboard always needs a token that you type yourself. The reader never shows a token. If a proxy is
-not reachable, the reader can load pages itself in Direct mode.
+Assistant dashboard needs the proxy `access_token` only when one is set; with no token set (add-on 0.2.3) the dashboard is open to the whole home network. The reader never shows a token. If a proxy is
+not reachable, the reader can load pages itself in Direct mode. The check for the proxy tries twice, and
+"Tap to retry" clears the remembered proxy failure so the next try really asks the proxy.
+
+The pairing is saved in `/.crosspoint/web-proxy.txt`: line 1 host:port, line 2 the token (empty in home network
+mode), lines 3 and 4 the name and type.
 
 ### Forms
 A form lists its fields. Choose a field to type into it, or to pick a value. Choose the submit row (marked
@@ -310,7 +323,7 @@ reader sleeps most of the time, so the apps often find it offline. Open the Web 
 - Test status: the integration has unit tests against a mock server only. It was **never run inside Home
   Assistant**. Nothing here was retested on the current firmware.
 
-### E-Ink Browser Proxy (Home Assistant add-on, version 0.2.0)
+### E-Ink Browser Proxy (Home Assistant add-on, version 0.2.2)
 Folder: `companions/ha-eink-proxy/addon`. It serves Lite and Stream mode and the Home Assistant dashboard. It
 installs as a local add-on:
 1. Copy the folder to the Samba share `addons` (or `/addons`) of Home Assistant.
@@ -318,9 +331,12 @@ installs as a local add-on:
    first build takes about 3 minutes on aarch64.
 3. Start it. It uses host network, which mDNS needs. Only one proxy may advertise the same mDNS name.
 
-Options: `require_token`, `access_token`, `ha_url` (use the address that works from the add-on, for example
-`http://192.168.x.y`; default `http://homeassistant.local:8123`), `ha_long_lived_token` (only for the
-dashboard) and `ha_dashboard_path`. In home network mode no token is needed for pages and Stream. See section
+Options: `require_token` (off by default), `stream_zoom` (1.0 to 3.0, default 2.0), `access_token`, `ha_url`
+(default in the add-on config `http://127.0.0.1`; or an address that works from the add-on, for example
+`http://192.168.x.y`), `ha_trusted_login` (default on), `ha_long_lived_token` (only for the dashboard) and
+`ha_dashboard_path`. Dashboard login without a token uses the Home Assistant auth provider `trusted_networks`
+on loopback (127.0.0.1, ::1), pinned to the owner user. The add-on side is in the code (0.2.3); the Home Assistant
+`trusted_networks` setup itself was not verified here. With no `access_token` set, the dashboard is open to the home network. In home network mode no token is needed for pages and Stream. See section
 2 for pairing.
 
 ### Android app proxy (companions/android-eink-proxy)
@@ -333,15 +349,16 @@ in the add-on.
 Header `X-Token` when a token is required. `GET /info` (name, type, version, ha_ready, auth, dashboard_auth,
 modes, w, h; never returns the token), `GET /lite?url=&w=660`, `GET /img?u=&w=`, `POST /stream/open`
 `{url,w,h}`, `GET /stream/frame?session=&since=&mode=fast|settle` (304 if unchanged; fast = 1-bit PNG, settle
-= 16-level), `POST /input` `{session,type:tap|scroll|text|key,...}`, `GET /ha-dashboard` (token always
-required). Private, loopback and link-local addresses are blocked (SSRF guard).
+= 16-level), `POST /input` `{session,type:tap|scroll|text|key,...}`, `GET /ha-dashboard` (token required
+only when `access_token` is set). Private, loopback and link-local addresses are blocked (SSRF guard).
 
 ## 8b. Other changes in this fork
-- **Wi-Fi signal bars** are shown in the header (4 small bars left of the battery).
+- **Wi-Fi signal bars** are shown in the header (4 small bars, 2 px wide and up to 10 px high, next to the battery).
 - **Web start page**: Settings > Network > Web start page. Type an address, the word `last` (last visited
-  page), or leave it empty for Google.
+  page), or leave it empty for the local file `/start.html`.
 - **Frontlight**: Settings > Display > Frontlight opens the light panel (brightness and warmth), like the
-  original Metalio firmware.
+  original Metalio firmware. You can also tap the status bar (top strip) on Home, File browser, Settings,
+  Network mode, the Web browser lists, News, Proxy, Bookmarks and OPDS lists (not in the text viewer).
 - **News full articles**: when a feed gives only a short text, News fetches the full article page (at most 4
   pages per feed per sync; the per-feed "full pages" option fetches more).
 - **Upstream**: CrossPoint `develop` was merged (9 commits).
@@ -375,7 +392,7 @@ required). Private, loopback and link-local addresses are blocked (SSRF guard).
 - /.crosspoint/web-proxy.txt: up to 5 lines: host:port, token (empty in home network mode), paired name,
   paired type, optional `direct`.
 - /.crosspoint/web-start.txt: the Web start page: an address, the word `last` (last visited page), or no file
-  (Google).
+  (the local /start.html on the SD card).
 - /.crosspoint/lite-page.tmp and stream-frame.png: temporary files.
 - web-proxy.txt and web-cookies.txt are protected: the file-transfer web server and WebDAV do not give them out.
 

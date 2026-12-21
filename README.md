@@ -72,9 +72,9 @@ This fork adds a web browser, a news reader and many speed and Wi-Fi changes for
 
 ### What the fork adds
 
-- **Web browser** as its own Home entry, with three ways to load a page: Direct (the reader fetches the page and shows readable text with links underlined inline), Lite (a paired proxy cleans the page and converts images to 16 levels) and Stream (a proxy renders the page in headless Chromium and sends 684x1216 frames; taps, swipes and typed text go back; supports the Home Assistant dashboard). The start page is Google by default and can be changed in Settings. Bookmarks, history, read later, forms, cookies and a back-button cache are included.
-- **Proxy pairing**: the reader finds proxies by itself with mDNS (`_einkproxy._tcp`). Home network mode needs no token for pages and Stream. Menu: Web browser > Links > Proxy.
-- **Also**: Wi-Fi signal bars in the header; Settings > Display > Frontlight opens the light panel (brightness and warmth); News fetches the full article page when a feed gives only a short text (at most 4 pages per feed per sync); CrossPoint `develop` merged (9 commits).
+- **Web browser** as its own Home entry, with three ways to load a page: Direct (the reader fetches the page and shows readable text with links underlined inline), Lite (a paired proxy cleans the page and converts images to 16 levels) and Stream (a proxy renders the page in headless Chromium and sends 684x1216 frames; taps, swipes and typed text go back; supports the Home Assistant dashboard). The start page is a local file `/start.html` on the SD card (search box and links, created on first use); change it in Settings > Network > Web start page (an address, `last`, or empty for the local file). In the text viewer a tap opens a link and holding the screen opens the Links menu. Bookmarks, history, read later, forms, cookies and a back-button cache are included.
+- **Proxy pairing**: the reader finds proxies by itself with mDNS (`_einkproxy._tcp`). Home network mode needs no token for pages and Stream, and pairing is one tap. Menu: Web browser > Links > Proxy (rows Stream: Home Assistant and Stream: open address). Stream pages are rendered with a zoom, so text is large.
+- **Also**: Wi-Fi signal bars in the header; Settings > Display > Frontlight opens the light panel (brightness and warmth), and so does a tap on the status bar (top strip) on Home, File browser, Settings, the Web browser lists, News, Proxy, Bookmarks and OPDS lists; News fetches the full article page when a feed gives only a short text (at most 4 pages per feed per sync); CrossPoint `develop` merged (9 commits).
 - **News**: RSS/Atom feeds and the Fever API (FreshRSS, Miniflux), offline articles, thumbnails and a retry pass for failed downloads.
 - **OPDS 2.0 first**, with cover thumbnails and refresh.
 - **Languages**: keyboard language key (EN/RU/DE); UI languages EN/RU/DE built in; hyphenation en/de/ru in this build env.
@@ -88,7 +88,7 @@ This fork adds a web browser, a news reader and many speed and Wi-Fi changes for
 
 - `../companion-android`: Android "Send to reader" app.
 - `../companion-ha`: Home Assistant custom component `inkbrowser_reader`.
-- `../companions/ha-eink-proxy`: Home Assistant add-on "E-Ink Browser Proxy" (0.2.0) for Lite and Stream mode.
+- `../companions/ha-eink-proxy`: Home Assistant add-on "E-Ink Browser Proxy" (0.2.2) for Lite and Stream mode.
 - `../companions/android-eink-proxy`: Android app with the same proxy API (port 8099).
 
 Tested on 2026-12-18:
@@ -390,7 +390,7 @@ This fork adds a web browser, News (RSS/Atom and Fever), a reader API, an option
 - [CrossInk](https://github.com/uxjulia/CrossInk), [OrbitInk](https://github.com/Springwip/OrbitInk), [metalio-crosspoint-public](https://github.com/bartiprime/metalio-crosspoint-public).
 - [Book32 / InkDeck](https://github.com/rolohaun/Book32) is AGPL-3.0: it was read for ideas only and no code from it is in this tree.
 
-**Services used by default:** [Google](https://www.google.com) as the default browser start page, [Hacker News](https://news.ycombinator.com) as a test RSS feed, [BBC News](https://feeds.bbci.co.uk/news/rss.xml) and [Habr](https://habr.com) as test RSS feeds, and [Project Gutenberg](https://www.gutenberg.org) as an example OPDS catalog.
+**Services used by default:** [Google](https://www.google.com) as the search form and a link on the default start page, [Hacker News](https://news.ycombinator.com) as a test RSS feed, [BBC News](https://feeds.bbci.co.uk/news/rss.xml) and [Habr](https://habr.com) as test RSS feeds, and [Project Gutenberg](https://www.gutenberg.org) as an example OPDS catalog.
 
 Licences stay with their authors; see `LICENSE` and `licenses/`.
 
