@@ -714,7 +714,11 @@ void StreamBrowserActivity::loop() {
       requestFullRefresh();
     } else {
       char buf[48];
-      snprintf(buf, sizeof(buf), ",\"x\":%d,\"y\":%d}", std::clamp(x, 0, kFrameW - 1), std::clamp(y, 0, kFrameH - 1));
+      // Touch coordinates are logical (UI-scaled) units; the page is in panel pixels.
+      const float us = renderer.uiScale();
+      const int tx = static_cast<int>(lroundf(static_cast<float>(x) * us));
+      const int ty = static_cast<int>(lroundf(static_cast<float>(y) * us));
+      snprintf(buf, sizeof(buf), ",\"x\":%d,\"y\":%d}", std::clamp(tx, 0, kFrameW - 1), std::clamp(ty, 0, kFrameH - 1));
       sendInput("{\"session\":\"" + jsonEscape(session) + "\",\"type\":\"tap\"" + buf);
     }
     return;
@@ -773,6 +777,7 @@ void StreamBrowserActivity::drawStatus(const char* l1, const char* l2) {
 }
 
 void StreamBrowserActivity::renderFrame() {
+  const GfxRenderer::PhysicalScope physical(renderer);  // the frame is panel pixels: no UI scaling
   const int sw = renderer.getScreenWidth();
   const int sh = renderer.getScreenHeight();
   int x0 = 0, y0 = 0, x1 = std::min(frameW, sw), y1 = std::min(frameH, sh);
@@ -801,6 +806,7 @@ void StreamBrowserActivity::renderFrame() {
 bool StreamBrowserActivity::renderGray() {
 #if CROSSPOINT_GRAY_UI
   if (!display.supportsGray16Image()) return false;
+  const GfxRenderer::PhysicalScope physical(renderer);  // panel pixels, not UI-scaled units
   const int pw = renderer.getDisplayWidth();
   const int ph = renderer.getDisplayHeight();
   if (pw <= 0 || ph <= 0 || (pw & 1)) return false;
