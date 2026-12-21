@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "../../FreeInkUICore.h"
 #include "../bars/battery-indicator.h"
 #include "button.h"
@@ -22,6 +24,8 @@ struct HeaderStatusProps {
   // Center the clock on the band (both axes) instead of anchoring it to the
   // corner opposite the battery. A non-centered title truncates before it.
   bool clockCentered = false;
+  // Wi-Fi signal glyph next to the battery: -1 hidden (not connected), 0..4 lit bars.
+  int8_t wifiBars = -1;
 };
 
 struct HeaderProps {
@@ -134,6 +138,9 @@ void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) 
           frame.target().measureText(status.battery.text.font, status.battery.label, status.battery.text).width);
     }
   }
+  // Wi-Fi glyph: 4 ascending bars of 3 px with 2 px gaps, as tall as the strip allows.
+  const int16_t wifiW = status.wifiBars >= 0 ? static_cast<int16_t>(4 * 3 + 3 * 2) : 0;
+  const int16_t wifiReserve = wifiW > 0 ? static_cast<int16_t>(wifiW + 8) : 0;
   int16_t clockWidth = 0;
   if (status.clockText) {
     clockWidth = frame.target().measureText(status.battery.text.font, status.clockText, status.battery.text).width;
@@ -145,7 +152,7 @@ void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) 
   const bool titleSharesStrip =
       static_cast<int16_t>((rect.height - titleLineH) / 2 + props.titleOffsetY) < statusStripH;
   if (titleSharesStrip && status.showBattery) {
-    const int16_t reserve = static_cast<int16_t>(batteryReserve + 8);
+    const int16_t reserve = static_cast<int16_t>(batteryReserve + 8 + wifiReserve);
     if (status.batteryLeft) {
       content.x = static_cast<int16_t>(content.x + reserve);
       content.width = static_cast<int16_t>(content.width - reserve);
@@ -275,6 +282,22 @@ void header(Frame<MaxInteractions>& frame, Rect rect, const HeaderProps& props) 
                                  ? static_cast<int16_t>(rect.x + statusInset)
                                  : static_cast<int16_t>(rect.right() - statusInset - batteryReserve);
     batteryIndicator(frame, Rect{batteryX, rect.y, batteryReserve, statusStripH}, status.battery);
+  }
+  if (wifiW > 0) {
+    const int16_t batteryX = status.batteryLeft ? static_cast<int16_t>(rect.x + statusInset)
+                                                : static_cast<int16_t>(rect.right() - statusInset - batteryReserve);
+    const int16_t wifiX = status.batteryLeft ? static_cast<int16_t>(batteryX + batteryReserve + 8)
+                                             : static_cast<int16_t>(batteryX - 8 - wifiW);
+    const int16_t maxH = static_cast<int16_t>(std::min<int>(14, statusStripH - 6));
+    const int16_t baseY = static_cast<int16_t>(rect.y + (statusStripH + maxH) / 2);
+    for (int i = 0; i < 4; ++i) {
+      const int16_t h = static_cast<int16_t>(maxH * (i + 1) / 4);
+      const bool lit = i < status.wifiBars;
+      // A lit bar is solid; an unlit one is a 2 px stub so the glyph shape stays readable.
+      const int16_t barH = lit ? h : 2;
+      frame.target().fill(Rect{static_cast<int16_t>(wifiX + i * 5), static_cast<int16_t>(baseY - barH), 3, barH},
+                          Paint::solid(Color::Black));
+    }
   }
   if (clockWidth > 0) {
     // Centered or in a corner, the clock's ink centers on the status strip,
