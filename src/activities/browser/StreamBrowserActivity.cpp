@@ -30,7 +30,7 @@ namespace {
 constexpr const char* kPairingPath = "/.crosspoint/web-proxy.txt";
 constexpr const char* kFramePath = "/.crosspoint/stream-frame.png";
 constexpr int kCornerZone = 120;       // top-right corner tap = full refresh
-constexpr int kScrollPercent = 85;     // of the page height
+constexpr int kScrollPercent = 80;     // of the page height (device px; proxy divides by its zoom)
 constexpr unsigned long kFastPollMs = 400;
 constexpr unsigned long kIdlePollMs = 1500;
 constexpr unsigned long kBusyWindowMs = 3000;  // after the last change keep polling fast this long
@@ -735,12 +735,16 @@ void StreamBrowserActivity::loop() {
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::PageForward) ||
-      mappedInput.wasReleased(MappedInputManager::Button::Down)) {
+      mappedInput.wasReleased(MappedInputManager::Button::Down) ||
+      mappedInput.wasReleased(MappedInputManager::Button::NavNext) ||
+      mappedInput.wasReleased(MappedInputManager::Button::Right)) {
     sendScroll(kFrameW / 2, kFrameH / 2, dyPx);
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::PageBack) ||
-      mappedInput.wasReleased(MappedInputManager::Button::Up)) {
+      mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+      mappedInput.wasReleased(MappedInputManager::Button::NavPrevious) ||
+      mappedInput.wasReleased(MappedInputManager::Button::Left)) {
     sendScroll(kFrameW / 2, kFrameH / 2, -dyPx);
     return;
   }
