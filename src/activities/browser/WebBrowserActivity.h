@@ -22,7 +22,7 @@ class WebBrowserActivity final : public CatalogActivity {
   // "example.com" -> "https://example.com"; http(s):// and sd: stay as they are.
   static std::string normalizeAddress(const std::string& address);
   // The "web" entry always starts here (Hacker News); the server url of that entry is ignored.
-  static constexpr const char* kDefaultStartPage = "https://news.ycombinator.com";
+  static constexpr const char* kDefaultStartPage = "sd:/start.html";
 
   void onEnter() override;
   void onExit() override;
@@ -40,6 +40,7 @@ class WebBrowserActivity final : public CatalogActivity {
   bool cancelled = false;               // Back pressed while loading
   bool showLinksAfterViewer = false;    // Confirm ("Links") pressed in the text viewer
   int tappedLink = 0;                   // link number [n] tapped inside the text viewer (0 = none)
+  std::string pendingLinkUrl;           // absolute URL of an inline link tapped in the text viewer
   bool autoOpenViewer = false;          // a freshly loaded page opens its text at once
   bool finishPending = false;           // Back from the text: leave this page (done from loop())
   void showTextAgain();                 // back to this page's text (after a child screen closed)
@@ -52,6 +53,7 @@ class WebBrowserActivity final : public CatalogActivity {
   void downloadFinished(bool) override {}
   void activateIndex(int index) override;
   void startBrowse() override;
+  void retryBrowse() override;
   void onBackButton() override;
   void buildScreen(UiScreen& screen) override;
   void drawFooter() override;
@@ -66,11 +68,12 @@ class WebBrowserActivity final : public CatalogActivity {
   // Bookmarks / history (WebBookmarks, WebBookmarksActivity). Menu rows of the link list: row 0 "Go to
   // address", 1 "Bookmarks", 2 "History", 3 "Add bookmark", 4 "Read later", 5 "Add to read later";
   // the page's links follow from row kMenuRows. Hold a link row: add that link to Read later.
-  // Row 6 is "Proxy" (editProxy()), row 7 is "Reload" (fetch again, skipping the cache), so the links follow
+  // Row 6 is ">> Proxy" (editProxy(): ProxyPairActivity, value = "Direct" / "Lite (name)"), row 7 is "Reload" (fetch again, skipping the cache), so the links follow
   // from row 8.
   static constexpr int kMenuRows = 8;
   bool bypassCache = false;  // set by "Reload": the next startBrowse() does not consult the cache
-  void editProxy();
+  void editProxy();  // opens ProxyPairActivity (find / pair / Lite-Direct / forget)
+  static std::string proxyModeText();
   std::string readLaterNote;  // result of the last "add to read later" (shown in its row)
   void openReadLater();
   void addToReadLater(const std::string& title, const std::string& address);

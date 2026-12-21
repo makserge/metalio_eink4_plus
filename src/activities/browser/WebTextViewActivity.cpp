@@ -125,7 +125,8 @@ bool WebTextViewActivity::layoutAt(const size_t index) {
   WebText::Pos next;
   const bool reachedEnd =
       WebText::layoutPage(text.c_str(), text.size(), starts[index], metrics, area.width,
-                          index == 0 ? area.height - firstPageOffset() : area.height, lines, next);
+                          index == 0 ? area.height - firstPageOffset() : area.height, lines, next,
+                          linkHandler ? &pageLinks : nullptr);
   if (index + 1 == starts.size() && !ended) {
     if (reachedEnd) {
       ended = true;
@@ -202,7 +203,39 @@ void WebTextViewActivity::loop() {
     }
   }
 
-  if (linkAction) {  // a tap on a "[n]" marker opens that link (checked before the page-turn tap zones)
+  if (linkHandler) {  // a tap on inline link text (checked before the page-turn tap zones)
+    int tx = 0;
+    int ty = 0;
+    if (mappedInput.wasScreenTapped(tx, ty) && ty >= area.y) {
+      LinkBox hit{};
+      bool found;
+      {
+        RenderLock lock;
+        found = hitTestLink(tx, ty, hit);
+        if (found) {  // flash: a 2 px frame around the link, shown at once
+          const int pad = 3;
+          const int x = hit.x0 - pad, y = hit.y0 - pad, w = hit.x1 - hit.x0 + 2 * pad, h = hit.y1 - hit.y0 + 2 * pad;
+          renderer.fillRect(x, y, w, 2, true);
+          renderer.fillRect(x, y + h - 2, w, 2, true);
+          renderer.fillRect(x, y, 2, h, true);
+          renderer.fillRect(x + w - 2, y, 2, h, true);
+          renderer.displayBuffer();
+        }
+      }
+      if (found) {
+        const std::string url = WebText::linkUrl(text.c_str(), text.size(), hit.tagOff);
+        if (!url.empty()) {
+          haptic_feedback::touchAction();
+          linkHandler(url);
+          requestUpdate();  // redraws the page without the frame if the handler stayed here
+          return;
+        }
+        requestUpdate();
+      }
+    }
+  }
+
+  if (linkAction && !linkHandler) {  // a tap on a "[n]" marker opens that link (checked before the page-turn tap zones)
     int tx = 0;
     int ty = 0;
     if (mappedInput.wasScreenTapped(tx, ty)) {
@@ -241,6 +274,37 @@ void WebTextViewActivity::loop() {
     RenderLock lock(RenderLock::Mode::Try);
     if (lock.ownsLock() && !ended) layoutAt(starts.size() - 1);
   }
+}
+
+// Screen boxes of the link rects of the page that is about to be drawn (body = the text area of that page).
+void WebTextViewActivity::collectLinkBoxes(const BodyArea& body) {
+  linkBoxes.clear();
+  for (const auto& r : pageLinks.rects) {
+    if (r.line >= lines.size() || r.link >= pageLinks.tagOffs.size()) continue;
+    const auto& line = lines[r.line];
+    const int lineH = renderer.getLineHeight(fontFor(line.face), compression);
+    const int y = body.y + line.y;
+    linkBoxes.push_back({static_cast<int16_t>(body.x + r.x0), static_cast<int16_t>(y),
+                         static_cast<int16_t>(body.x + r.x1), static_cast<int16_t>(y + lineH),
+                         pageLinks.tagOffs[r.link]});
+  }
+}
+
+// Link under a tap: inside a box padded by 8 px, else the nearest box within 24 px.
+bool WebTextViewActivity::hitTestLink(const int tx, const int ty, LinkBox& out) const {
+  long best = -1;
+  for (const auto& b : linkBoxes) {
+    const long dx = tx < b.x0 ? b.x0 - tx : (tx >= b.x1 ? tx - b.x1 + 1 : 0);
+    const long dy = ty < b.y0 ? b.y0 - ty : (ty >= b.y1 ? ty - b.y1 + 1 : 0);
+    if (dx > 24 || dy > 24) continue;
+    const long d2 = dx * dx + dy * dy;
+    if (d2 > 24L * 24L) continue;
+    if (best < 0 || d2 < best) {
+      best = d2;
+      out = b;
+    }
+  }
+  return best >= 0;
 }
 
 // Finds every "[digits]" marker of the lines on this page and keeps its (padded) screen box for taps.
@@ -316,6 +380,7 @@ void WebTextViewActivity::render(RenderLock&&) {
     textArea.height -= firstPageOffset();
   }
   collectLinkHits(textArea);
+  collectLinkBoxes(textArea);
   renderer.clearScreen();
 
   const auto& metrics = UITheme::getInstance().getMetrics();
@@ -360,6 +425,7 @@ void WebTextViewActivity::render(RenderLock&&) {
   }
 
   for (const auto& h : linkHits) renderer.drawLine(h.ux0, h.uy, h.ux1, h.uy, true);  // underline the links
+  for (const auto& b : linkBoxes) renderer.drawLine(b.x0, b.y1 + 1, b.x1, b.y1 + 1, true);  // inline links
 
   const bool hasNext = !ended || static_cast<size_t>(page) + 1 < starts.size();
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), confirmAction ? confirmLabel.c_str() : "",

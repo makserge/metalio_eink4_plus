@@ -72,7 +72,9 @@ This fork adds a web browser, a news reader and many speed and Wi-Fi changes for
 
 ### What the fork adds
 
-- **Web browser** as its own Home entry: Lexbor reader mode, numbered links, forms, cookies, images, bookmarks, history, read later, a back-button cache and reader-mode article detection.
+- **Web browser** as its own Home entry, with three ways to load a page: Direct (the reader fetches the page and shows readable text with links underlined inline), Lite (a paired proxy cleans the page and converts images to 16 levels) and Stream (a proxy renders the page in headless Chromium and sends 684x1216 frames; taps, swipes and typed text go back; supports the Home Assistant dashboard). The start page is Google by default and can be changed in Settings. Bookmarks, history, read later, forms, cookies and a back-button cache are included.
+- **Proxy pairing**: the reader finds proxies by itself with mDNS (`_einkproxy._tcp`). Home network mode needs no token for pages and Stream. Menu: Web browser > Links > Proxy.
+- **Also**: Wi-Fi signal bars in the header; Settings > Display > Frontlight opens the light panel (brightness and warmth); News fetches the full article page when a feed gives only a short text (at most 4 pages per feed per sync); CrossPoint `develop` merged (9 commits).
 - **News**: RSS/Atom feeds and the Fever API (FreshRSS, Miniflux), offline articles, thumbnails and a retry pass for failed downloads.
 - **OPDS 2.0 first**, with cover thumbnails and refresh.
 - **Languages**: keyboard language key (EN/RU/DE); UI languages EN/RU/DE built in; hyphenation en/de/ru in this build env.
@@ -85,13 +87,16 @@ This fork adds a web browser, a news reader and many speed and Wi-Fi changes for
 ### Companion projects (outside this repo)
 
 - `../companion-android`: Android "Send to reader" app.
-- `../companion-ha`: Home Assistant custom component `inkbrowser_reader`, plus an optional proxy in `companion-ha/proxy` (port 8099).
+- `../companion-ha`: Home Assistant custom component `inkbrowser_reader`.
+- `../companions/ha-eink-proxy`: Home Assistant add-on "E-Ink Browser Proxy" (0.2.0) for Lite and Stream mode.
+- `../companions/android-eink-proxy`: Android app with the same proxy API (port 8099).
 
 Tested on 2026-12-18:
 
 - Phone app: share and read-later list against the real reader: passed.
 - Home Assistant component installed on a real Home Assistant: 4 entities and the `send_to_reader` action: passed.
-- Proxy: 21 offline tests only. Not yet tested end to end with the reader.
+
+The proxy modes were verified on the device. See the guide for setup.
 
 ### Build and flash
 
@@ -101,7 +106,7 @@ PlatformIO environment `metalio_eink4_plus`. On Windows, set `PLATFORMIO_CORE_DI
 python -m platformio run -e metalio_eink4_plus
 ```
 
-Flash only the app (the image is about 5.7 MB of the 6.25 MB app partition, 87%):
+Flash only the app (the image is about 88% of the 6.25 MB app partition; do not use `-O2` on `src`, it adds 1.1 MB and overflows):
 
 ```bash
 esptool.py --chip esp32s31 --port COMx --baud 921600 write-flash 0x10000 .pio/build/metalio_eink4_plus/firmware.bin
@@ -214,7 +219,7 @@ Conversion runs the firmware repo's `lib/EpdFont/scripts/fontconvert_sdcard.py` 
 ## Documentation
 
 - [User Guide](./USER_GUIDE.md)
-- [Inkbrowser guide](./docs/INKBROWSER-GUIDE.md) - Web browser, News, companion apps and Wi-Fi behaviour of this fork
+- [Inkbrowser guide](./docs/INKBROWSER-GUIDE.md) - Web browser (Direct, Lite, Stream), proxies, News, companion apps and Wi-Fi behaviour of this fork
 - [Web server usage](./docs/webserver.md)
 - [Web server endpoints](./docs/webserver-endpoints.md)
 - [Project scope](./SCOPE.md)
@@ -361,7 +366,7 @@ Want to build your own device? Be sure to check out the [Silkscreen](https://sil
 
 ## Credits (inkbrowser fork for the Metalio E-Ink 4 Plus)
 
-This fork adds a web browser, News (RSS/Atom and Fever), a reader API, an optional proxy client, FB2 books and OPDS 2.0 support on top of other people's work. Thank you to:
+This fork adds a web browser, News (RSS/Atom and Fever), a reader API, an optional proxy client (Lite and Stream), FB2 books and OPDS 2.0 support on top of other people's work. Thank you to:
 
 **Code used in this build**
 
@@ -385,7 +390,7 @@ This fork adds a web browser, News (RSS/Atom and Fever), a reader API, an option
 - [CrossInk](https://github.com/uxjulia/CrossInk), [OrbitInk](https://github.com/Springwip/OrbitInk), [metalio-crosspoint-public](https://github.com/bartiprime/metalio-crosspoint-public).
 - [Book32 / InkDeck](https://github.com/rolohaun/Book32) is AGPL-3.0: it was read for ideas only and no code from it is in this tree.
 
-**Services used by default:** [Hacker News](https://news.ycombinator.com) as the browser start page and as a test RSS feed, [BBC News](https://feeds.bbci.co.uk/news/rss.xml) and [Habr](https://habr.com) as test RSS feeds, and [Project Gutenberg](https://www.gutenberg.org) as an example OPDS catalog.
+**Services used by default:** [Google](https://www.google.com) as the default browser start page, [Hacker News](https://news.ycombinator.com) as a test RSS feed, [BBC News](https://feeds.bbci.co.uk/news/rss.xml) and [Habr](https://habr.com) as test RSS feeds, and [Project Gutenberg](https://www.gutenberg.org) as an example OPDS catalog.
 
 Licences stay with their authors; see `LICENSE` and `licenses/`.
 

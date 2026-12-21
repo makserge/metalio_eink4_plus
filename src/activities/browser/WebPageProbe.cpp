@@ -13,6 +13,7 @@
 
 #include <ArduinoJson.h>
 
+#include "ProxyClient.h"
 #include "WebCookies.h"
 #include "WebImageCache.h"
 #include "WebProxy.h"
@@ -345,7 +346,27 @@ void walk(lxb_dom_node_t* n, Extract& ex, int depth, bool single = false) {
               text += "...";
             }
             ex.list->push_back({url, text});
-            ex.para += " [" + std::to_string(ex.list->size()) + "]";
+            // Inline link span (tapped directly on the page); the old " [n]" suffix only when asked for.
+            {
+              size_t b = startPara;
+              while (b < ex.para.size() && ex.para[b] == ' ') b++;
+              size_t e = ex.para.size();
+              while (e > b && ex.para[e - 1] == ' ') e--;
+              std::string esc;
+              esc.reserve(url.size() + 16);
+              for (const char c : url) {
+                if (c == '&') esc += "&amp;";
+                else if (c == '<') esc += "&lt;";
+                else if (c == '>') esc += "&gt;";
+                else if (c == '"') esc += "%22";
+                else esc += c;
+              }
+              if (e > b) {
+                ex.para.insert(e, "</a>");
+                ex.para.insert(b, "<a href=\"" + esc + "\">");
+              }
+              if (WebReadability::linkSuffix()) ex.para += " [" + std::to_string(ex.list->size()) + "]";
+            }
           }
         }
         continue;
@@ -919,8 +940,23 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
 
   // 0. Proxy (inkbrowser fork): when one is configured and healthy it does the TLS, parsing and extraction.
   // Any failure falls through to the direct path below.
-  if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
-    if (WebProxy::available()) {
+  // Lite mode (paired proxy, /info protocol): ProxyClient streams the cleaned HTML to a temp file on the SD card,
+  // which is then read like an "sd:" page below. Proxy errors are shown, never hidden by a direct fetch.
+  bool liteFile = false;
+  if ((url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) && WebProxy::isLite() &&
+      !(request && request->method != "GET")) {  // lite has no form submit: a POST goes direct
+    std::string perr;
+    const ProxyClient::Status ps = ProxyClient::fetchLite(url, shouldAbort, perr);
+    if (ps != ProxyClient::Status::Ok) {
+      out.error = ps == ProxyClient::Status::Cancelled ? perr : "Proxy: " + perr;
+      return false;
+    }
+    liteFile = true;
+  }
+  if (!liteFile && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)) {
+    if (!WebProxy::pairedName().empty()) {
+      // Paired (new protocol) proxy that is switched off, or a form POST: direct, below.
+    } else if (WebProxy::available()) {
       if (runViaProxy(url, out, readableOut, shouldAbort, request) == ProxyOutcome::Done) return out.ok;
       out = WebPageStats{};  // direct path starts clean
       if (readableOut) readableOut->clear();
@@ -976,9 +1012,10 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     return true;
   };
 
-  if (url.rfind("sd:", 0) != 0) logNetContext(url);
-  if (url.rfind("sd:", 0) == 0) {
-    const std::string path = url.substr(3);
+  const bool fromSd = liteFile || url.rfind("sd:", 0) == 0;
+  if (!fromSd) logNetContext(url);
+  if (fromSd) {
+    const std::string path = liteFile ? std::string(ProxyClient::kLiteTmpPath) : url.substr(3);
     HalFile file;
     if (!Storage.openFileForRead("WEB", path.c_str(), file)) {
       out.error = "file not found: " + path;
@@ -1000,6 +1037,7 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     }
     if (chunk != smallChunk) heap_caps_free(chunk);
     file.close();
+    if (liteFile) Storage.remove(ProxyClient::kLiteTmpPath);
     status = 200;
   } else {
     HttpDownloader::FetchOptions opt;
@@ -1028,7 +1066,7 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     if (WebCookies::jar().needsSave()) WebCookies::jar().save();  // only persistent cookies make it dirty
   }
   out.fetchMs = millis() - t0;
-  if (url.rfind("sd:", 0) != 0)
+  if (!fromSd)
     LOG_INF("WEB", "net diag: first byte at %lu ms, max gap between chunks %lu ms, chunks %u, rssi %d -> %d",
             (unsigned long)tFirst, (unsigned long)maxGap, (unsigned)chunks, rssiBefore, rssiNow());
   out.httpStatus = status;
@@ -1065,6 +1103,7 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     std::vector<WebImageInfo> images;
     ex.images = &images;
     ex.base = out.finalUrl.empty() ? url : out.finalUrl;  // relative links: against the answering address
+    if (liteFile) ex.base = WebProxy::baseUrl();           // lite HTML: links absolute, images relative to the proxy
     lxb_dom_node_t* top = lxb_dom_node_first_child(lxb_dom_interface_node(doc));
     // Reader mode: main content by Readability scoring. Fallback (link lists such as Hacker News, small or
     // undecidable pages, switch off) keeps the old <main>/<article>/whole-page walk unchanged.
@@ -1094,6 +1133,7 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
       }
     }
     ex.flush();
+    if (liteFile) out.readerInfo = ProxyClient::modeLabel() + ", " + out.readerInfo;
     {
       std::vector<WebForm> forms;
       collectForms(top, ex.base, forms, 0);

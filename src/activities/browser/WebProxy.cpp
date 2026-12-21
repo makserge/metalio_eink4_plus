@@ -16,12 +16,17 @@
 namespace WebProxy {
 
 namespace {
-constexpr uint32_t HEALTH_TTL_MS = 60000;
-constexpr uint32_t HEALTH_TIMEOUT_MS = 2000;
+constexpr uint32_t HEALTH_TTL_MS = 60000;  // a healthy answer is trusted this long
+constexpr uint32_t DOWN_TTL_MS = 15000;    // a failed probe / unreachable host is retried after this long
+constexpr uint32_t HEALTH_TIMEOUT_MS = 1500;
 
 bool g_loaded = false;
 std::string g_address;
 std::string g_token;
+std::string g_name;  // paired name (line 3), "" = old-style /v1 proxy without pairing
+std::string g_type;  // "ha" / "android" (line 4)
+bool g_liteOff = false;  // line 5 "direct": paired, but pages are fetched directly
+uint32_t g_ttlMs = HEALTH_TTL_MS;
 
 bool g_checked = false;
 bool g_healthy = false;
@@ -39,11 +44,22 @@ void load() {
   g_loaded = true;
   g_address.clear();
   g_token.clear();
+  g_name.clear();
+  g_type.clear();
+  g_liteOff = false;
   std::string text;
   if (!Storage.exists(CONFIG_PATH) || !Storage.readFileToString("WPX", CONFIG_PATH, 512, text)) return;
-  const size_t nl = text.find('\n');
-  g_address = trim(text.substr(0, nl));
-  if (nl != std::string::npos) g_token = trim(text.substr(nl + 1));
+  // Lines: 1 host:port, 2 token, 3 paired name, 4 paired type.
+  std::string mode;
+  std::string* fields[5] = {&g_address, &g_token, &g_name, &g_type, &mode};
+  size_t pos = 0;
+  for (int i = 0; i < 5 && pos <= text.size(); i++) {
+    const size_t nl = text.find('\n', pos);
+    *fields[i] = trim(text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
+  g_liteOff = mode == "direct";
   LOG_INF("WEB", "proxy config: %s%s", g_address.empty() ? "(none)" : g_address.c_str(), g_token.empty() ? "" : " +token");
 }
 
@@ -73,7 +89,8 @@ bool probe() {
   opt.statusOut = &status;
   opt.timeoutMs = HEALTH_TIMEOUT_MS;
   opt.deliverErrorBodies = true;
-  fillHeaders(opt);
+  // The health probe never carries the token: whatever host answers must not learn it.
+  opt.headers.push_back({"X-Reader-Id", readerId()});
   std::string body;
   const uint32_t t0 = millis();
   const bool ok = HttpDownloader::fetchUrl(
@@ -148,6 +165,8 @@ bool setAddress(const std::string& text) {
   if (t.empty()) {
     g_address.clear();
     g_token.clear();
+    g_name.clear();
+    g_type.clear();
     if (Storage.exists(CONFIG_PATH)) return Storage.remove(CONFIG_PATH);
     return true;
   }
@@ -161,13 +180,52 @@ bool setAddress(const std::string& text) {
   while (!addr.empty() && addr.back() == '/') addr.pop_back();
   if (addr.empty() || addr.find('/') != std::string::npos) return false;
   if (addr.find(':') == std::string::npos) addr += ":8099";
-  std::string content = addr + "\n" + tok + "\n";
+  return setPairing(addr, tok, "", "", false);
+}
+
+bool setPairing(const std::string& hostPort, const std::string& tok, const std::string& name,
+                const std::string& type, const bool liteOff) {
+  load();
+  g_checked = false;
+  g_healthy = false;
+  std::string content = hostPort + "\n" + tok + "\n";
+  if (!name.empty()) content += name + "\n" + type + "\n";
+  if (!name.empty() && liteOff) content += "direct\n";
   Storage.mkdir("/.crosspoint");
-  if (!Storage.writeFile(CONFIG_PATH, String(content.c_str()))) return false;
-  g_address = addr;
+  const bool ok = Storage.writeFile(CONFIG_PATH, String(content.c_str()));
+  WebFormCodec::secureClear(content);
+  if (!ok) return false;
+  g_address = hostPort;
   g_token = tok;
-  LOG_INF("WEB", "proxy address set: %s%s", addr.c_str(), tok.empty() ? "" : " +token");
+  g_name = name;
+  g_type = type;
+  g_liteOff = liteOff;
+  LOG_INF("WEB", "proxy paired: %s%s%s", hostPort.c_str(), tok.empty() ? "" : " +token",
+          name.empty() ? "" : (" name " + name).c_str());
   return true;
+}
+
+void forget() { setAddress(""); }
+
+std::string pairedName() {
+  load();
+  return g_name;
+}
+
+std::string pairedType() {
+  load();
+  return g_type;
+}
+
+bool isLite() {
+  load();
+  return !g_address.empty() && !g_name.empty() && !g_liteOff;
+}
+
+bool setLiteEnabled(const bool on) {
+  load();
+  if (g_address.empty() || g_name.empty()) return false;
+  return setPairing(g_address, g_token, g_name, g_type, !on);
 }
 
 std::string baseUrl() {
@@ -177,10 +235,12 @@ std::string baseUrl() {
 
 bool available() {
   if (!configured()) return false;
+  if (!g_name.empty()) return false;  // paired (new protocol) proxies do not speak /v1: ProxyClient handles them
   if (WiFi.status() != WL_CONNECTED) return false;
   const uint32_t now = millis();
-  if (g_checked && now - g_checkedAt < HEALTH_TTL_MS) return g_healthy;
+  if (g_checked && now - g_checkedAt < g_ttlMs) return g_healthy;
   g_healthy = probe();
+  g_ttlMs = g_healthy ? HEALTH_TTL_MS : DOWN_TTL_MS;
   g_checked = true;
   g_checkedAt = millis();
   return g_healthy;
@@ -190,8 +250,11 @@ void markDown() {
   g_checked = true;
   g_healthy = false;
   g_checkedAt = millis();
-  LOG_INF("WEB", "proxy marked down for %u s", (unsigned)(HEALTH_TTL_MS / 1000));
+  g_ttlMs = DOWN_TTL_MS;
+  LOG_INF("WEB", "proxy marked down for %u s", (unsigned)(DOWN_TTL_MS / 1000));
 }
+
+void resetHealth() { g_checked = false; }
 
 std::string urlEncode(const std::string& s) {
   static const char hex[] = "0123456789ABCDEF";

@@ -21,7 +21,9 @@
 #include <HalFrontlight.h>
 
 #include "ClockSettingsActivity.h"
+#include "activities/browser/WebStartPage.h"
 #include "activities/util/FrontlightPanelActivity.h"
+#include "activities/util/KeyboardEntryActivity.h"
 #include "CrossPointSettings.h"
 #include "FontDownloadActivity.h"
 #include "HomeButtonSettingsActivity.h"
@@ -213,6 +215,7 @@ void SettingsActivity::rebuildSettings() {
   }
   addAction(SettingsSection::Network, StrId::STR_KOREADER_SYNC, SettingAction::KOReaderSync);
   addAction(SettingsSection::Network, StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser);
+  addAction(SettingsSection::Network, StrId::STR_WEB_START_PAGE, SettingAction::WebStartPage);
   addAction(SettingsSection::Network, StrId::STR_PLUGINS, SettingAction::Plugins);
 
   // OTA fetches this board's own release asset (see OtaUpdater); boards whose
@@ -433,6 +436,22 @@ void SettingsActivity::toggleSelectedSetting() {
       case SettingAction::KOReaderSync:
         startActivityForResult(std::make_unique<KOReaderSettingsActivity>(renderer, mappedInput), resultHandler);
         break;
+      case SettingAction::WebStartPage: {
+        // An address, "last" (= the last visited page) or empty (= Google).
+        auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, "Start page: address, last, or empty",
+                                                                WebStartPage::setting() == WebStartPage::kDefault
+                                                                    ? std::string()
+                                                                    : WebStartPage::setting(),
+                                                                static_cast<size_t>(200), InputType::Url);
+        if (!keyboard) {
+          LOG_ERR("SETTINGS", "OOM: keyboard");
+          return;
+        }
+        startActivityForResult(std::move(keyboard), [](const ActivityResult& result) {
+          if (!result.isCancelled) WebStartPage::save(std::get<KeyboardResult>(result.data).text);
+        });
+        break;
+      }
       case SettingAction::OPDSBrowser:
         startActivityForResult(std::make_unique<OpdsServerListActivity>(renderer, mappedInput), resultHandler);
         break;

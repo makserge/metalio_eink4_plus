@@ -329,6 +329,12 @@ void addRoot(Result& r, lxb_dom_node_t* n, bool isTop, bool topAdded) {
 
 }  // namespace
 
+namespace {
+bool g_linkSuffix = false;
+}
+void setLinkSuffix(bool on) { g_linkSuffix = on; }
+bool linkSuffix() { return g_linkSuffix; }
+
 void setEnabled(bool on) { g_enabled = on; }
 bool enabled() { return g_enabled; }
 

@@ -1,6 +1,6 @@
 # Inkbrowser guide (Metalio E-Ink4 Plus)
 For the owner of the reader. It covers what the Inkbrowser fork adds to CrossPoint Reader: the Web browser,
-News, the companion apps and a few reading and Wi-Fi behaviours. Menu names are written as on the screen.
+News, the proxies and companion apps and a few reading and Wi-Fi behaviours. Menu names are written as on the screen.
 Anything not confirmed from the code is marked "(unverified)". Developers: see the appendix.
 
 Contents: 1 Home screen, 2 Web browser, 3 News, 4 OPDS Browser, 5 Keyboard, 6 Reading, 7 Wi-Fi,
@@ -13,7 +13,7 @@ At the top is the tile for your recent books. Under it is the menu:
 | Browse Files | The SD card file browser |
 | Library | The library list of your books |
 | OPDS Browser | Your OPDS book servers. Shown only when at least one server is saved and the plugin system is off. |
-| Web browser | The reader-mode web browser (starts on Hacker News) |
+| Web browser | The web browser (Direct, Lite or Stream; starts on Google by default) |
 | News | RSS/Atom feeds and an optional FreshRSS/Miniflux server |
 | File Transfer | Upload and manage files over Wi-Fi or USB |
 | Settings | All settings |
@@ -37,13 +37,19 @@ Grouped into System, Display, Reader, Controls, Library and Connectivity (names 
 re-checked on the device). Language and Keyboard Layouts are in System.
 
 ## 2. Web browser
-The browser fetches a page, cuts it down to readable text, and shows it in a paged viewer. It is not a full
-browser: no scripts, no styling, no video. It uses the Lexbor HTML parser.
+The browser has three ways to load a page. It is not a full desktop browser. Pick the way that fits the page.
+
+| Way | Who does the work | Good for |
+|---|---|---|
+| Direct | The reader fetches the page itself | Simple pages and articles. No setup. |
+| Lite | A paired proxy fetches and cleans the page | Heavy pages and big images |
+| Stream | A paired proxy renders the page in headless Chromium and sends pictures | Pages with scripts, and the Home Assistant dashboard |
 
 ### Start and open a page
 1. On Home choose **Web browser**. The reader joins Wi-Fi if needed ("Checking Wi-Fi...").
-2. The start page is always Hacker News (https://news.ycombinator.com).
-3. To go elsewhere, open **Go to address** (see below), type an address and confirm.
+2. The start page is Google by default. Change it in Settings > Network > Web start page (an address, `last`,
+   or empty for Google).
+3. To go elsewhere, open **Go to address**, type an address and confirm.
    "example.com" becomes "https://example.com". Addresses starting with "http" are used as typed.
    An address starting with `sd:` opens a file on the SD card, for example `sd:/web/page.html`
    (no Wi-Fi needed).
@@ -52,37 +58,48 @@ browser: no scripts, no styling, no video. It uses the Lexbor HTML parser.
 If the first try fails, the browser keeps retrying for up to about 75 seconds (see section 7). A form sent
 with POST is never repeated automatically.
 
-### Read a page
-A loaded page opens its text at once.
+### Direct mode
+The reader fetches the page and shows it as readable text. Links are underlined inline in the text. Tap a link
+to open it. There is no " [n]" link list any more. Press Back to leave the page. A page opened from another
+page returns to the one before. Press Confirm or hold the screen to open the menu.
 
-- Previous/Next turn the pages of the text. Touch also works.
-- Links appear underlined with a number, like [3].
-- On touch, tap a link number to open that link. Tap the address line at the top to type a new address.
-- Press Confirm (the middle hint says **Links**, or **Address** if the page has no links) or hold the screen
-  to open the link list.
-- Press Back to leave the page. A page opened from another page returns to the one before.
+### Lite mode
+A paired proxy fetches the page and cleans it. Images are converted to 16-level PNG. Links work by tapping
+them, as in Direct mode. If the proxy is down, see "Proxies" below.
 
-### The link list
-Menu rows come first, then forms, then links, then images. The menu rows are:
+### Stream mode
+The proxy renders the page in headless Chromium and sends 684x1216 frames. Your taps, swipes and typed text
+go back to the page. Stream also shows the Home Assistant dashboard. Stream needs a paired proxy.
+
+### The menu
+Menu rows come first, then forms. The rows include:
 | Row | What it does |
 |---|---|
 | Go to address | Opens the keyboard titled "Address". |
 | Bookmarks | Your saved pages (up to 100). |
 | History | Pages you loaded (last 50, newest first). Only normal loads are recorded, not form results. |
-| Add bookmark | Saves this page. The row then says "saved". |
+| Add bookmark | Saves this page. |
 | Read later | The read-later list (up to 50 entries). |
-| Add to read later | Adds this page. The row shows "added", "already saved", "list is full (delete some)" or "cannot add this address". |
-| Proxy | Shows the proxy address or "off". Opens the keyboard "Proxy host:port (empty = off)". |
+| Add to read later | Adds this page. |
+| Links | Opens the proxy screen (see "Proxies"). Menu path: Web browser > Links > Proxy. |
 | Reload | Fetches this page again from the network, skipping the cache. Does nothing on a form result (POST). |
 
-After the menu rows:
-- **Form 1, Form 2 ...** open a form screen (see below).
-- **[1] text, [2] text ...** are the links, with the address under the text. Choose one to open it. A page
-  shows at most 80 links.
-- **[image 1] description ...** are the pictures. Choose one to see it full screen. Tap or Back closes it.
-  Pictures are black and white. If one cannot be shown you see "Image not shown".
+Hold a link to add it to Read later. Pictures in Direct mode are shown full screen; tap or Back closes them.
 
-Hold a link row to add it to Read later. Back from the link list returns to the page text.
+### Proxies (pairing)
+The reader finds proxies by itself with mDNS (service `_einkproxy._tcp`, TXT `type=ha|android`, `ha_ready`,
+`v=1`). Go to Web browser > Links > Proxy. The screen offers:
+- **Search again**: look for proxies on the network.
+- **Enter host:port**: type an address by hand.
+- **Use Direct mode / Use Lite mode**: choose how pages load.
+- **Forget proxy**: remove the pairing.
+- **Stream: Home Assistant**: open the Home Assistant dashboard in Stream mode.
+- **Stream: open address**: open any address in Stream mode.
+
+Home network mode is the default. In it a proxy needs no token for pages, images and Stream, and pairing is one
+tap. An optional token mode (`require_token` in the proxy) needs a token that you type yourself. The Home
+Assistant dashboard always needs a token that you type yourself. The reader never shows a token. If a proxy is
+not reachable, the reader can load pages itself in Direct mode.
 
 ### Forms
 A form lists its fields. Choose a field to type into it, or to pick a value. Choose the submit row (marked
@@ -101,7 +118,7 @@ password field is not shown, and it is wiped from memory after sending.
 - A loaded page is stored (memory and SD card). Opening the same address within 15 minutes shows the stored
   copy, with no network, and remembers the text page you were on.
 - If the network fails and an older copy exists, the older copy is shown instead of an error.
-- For a fresh copy, open the link list and choose **Reload**.
+- For a fresh copy, open the menu and choose **Reload**.
 
 Not cached, on purpose:
 - Pages with a password field (login pages).
@@ -111,17 +128,9 @@ Not cached, on purpose:
 - Pages that set a cookie, and pages with an HTTP error status.
 
 ### Reader mode (WebReadability)
-The browser tries to find the main article and drop menus, share bars and comments. It is on by default. I
-found no setting or menu row that switches it off. Limits: it falls back to the whole page for link lists
-(such as Hacker News itself), very short pages, and pages with too many elements. On some sites it picks the
-wrong block or drops text.
-
-### Proxy (WebProxy, optional)
-If you set a proxy (the **Proxy** row, format `host:port`, optionally followed by a space and a token), the
-reader asks it for pages and images, and the proxy does the HTTPS, parsing and image conversion. The reader
-checks that the proxy answers (2 seconds) and remembers the result for 60 seconds. If the proxy is down, the
-reader loads the page itself. The setting is saved in /.crosspoint/web-proxy.txt. Leave it empty for no
-proxy. Section 8 says what the proxy program is.
+In Direct mode the browser tries to find the main article and drop menus, share bars and comments. Limits: it
+falls back to the whole page for link lists, very short pages, and pages with too many elements. On some sites
+it picks the wrong block or drops text.
 
 ## 3. News (RSS and Atom)
 ### First start
@@ -297,13 +306,45 @@ reader sleeps most of the time, so the apps often find it offline. Open the Web 
 - `custom_components/inkbrowser_reader`: a Home Assistant integration. It polls the reader every 60 s and
   gives four entities (Online, Battery, Wi-Fi signal, Read-later items) and a service
   `inkbrowser_reader.send_to_reader` (url, optional title). Offline is shown as "offline", not an error.
-- `proxy`: a separate program (`python -m inkproxy`, or a Home Assistant add-on), port 8099. It fetches web
-  pages and images for the reader and returns them ready to show. Set its `host:port` in the browser's
-  **Proxy** row.
+- The old `proxy` program (`/v1` protocol, token file only) is replaced by the E-Ink Browser Proxy below.
 - Test status: the integration has unit tests against a mock server only. It was **never run inside Home
-  Assistant**. The proxy has its own tests (no internet) and a smoke test on real pages, from its STATUS.md.
-  The proxy was not tested together with the current firmware (unverified). Nothing here was retested on the
-  current firmware.
+  Assistant**. Nothing here was retested on the current firmware.
+
+### E-Ink Browser Proxy (Home Assistant add-on, version 0.2.0)
+Folder: `companions/ha-eink-proxy/addon`. It serves Lite and Stream mode and the Home Assistant dashboard. It
+installs as a local add-on:
+1. Copy the folder to the Samba share `addons` (or `/addons`) of Home Assistant.
+2. Settings > Apps > App store > menu > Check for updates > Local apps > E-Ink Browser Proxy > Install. The
+   first build takes about 3 minutes on aarch64.
+3. Start it. It uses host network, which mDNS needs. Only one proxy may advertise the same mDNS name.
+
+Options: `require_token`, `access_token`, `ha_url` (use the address that works from the add-on, for example
+`http://192.168.x.y`; default `http://homeassistant.local:8123`), `ha_long_lived_token` (only for the
+dashboard) and `ha_dashboard_path`. In home network mode no token is needed for pages and Stream. See section
+2 for pairing.
+
+### Android app proxy (companions/android-eink-proxy)
+A Kotlin app with a foreground service, an offscreen WebView and NanoHTTPD. It has the same API as the add-on
+(`type=android`, port 8099). It serves while the phone is on the same Wi-Fi or on its own hotspot. Install the
+debug APK by USB (`adb install -r`) or sideload it. Home network mode is being added now and works the same as
+in the add-on.
+
+### Proxy HTTP API
+Header `X-Token` when a token is required. `GET /info` (name, type, version, ha_ready, auth, dashboard_auth,
+modes, w, h; never returns the token), `GET /lite?url=&w=660`, `GET /img?u=&w=`, `POST /stream/open`
+`{url,w,h}`, `GET /stream/frame?session=&since=&mode=fast|settle` (304 if unchanged; fast = 1-bit PNG, settle
+= 16-level), `POST /input` `{session,type:tap|scroll|text|key,...}`, `GET /ha-dashboard` (token always
+required). Private, loopback and link-local addresses are blocked (SSRF guard).
+
+## 8b. Other changes in this fork
+- **Wi-Fi signal bars** are shown in the header (4 small bars left of the battery).
+- **Web start page**: Settings > Network > Web start page. Type an address, the word `last` (last visited
+  page), or leave it empty for Google.
+- **Frontlight**: Settings > Display > Frontlight opens the light panel (brightness and warmth), like the
+  original Metalio firmware.
+- **News full articles**: when a feed gives only a short text, News fetches the full article page (at most 4
+  pages per feed per sync; the per-feed "full pages" option fetches more).
+- **Upstream**: CrossPoint `develop` was merged (9 commits).
 
 ## 9. Troubleshooting
 | What you see | Likely cause | What to do |
@@ -312,11 +353,17 @@ reader sleeps most of the time, so the apps often find it offline. Open the Web 
 | Feed error "no answer" | The server was reached but did not answer in time | Usually temporary, especially right after joining Wi-Fi. The sync retries it once. Sync again later. |
 | Feed error "no connection" | The server could not be reached at all | Not retried. Check the address, the network and the site. |
 | Page never loads, or "time limit" | Wi-Fi just joined | Wait up to a minute and a half. Back cancels. |
-| Page loads but is blank or very short | The page needs scripts, or reader mode picked the wrong part | Open the link list for links. Try **Reload**. Use a proxy (section 2) if you have one. |
+| Page loads but is blank or very short | The page needs scripts, or reader mode picked the wrong part | Open the link list for links. Try **Reload**. Use Lite or Stream mode with a paired proxy (section 2). |
 | Old content on a page | 15-minute cache | **Reload** in the link list. |
 | News: Back during sync | This is normal | Back stops the sync. Saved articles are kept. Text shows "Stopped: N new". |
 | "Feed list damaged - starting empty" | feeds.json could not be read | Add feeds again, or restore the file from a backup. |
 | Companion app cannot connect | The API runs only while the Web browser screen is open | Open Web browser on the reader, and check host:port. |
+| Proxy not reachable | Proxy down, wrong address, or Wi-Fi still slow after boot | From a PC run `curl http://host:8099/info`. The reader marks a failed proxy as down for 15 seconds, then tap retry. Wi-Fi right after boot can be slow. Use one proxy name per network (mDNS names must be unique). |
+| Proxy says not ready (label "no dashboard") | The dashboard needs `ha_long_lived_token` / `access_token` in the proxy options | Set them. Pages and Stream work anyway. |
+| Add-on build fails: BUILD_FROM empty | No base image given | Use the plain `debian:bookworm-slim` base. |
+| Add-on build fails: libatomic.so.1 missing | Library not installed | Install the `libatomic1` package. |
+| Phone app proxy gives nothing | Switch off, phone locked, or other Wi-Fi | Switch must be on, phone unlocked and on the same Wi-Fi. The first request after install may be empty. |
+| "target not allowed" | Private addresses are blocked on purpose | Use a public address. A DNS failure shows 502 "cannot resolve host". |
 
 ### Where things are on the SD card
 - /cache/nav/web: web page cache
@@ -325,6 +372,12 @@ reader sleeps most of the time, so the apps often find it offline. Open the Web 
 - /.crosspoint: settings and your data: bookmarks (web-bookmarks.txt), history, read later (web-readlater.txt,
   web-offline), the proxy file, cookies (web-cookies.txt), Wi-Fi list (wifi.json), OPDS servers (opds.json),
   the News server (rss_server.json)
+- /.crosspoint/web-proxy.txt: up to 5 lines: host:port, token (empty in home network mode), paired name,
+  paired type, optional `direct`.
+- /.crosspoint/web-start.txt: the Web start page: an address, the word `last` (last visited page), or no file
+  (Google).
+- /.crosspoint/lite-page.tmp and stream-frame.png: temporary files.
+- web-proxy.txt and web-cookies.txt are protected: the file-transfer web server and WebDAV do not give them out.
 
 ### Clear a cache
 1. Choose **File Transfer** and use USB drive mode (or take the SD card out).
@@ -342,8 +395,10 @@ Wi-Fi. The amount of detail depends on the build (unverified for your build).
 ## 10. Appendix for developers
 ### Build and flash
 - Build: `python -m platformio run -e metalio_eink4_plus`
-- Flash with esptool: `esptool write-flash 0x10000 firmware.bin` (the app image starts at 0x10000, taken from
-  the project notes. The bootloader and partition table are not written by this command.)
+- Flash with esptool: `esptool --chip esp32s31 write-flash 0x10000 firmware.bin` (the app image starts at
+  0x10000. The bootloader and partition table are not written by this command.)
+- The app partition is 6.25 MB. The current image uses about 88 %.
+- Do not use `-O2` on `src` (+1.1 MB, the image overflows). wolfSSL non-small SP gave no gain.
 - This environment sets `custom_i18n_builtin_langs = en,ru,de`.
 
 ### Serial test commands

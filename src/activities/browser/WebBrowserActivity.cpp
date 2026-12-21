@@ -16,6 +16,8 @@
 #include "WebReadLater.h"
 #include "WebReadLaterActivity.h"
 #include "WebImageActivity.h"
+#include "ProxyClient.h"
+#include "ProxyPairActivity.h"
 #include "WebProxy.h"
 #include "WebTextViewActivity.h"
 #include "network/ReaderApi.h"
@@ -101,6 +103,7 @@ void WebBrowserActivity::buildStatRows() {
   addRow(">> Links", num(stats.linkList.size()) + " of " + num(stats.links) +
                          (stats.forms.size() ? ", " + num(stats.forms.size()) + " forms" : std::string()));
   addRow(">> Go to address", "type a new address");
+  addRow("Mode", stats.readerInfo.rfind("Lite", 0) == 0 ? ProxyClient::modeLabel() : std::string("Direct"));
   addRow("HTML size", num(stats.htmlBytes) + " B");
   addRow("Load time", num(stats.fetchMs) + " ms");
   addRow("Parse / extract", num(stats.parseMs) + " / " + num(stats.extractMs) + " ms");
@@ -125,7 +128,7 @@ void WebBrowserActivity::buildLinkRows() {
   addRow(">> Add bookmark", bookmarkSaved ? "saved" : (stats.title.empty() ? url : stats.title));
   addRow(">> Read later", "saved pages, fetch for offline");
   addRow(">> Add to read later", readLaterNote.empty() ? "this page (hold a link: that link)" : readLaterNote);
-  addRow(">> Proxy", WebProxy::configured() ? WebProxy::address() : std::string("off"));  // row 6
+  addRow(">> Proxy", proxyModeText());  // row 6: "Direct" / "Lite (name)"
   addRow(">> Reload", "fetch this page again (skip the cache)");                            // row 7
   for (size_t i = 0; i < stats.forms.size(); i++) {  // after the kMenuRows menu rows: forms, then links, then images
     addRow(">> Form " + std::to_string(i + 1), stats.forms.summary(i));
@@ -140,6 +143,13 @@ void WebBrowserActivity::buildLinkRows() {
            stats.imageList[i].url);
   }
   finishRows(true);
+}
+
+void WebBrowserActivity::retryBrowse() {
+  // "Tap to retry": forget the cached "proxy down" answers so the next try really probes the proxy.
+  ProxyClient::reset();
+  WebProxy::resetHealth();
+  startBrowse();
 }
 
 void WebBrowserActivity::startBrowse() {
@@ -227,7 +237,9 @@ void WebBrowserActivity::startBrowse() {
   // trying for up to 40 s (each attempt takes 7-15 s) instead of showing an error after 15 s.
   const uint32_t retryStart = millis();
   int retries = 0;
-  while (!ok && !cancelled && !isPost && url.rfind("sd:", 0) != 0 && retries++ < 8 && millis() - retryStart < 75000) {
+  // A refusal from the paired proxy ("Proxy: ...") is shown at once, not retried.
+  while (!ok && !cancelled && !isPost && url.rfind("sd:", 0) != 0 && stats.error.rfind("Proxy:", 0) != 0 &&
+         retries++ < 8 && millis() - retryStart < 75000) {
     LOG_INF("WEB", "first try failed (%s), retrying once", stats.error.c_str());
     readable.clear();
     ok = WebPageProbe::run(url, stats, &readable, shouldAbort, request.get());
@@ -443,24 +455,23 @@ void WebBrowserActivity::onRowLongPress(const int index) {
   addToReadLater(stats.linkList[i].text, stats.linkList[i].url);
 }
 
-// Row ">> Proxy": edit "host:port" (optionally followed by a token); empty = proxy off.
+// Mode pill: "Lite (name)" with a paired proxy that is switched on, "Direct" otherwise.
+std::string WebBrowserActivity::proxyModeText() {
+  if (WebProxy::isLite()) return ProxyClient::modeLabel();
+  if (WebProxy::configured() && WebProxy::pairedName().empty()) return "Old proxy " + WebProxy::address();
+  return "Direct";
+}
+
+// Row ">> Proxy": the "Proxy" screen (find, pair, Lite/Direct, forget). No typing of addresses needed.
 void WebBrowserActivity::editProxy() {
-  std::string initial = WebProxy::address();
-  const std::string tok = WebProxy::token();
-  if (!initial.empty() && !tok.empty()) initial += " " + tok;
-  auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, "Proxy host:port (empty = off)",
-                                                          initial, static_cast<size_t>(120), InputType::Url);
-  if (!keyboard) {
-    LOG_ERR("WEB", "OOM: keyboard");
+  auto screen = makeUniqueNoThrow<ProxyPairActivity>(renderer, mappedInput);
+  if (!screen) {
+    LOG_ERR("WEB", "OOM: proxy screen");
     return;
   }
   releaseRows();
-  startActivityForResult(std::move(keyboard), [this](const ActivityResult& result) {
+  startActivityForResult(std::move(screen), [this](const ActivityResult&) {
     rowsReleased = false;
-    if (!result.isCancelled) {
-      const std::string text = std::get<KeyboardResult>(result.data).text;
-      if (!WebProxy::setAddress(text)) LOG_ERR("WEB", "proxy address not saved");
-    }
     if (state == State::BROWSING) buildLinkRows();  // back to the list the row was opened from
     requestUpdate();
   });
@@ -543,6 +554,8 @@ void WebBrowserActivity::activateIndex(const int index) {
       if (request && request->method != "GET") return;
       bypassCache = true;
       rowsReleased = false;
+      ProxyClient::reset();
+      WebProxy::resetHealth();
       startBrowse();
       return;
     } else {
@@ -575,6 +588,11 @@ void WebBrowserActivity::activateIndex(const int index) {
     viewer->setConfirmAction(stats.linkList.empty() && stats.imageList.empty() && stats.forms.size() == 0 ? "Address" : "Links",
                              [this] { showLinksAfterViewer = true; });
     viewer->setLinkAction([this](const int n) { tappedLink = n; });
+    // Inline links: a tap on the link text opens that page directly (no separate link list).
+    viewer->setLinkHandler([this](const std::string& linkUrl) {
+      pendingLinkUrl = linkUrl;
+      finish();  // closes the text view; the result handler below opens the page
+    });
     viewer->setLinkTextLookup([this](const int n) -> const char* {
       return n >= 1 && static_cast<size_t>(n) <= stats.linkList.size() ? stats.linkList[n - 1].text : "";
     });
@@ -582,9 +600,18 @@ void WebBrowserActivity::activateIndex(const int index) {
     viewer->setInitialPage(viewerPage);  // back on the page the text was left at (also after a cache restore)
     viewer->setPageObserver([this](const int page) { viewerPage = page; });
     tappedLink = 0;
+    pendingLinkUrl.clear();
     releaseRows();
     startActivityForResult(std::move(viewer), [this](const ActivityResult&) {
       saveViewState();
+      if (!pendingLinkUrl.empty()) {  // an inline link was tapped
+        const std::string target = std::move(pendingLinkUrl);
+        pendingLinkUrl.clear();
+        rowsReleased = false;  // openPage() releases the rows again before the next page opens
+        buildStatRows();
+        openPage(target);
+        return;
+      }
       if (tappedLink < 0) {  // header tapped: go straight to the address keyboard
         tappedLink = 0;
         nav.reset();

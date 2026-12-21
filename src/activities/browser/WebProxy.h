@@ -3,7 +3,7 @@
 //
 // Config: SD file /.crosspoint/web-proxy.txt, line 1 "host:port", optional line 2 = token. Read once, cached.
 // available() = configured and GET /v1/health answered within 2 s; the answer (also a failure) is cached for 60 s,
-// so a dead proxy costs one 2 s probe a minute and direct fetching is not delayed otherwise.
+// so a dead proxy costs one 1.5 s probe per 15 s (healthy answers are trusted 60 s). The probe never carries the token and direct fetching is not delayed otherwise.
 // Every request carries X-Reader-Id (MAC without colons) and, when set, X-Proxy-Token.
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +37,19 @@ bool setAddress(const std::string& text);
 bool available();
 // A request failed at network level: treat the proxy as down for 60 s.
 void markDown();
+// Forget the cached health answer (a retry probes again at once).
+void resetHealth();
+// Pairing (new /info protocol): config lines 3 = paired name, 4 = type ("ha"/"android"). The old code ignores them.
+// setPairing writes all four lines (hostPort is "host:port"). forget() = proxy off and pairing deleted.
+bool setPairing(const std::string& hostPort, const std::string& token, const std::string& name,
+                const std::string& type, bool liteOff = false);
+void forget();
+// Paired proxy on (Lite) or off (Direct fetching; the pairing is kept). Line 5 of the file: "direct".
+bool setLiteEnabled(bool on);
+std::string pairedName();  // "" = not paired (old /v1 proxy or none)
+std::string pairedType();
+bool isLite();             // configured, paired and not switched off: pages go through ProxyClient (/lite)
+
 // "http://host:port" (no trailing slash), "" when not configured.
 std::string baseUrl();
 // Percent-encoding for a query value (unreserved characters kept, everything else %XX).

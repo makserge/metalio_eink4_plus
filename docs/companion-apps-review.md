@@ -1,5 +1,7 @@
 # Companion apps review (Part 6)
 
+Note: this review is historical. It describes the old `/v1` proxy and the old reader-mode browser. They are replaced by the `_einkproxy._tcp` proxies (Lite and Stream) described in INKBROWSER-GUIDE.md section 2 and 8.
+
 Scope: which self-hosted helpers the Metalio E-Ink4 Plus fork still needs.
 Legend: [CODE] = verified in this repo's source today. [GK] = general knowledge, NOT checked against current docs;
 versions and feature lists are deliberately not stated. Verify before building on any [GK] claim.

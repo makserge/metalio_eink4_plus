@@ -831,6 +831,14 @@ void CrossPointWebServer::scanFiles(const char* path, const std::function<void(F
       }
     }
 
+    // Credential stores (wifi.json, web-proxy.txt, ...) never show in a listing, even with hidden files on.
+    if (!shouldHide) {
+      std::string full = path;
+      if (full.empty() || full.back() != '/') full += '/';
+      full += name;
+      if (protectedpaths::isSensitivePath(full.c_str())) shouldHide = true;
+    }
+
     if (!shouldHide) {
       FileInfo info;
       info.name = fileName;

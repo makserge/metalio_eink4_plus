@@ -36,6 +36,11 @@ class WebTextViewActivity final : public Activity {
   // Text of link n (for underlining it); optional.
   void setLinkTextLookup(std::function<const char*(int)> lookup) { linkTextOf = std::move(lookup); }
 
+  // Inline links: a tap on link text of the page (`<a href>` spans of the readable XHTML) calls
+  // `handler(absoluteUrl)` after a short flash of the link. Unset = taps behave as before. The viewer does NOT
+  // close itself; the handler decides (usually it opens the page and finishes this activity).
+  void setLinkHandler(std::function<void(const std::string& absoluteUrl)> handler) { linkHandler = std::move(handler); }
+
   // A tap on the header (the address line) runs `action`, then the viewer closes.
   void setAddressAction(std::function<void()> action) { addressAction = std::move(action); }
 
@@ -93,6 +98,15 @@ class WebTextViewActivity final : public Activity {
   std::function<const char*(int)> linkTextOf;
   void collectLinkHits(const BodyArea& body);
   std::function<void(int)> linkAction;
+  std::function<void(const std::string&)> linkHandler;
+  struct LinkBox {  // unpadded screen box of one link rect on the page last drawn
+    int16_t x0, y0, x1, y1;
+    uint32_t tagOff;
+  };
+  std::vector<LinkBox> linkBoxes;
+  WebText::LinkTable pageLinks;  // link rects of `lines` (same page)
+  void collectLinkBoxes(const BodyArea& body);
+  bool hitTestLink(int tx, int ty, LinkBox& out) const;
   std::function<void()> addressAction;
   std::function<void(int)> pageObserver;
   std::vector<LinkHit> linkHits;

@@ -11,6 +11,7 @@
 #include <VectorFontSupport.h>
 
 #include <algorithm>
+#include <cstring>
 
 #include "Activity.h"
 #include "CatalogActivity.h"  // inkbrowser fork: wifiGraceEndNow(), wifiGraceBeforeReader() (defined in main.cpp)
@@ -22,6 +23,7 @@
 #include "boot_sleep/SleepActivity.h"
 #include "browser/OpdsBookBrowserActivity.h"
 #include "browser/WebBrowserActivity.h"
+#include "browser/WebStartPage.h"
 #include "rss/RssFeedListActivity.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/UiAppHelpers.h"
@@ -168,7 +170,10 @@ void ActivityManager::loop() {
     bool statusBarTap = false;
     if (mappedInput.hasTouch() && (currentActivity->name == "Home" || currentActivity->name == "FileBrowser" ||
                                    currentActivity->name == "Settings" || currentActivity->name == "SettingsList" ||
-                                   currentActivity->name == "NetworkModeSelection")) {
+                                   currentActivity->name == "NetworkModeSelection" ||
+                                   currentActivity->name == "WebBrowser" || currentActivity->name == "RssFeedList" ||
+                                   currentActivity->name == "ProxyPair" || currentActivity->name == "WebBookmarks" ||
+                                   currentActivity->name == "OpdsBookBrowser")) {
       int tx = 0;
       int ty = 0;
       // The header back button shares this band; its taps stay Back.
@@ -388,8 +393,8 @@ void ActivityManager::goToBrowser() {
 void ActivityManager::goToNews() { replaceActivity(std::make_unique<RssFeedListActivity>(renderer, mappedInput)); }
 
 void ActivityManager::goToWebBrowser() {
-  replaceActivity(
-      std::make_unique<WebBrowserActivity>(renderer, mappedInput, WebBrowserActivity::kDefaultStartPage));
+  // Start page: Settings -> Network -> Web start page (Google by default, an address, or the last visited page).
+  replaceActivity(std::make_unique<WebBrowserActivity>(renderer, mappedInput, WebStartPage::resolve()));
 }
 
 void ActivityManager::goToPlugins() {

@@ -20,6 +20,7 @@ enum class SettingAction {
   CustomiseStatusBar,
   ClockSettings,
   FrontlightPanel,
+  WebStartPage,
   KOReaderSync,
   OPDSBrowser,
   Network,

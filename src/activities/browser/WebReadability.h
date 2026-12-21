@@ -61,6 +61,11 @@ struct Result {
 void setEnabled(bool on);
 bool enabled();
 
+// Link rendering of the readable XHTML (read by the extractor, WebPageProbe): false (default) = links are inline
+// `<a href="ABSOLUTE_URL">text</a>` spans and no visible " [n]" suffix; true = old behaviour (" [n]" after the text).
+void setLinkSuffix(bool on);
+bool linkSuffix();
+
 // Full analysis. Never returns a node outside body's subtree.
 Result analyze(lxb_dom_node_t* body);
 
