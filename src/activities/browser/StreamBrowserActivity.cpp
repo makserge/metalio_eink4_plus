@@ -345,7 +345,10 @@ bool StreamBrowserActivity::loadPairing() {
   if (!Storage.exists(kPairingPath) || !Storage.readFileToString("STR", kPairingPath, 512, text)) return false;
   const size_t nl = text.find('\n');
   std::string addr = trimStr(text.substr(0, nl));
-  if (nl != std::string::npos) token = trimStr(text.substr(nl + 1));
+  if (nl != std::string::npos) {  // the token is line 2 only (empty in home-network mode); lines 3+ are name and type
+    const size_t nl2 = text.find('\n', nl + 1);
+    token = trimStr(text.substr(nl + 1, nl2 == std::string::npos ? std::string::npos : nl2 - nl - 1));
+  }
   wipe(text);
   if (addr.rfind("http://", 0) == 0) addr.erase(0, 7);
   while (!addr.empty() && addr.back() == '/') addr.pop_back();
