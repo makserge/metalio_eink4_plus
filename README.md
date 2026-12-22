@@ -72,9 +72,10 @@ This fork adds a web browser, a news reader and many speed and Wi-Fi changes for
 
 ### What the fork adds
 
-- **Web browser** as its own Home entry, with three ways to load a page: Direct (the reader fetches the page and shows readable text with links underlined inline), Lite (a paired proxy cleans the page and converts images to 16 levels) and Stream (a proxy renders the page in headless Chromium and sends 684x1216 frames; taps, swipes and typed text go back; supports the Home Assistant dashboard). The start page is a local file `/start.html` on the SD card (search box and links, created on first use); change it in Settings > Network > Web start page (an address, `last`, or empty for the local file). In the text viewer a tap opens a link and holding the screen opens the Links menu. Bookmarks, history, read later, forms, cookies and a back-button cache are included.
-- **Proxy pairing**: the reader finds proxies by itself with mDNS (`_einkproxy._tcp`). Home network mode needs no token for pages and Stream, and pairing is one tap. Menu: Web browser > Links > Proxy (rows Stream: Home Assistant and Stream: open address). Stream pages are rendered with a zoom, so text is large.
-- **Also**: Wi-Fi signal bars in the header; Settings > Display > Frontlight opens the light panel (brightness and warmth), and so does a tap on the status bar (top strip) on Home, File browser, Settings, the Web browser lists, News, Proxy, Bookmarks and OPDS lists; News fetches the full article page when a feed gives only a short text (at most 4 pages per feed per sync); CrossPoint `develop` merged (9 commits).
+- **Web browser** as its own Home entry. It shows pages as readable text with underlined links. A page has an address box (type an address or search words), a menu (three dots) and a page bar; a simple search form of the site is shown as a search box on page 1. The menu has bookmarks, history, saved pages for reading without Wi-Fi, reload, forms and "Show full page". The start page is a local file `/start.html` on the SD card (search box and one link, created on first use); change it in Settings > Connectivity > Web start page (an address, `last`, or empty for the local file). Cookies and a 15-minute page cache are included.
+- **Helpers for big pages** (optional): a phone app and a Home Assistant add-on that open a page in a real browser and send the reader a light version. Both can be stored. The reader chooses by itself: phone, then Home Assistant, then one direct load. Private addresses, SD files and POST forms are always loaded directly. The reader finds helpers with mDNS (`_einkproxy._tcp`); in home network mode no code is needed. Connect them in Web browser > menu > Helper for big pages.
+- **Live page** ("Show full page", needs a helper): the helper renders the real page and sends pictures of it; taps, swipes and typed text go back. A bar at the bottom has Close, Type and Refresh. It is also the way to answer a robot check, and it shows the Home Assistant dashboard (add-on only).
+- **Also**: Wi-Fi signal bars in the header; Settings > Display > Frontlight opens the light panel (brightness and warmth), and so does a tap on the status bar (top strip) on Home, File browser, Settings, the Web browser lists, News, Helper for big pages, Bookmarks and OPDS lists; News fetches the full article page when a feed gives only a short text (at most 4 pages per feed per sync); CrossPoint `develop` merged (9 commits).
 - **News**: RSS/Atom feeds and the Fever API (FreshRSS, Miniflux), offline articles, thumbnails and a retry pass for failed downloads.
 - **OPDS 2.0 first**, with cover thumbnails and refresh.
 - **Languages**: keyboard language key (EN/RU/DE); UI languages EN/RU/DE built in; hyphenation en/de/ru in this build env.
@@ -88,15 +89,15 @@ This fork adds a web browser, a news reader and many speed and Wi-Fi changes for
 
 - `../companion-android`: Android "Send to reader" app.
 - `../companion-ha`: Home Assistant custom component `inkbrowser_reader`.
-- `../companions/ha-eink-proxy`: Home Assistant add-on "E-Ink Browser Proxy" (0.2.2) for Lite and Stream mode.
-- `../companions/android-eink-proxy`: Android app with the same proxy API (port 8099).
+- `../companions/ha-eink-proxy`: Home Assistant add-on "E-Ink Browser Proxy" (0.3.1), the Home Assistant helper.
+- `../companions/android-eink-proxy`: Android app "E-ink Proxy" (0.3.0), the phone helper with the same API (port 8099).
 
 Tested on 2026-12-18:
 
 - Phone app: share and read-later list against the real reader: passed.
 - Home Assistant component installed on a real Home Assistant: 4 entities and the `send_to_reader` action: passed.
 
-The proxy modes were verified on the device. See the guide for setup.
+The helpers were verified on the device with older versions. The new browser screens were checked on the reader on 2026-12-22; the live page, the robot check and the change between helpers are not fully tested with the current versions. See the guide for setup.
 
 ### Build and flash
 
@@ -219,7 +220,7 @@ Conversion runs the firmware repo's `lib/EpdFont/scripts/fontconvert_sdcard.py` 
 ## Documentation
 
 - [User Guide](./USER_GUIDE.md)
-- [Inkbrowser guide](./docs/INKBROWSER-GUIDE.md) - Web browser (Direct, Lite, Stream), proxies, News, companion apps and Wi-Fi behaviour of this fork
+- [Inkbrowser guide](./docs/INKBROWSER-GUIDE.md) - Web browser, helpers for big pages, live page, News, companion apps and Wi-Fi behaviour of this fork
 - [Web server usage](./docs/webserver.md)
 - [Web server endpoints](./docs/webserver-endpoints.md)
 - [Project scope](./SCOPE.md)
@@ -366,7 +367,7 @@ Want to build your own device? Be sure to check out the [Silkscreen](https://sil
 
 ## Credits (inkbrowser fork for the Metalio E-Ink 4 Plus)
 
-This fork adds a web browser, News (RSS/Atom and Fever), a reader API, an optional proxy client (Lite and Stream), FB2 books and OPDS 2.0 support on top of other people's work. Thank you to:
+This fork adds a web browser, News (RSS/Atom and Fever), a reader API, an optional helper client (light pages and live page), FB2 books and OPDS 2.0 support on top of other people's work. Thank you to:
 
 **Code used in this build**
 

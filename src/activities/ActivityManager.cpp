@@ -394,7 +394,9 @@ void ActivityManager::goToNews() { replaceActivity(std::make_unique<RssFeedListA
 
 void ActivityManager::goToWebBrowser() {
   // Start page: Settings -> Network -> Web start page (Google by default, an address, or the last visited page).
-  replaceActivity(std::make_unique<WebBrowserActivity>(renderer, mappedInput, WebStartPage::resolve()));
+  auto page = std::make_unique<WebBrowserActivity>(renderer, mappedInput, WebStartPage::resolve());
+  page->setEntryPage();
+  replaceActivity(std::move(page));
 }
 
 void ActivityManager::goToPlugins() {

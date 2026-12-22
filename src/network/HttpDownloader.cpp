@@ -126,6 +126,7 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
   const std::string startOrigin = freeink::fetchOrigin(url);
   int status = 0;
   bool sinkStopped = false;
+  bool complete = false;
   if (options.wwwAuthenticateOut) options.wwwAuthenticateOut->clear();
   std::string method = options.method.empty() ? "GET" : options.method;
   std::string body = method == "GET" ? std::string() : options.body;  // our own copy: dropped on 301/302/303
@@ -133,7 +134,7 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
   for (int hop = 0; hop <= maxHops; ++hop) {
     freeink::SecureHttpClient http;
     if (!http.begin(current)) {
-      LOG_ERR("HTTP", "bad URL: %s", current.c_str());
+      LOG_ERR("HTTP", "bad URL: %s", current.substr(0, current.find('?')).c_str());
       status = 0;
       break;
     }
@@ -157,7 +158,8 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
       if (!cookie.empty()) http.addHeader("Cookie", cookie);  // never logged
     }
 
-    LOG_DBG("HTTP", "wolfSSL %s: %s", method.c_str(), current.c_str());
+    // Without the query: it may hold what was typed into a page.
+    LOG_DBG("HTTP", "wolfSSL %s: %s", method.c_str(), current.substr(0, current.find('?')).c_str());
     status = http.sendRequest(method.c_str(), reinterpret_cast<const uint8_t*>(body.data()), body.size(),
                               [&](const uint8_t* data, size_t len) {
       const int st = http.getStatus();
@@ -170,7 +172,10 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
       }
       return true;
     }, options.shouldAbort);
+    complete = status > 0 && http.responseComplete();
     if (options.wwwAuthenticateOut) *options.wwwAuthenticateOut = http.getCombinedHeader("www-authenticate");
+    if (options.responseHeaderName && options.responseHeaderOut)
+      *options.responseHeaderOut = status > 0 ? http.getHeader(options.responseHeaderName) : std::string();
     if (options.onSetCookie && status > 0) {  // also from redirect answers (a login sets its cookie on a 302)
       for (const auto& h : http.getHeaders())
         if (h.first == "set-cookie") options.onSetCookie(current, h.second);
@@ -197,6 +202,7 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
   g_lastStatus = status > 0 ? status : 0;
   g_lastRedirected = freeink::fetchOrigin(current) != startOrigin;
   if (options.statusOut) *options.statusOut = g_lastStatus;
+  if (options.completeOut) *options.completeOut = complete;
   if (options.finalUrlOut) *options.finalUrlOut = current;
   const bool errorPage = options.deliverErrorBodies && status >= 400 && status < 600;
   return ((status >= 200 && status < 300) || errorPage) && !sinkStopped;

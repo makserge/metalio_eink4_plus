@@ -675,7 +675,7 @@
   }
 
   async function deleteOpdsServer(idx) {
-    if (!await showWebConfirm('Delete this OPDS server?')) return;
+    if (!await showWebConfirm('Delete this OPDS server? The saved login and all saved OPDS lists and covers are deleted too.')) return;
     try {
       const resp = await fetch('/api/opds/delete', {
         method: 'POST',

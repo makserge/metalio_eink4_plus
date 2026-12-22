@@ -10,6 +10,7 @@
 
 #include "WebTextLayout.h"
 #include "activities/Activity.h"
+#include "components/themes/BaseTheme.h"
 #include "util/ButtonNavigator.h"
 
 // Low-RAM paged text view for the web browser (replacement for DictionaryDefinitionActivity there).
@@ -24,25 +25,28 @@ class WebTextViewActivity final : public Activity {
     (void)htmlDefinition;  // same signature as DictionaryDefinitionActivity; the input is always the readable XHTML
   }
 
-  // Extra action on hold-the-screen / Confirm (the web browser uses it for "Links"/"Address").
-  // The viewer runs `action`, then closes itself.
-  void setConfirmAction(std::string label, std::function<void()> action) {
-    confirmLabel = std::move(label);
-    confirmAction = std::move(action);
+  // Web browser look: address box and menu dots at the top, page bar at the bottom, optional search box on page 1.
+  // The callbacks only record what to do; the viewer closes itself afterwards. They run without the RenderLock.
+  struct BrowserConfig {
+    std::string addressText;  // site name, page title or the placeholder
+    bool addressIsPlaceholder = false;
+    std::string searchLabel;  // empty = no search box
+    std::function<void()> onAddress, onMenu, onSearch;
+    std::function<void(const std::string& href)> onLink;  // href as written in the text (http(s), sd: or img:N)
+  };
+  // Call before the viewer starts. Without it the viewer looks and works as for RSS articles.
+  void setBrowserMode(BrowserConfig config) {
+    browser = std::move(config);
+    browserMode = true;
   }
 
-  // A tap on a "[n]" link marker in the text runs `action(n)` (n counts from 1), then the viewer closes.
-  void setLinkAction(std::function<void(int)> action) { linkAction = std::move(action); }
-  // Text of link n (for underlining it); optional.
-  void setLinkTextLookup(std::function<const char*(int)> lookup) { linkTextOf = std::move(lookup); }
+  // Only the page bar of the browser look, with its taps (saved pages). Call before the viewer starts.
+  void setPageBar() { pageBar = true; }
 
-  // Inline links: a tap on link text of the page (`<a href>` spans of the readable XHTML) calls
-  // `handler(absoluteUrl)` after a short flash of the link. Unset = taps behave as before. The viewer does NOT
+  // Inline links without the browser look: a tap on link text (`<a href>` spans of the readable XHTML) calls
+  // `handler(absoluteUrl)` after a short flash of the link. Unset = links are plain text. The viewer does NOT
   // close itself; the handler decides (usually it opens the page and finishes this activity).
   void setLinkHandler(std::function<void(const std::string& absoluteUrl)> handler) { linkHandler = std::move(handler); }
-
-  // A tap on the header (the address line) runs `action`, then the viewer closes.
-  void setAddressAction(std::function<void()> action) { addressAction = std::move(action); }
 
   // Page to open at (0 = first). Set before the viewer starts; a page past the end shows the last page.
   void setInitialPage(int page) { currentPage = page > 0 ? page : 0; }
@@ -75,7 +79,27 @@ class WebTextViewActivity final : public Activity {
 
   std::string headerImagePath;  // empty = no picture
   int headerW = 0, headerH = 0;  // drawn size of the picture (0 = none); page 1's text starts headerH + margin lower
-  int firstPageOffset() const { return headerH > 0 ? headerH + 8 : 0; }
+  // Height taken above the text of page 1: picture, then search box.
+  int firstPageOffset() const { return pictureOffset() + (hasSearchBox() ? SEARCH_BOX_H + SEARCH_BOX_GAP : 0); }
+  int pictureOffset() const { return headerH > 0 ? headerH + 8 : 0; }
+  bool hasSearchBox() const { return browserMode && !browser.searchLabel.empty(); }
+
+  // Browser mode. Sizes are logical units; the touch cells are fixed in onEnter().
+  static constexpr int SEARCH_BOX_H = 54;
+  static constexpr int SEARCH_BOX_GAP = 16;
+  BrowserConfig browser;
+  bool browserMode = false;
+  bool pageBar = false;  // the bottom bar alone
+  bool hasBottomBar() const { return browserMode || pageBar; }
+  bool firstDrawDone = false;  // set by the render task; taps before the first frame belong to the old screen
+  Rect menuCell, addressCell, bottomBar, searchBox;
+  void layoutBars();
+  void handleBrowserTap(int tx, int ty);
+  bool openLinkAt(int tx, int ty, int reach);
+  bool turnPage(bool forward);
+  void drawTopBar() const;
+  void drawBottomBar(int page) const;
+  void drawSearchBox() const;
 
   std::string title;
   std::string text;  // readable XHTML; never copied
@@ -90,14 +114,6 @@ class WebTextViewActivity final : public Activity {
   bool layoutFailed = false;
   int currentPage = 0;
 
-  struct LinkHit {  // screen box of one "[n]" marker on the page last drawn
-    int16_t x0, y0, x1, y1;
-    int16_t ux0, ux1, uy;  // underline: the link text before the marker (when on the same line) plus the marker
-    int n;
-  };
-  std::function<const char*(int)> linkTextOf;
-  void collectLinkHits(const BodyArea& body);
-  std::function<void(int)> linkAction;
   std::function<void(const std::string&)> linkHandler;
   struct LinkBox {  // unpadded screen box of one link rect on the page last drawn
     int16_t x0, y0, x1, y1;
@@ -106,12 +122,7 @@ class WebTextViewActivity final : public Activity {
   std::vector<LinkBox> linkBoxes;
   WebText::LinkTable pageLinks;  // link rects of `lines` (same page)
   void collectLinkBoxes(const BodyArea& body);
-  bool hitTestLink(int tx, int ty, LinkBox& out) const;
-  std::function<void()> addressAction;
+  bool hitTestLink(int tx, int ty, int reach, LinkBox& out) const;
   std::function<void(int)> pageObserver;
-  std::vector<LinkHit> linkHits;
-
-  std::string confirmLabel;
-  std::function<void()> confirmAction;
   ButtonNavigator buttonNavigator;
 };

@@ -65,6 +65,9 @@ bool HalClock::utcNow(time_t& out) const {
 bool HalClock::localTime(struct tm& out) const {
   time_t utc;
   if (!cachedUtc(utc)) return false;
+  // inkbrowser fork: chip reads can keep failing while Wi-Fi is busy; count on from the last good one
+  // instead of showing a clock that stands still.
+  utc += static_cast<time_t>((millis() - _lastReadMs) / 1000);
   localtime_r(&utc, &out);
   return true;
 }

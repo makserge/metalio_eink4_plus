@@ -1,16 +1,13 @@
 #pragma once
-// inkbrowser fork: the "Read later" screen of the web browser.
-//   Row 0 ">> Fetch now": downloads every queued page, one after the other (Back cancels). If Wi-Fi is
-//          not connected it opens the Wi-Fi picker first.
-//   Next rows: the saved addresses, state Queued / Fetched (size) / Failed (reason).
-//   Tap a fetched entry: its saved page opens in the same text viewer the browser uses, no network
-//   needed. The viewer's "Links" button lists the page's links; tapping a link there adds it to the queue.
-//   Tap a failed entry: queue it again. Hold (or swipe) an entry: Fetch again / Delete / Delete all.
-// Opened from the browser's link list (see results/patches/web-readlater-hookup.patch) or from a menu.
+// inkbrowser fork: the "Saved pages" screen of the web browser.
+//   First row "Download N waiting pages", only when something waits: downloads them one after the other ("Stop", the
+//          back arrow or the home gesture ends it). If Wi-Fi is not connected it opens the Wi-Fi picker first.
+//   Next rows: the saved pages with their state and site.
+//   Tap a downloaded page: it opens in the text viewer, no network needed. A tapped link opens in the browser; Back
+//   returns to the saved page. Tap any other page: download. Hold (or swipe): Download again / Remove / Remove all.
 #include <string>
 #include <vector>
 
-#include "WebPageProbe.h"
 #include "WebReadLater.h"
 #include "activities/UiListActivity.h"
 #include "components/OptionPopup.h"
@@ -26,47 +23,46 @@ class WebReadLaterActivity final : public UiListActivity {
   void render(RenderLock&&) override;
 
  private:
-  enum class Mode : uint8_t { List, Fetching, Links };
+  enum class Mode : uint8_t { List, Fetching };
   enum class Phase : uint8_t { Announce, Run };
 
   const bool autoFetch;
   bool autoFetchPending = false;
   Mode mode = Mode::List;
   WebReadLater::Queue queue;                    // PSRAM
-  std::vector<std::string> lines;               // owned row text (2 strings per row)
-  std::vector<freeink::ui::ListItem> rows;
+  std::string lines;                            // row texts, each with its '\0' (one block)
+  std::vector<freeink::ui::ListItem> rows;      // views into `lines`
+  std::vector<int8_t> rowEntry;                 // queue index of a row, or ROW_NOTICE / ROW_DOWNLOAD
+  static constexpr int8_t ROW_NOTICE = -1, ROW_DOWNLOAD = -2;
   OptionPopup popup;
-  std::string notice;                           // last result, shown in row 0
-
-  // Offline page opened in the viewer (its link list is shown in Mode::Links).
-  WebPageStats pageStats;
-  bool showLinksAfterViewer = false;
+  std::string notice;                           // last result, shown as a first row
 
   // Fetch batch.
   Phase phase = Phase::Announce;
   bool cancelled = false;
+  bool goHomeAfter = false;                     // stopped by the home gesture
   int current = -1;                             // queue index being fetched
   int fetchTotal = 0, fetchDone = 0, fetchFailed = 0, netFailures = 0;
-  std::string status1, status2, status3;        // text of the fetching screen
-  bool wifiStarted = false;                     // this screen opened the Wi-Fi picker: restart on exit
+  std::string status1, status2, status3;        // text of the download screen
 
   int listCount() const override { return static_cast<int>(rows.size()); }
-  const char* headerTitle() const override;
+  const char* headerTitle() const override { return "Saved pages"; }
   bool preventAutoSleep() override { return mode == Mode::Fetching; }
   void buildScreen(UiScreen& screen) override;
   void activateIndex(int index) override;
   void onRowLongPress(int index) override;
 #if FREEINK_CAP_TOUCH
-  bool canSwipeDelete(int index) const override { return mode == Mode::List && index >= 1 && index <= static_cast<int>(queue.size()); }
+  bool canSwipeDelete(int index) const override { return mode == Mode::List && entryAt(index) >= 0; }
   void swipeDelete(int index) override { onRowLongPress(index); }
 #endif
   bool handleCustomInput() override;
-  void onBackButton() override;
+  void drawFooter() override;
 
-  void addRow(const std::string& label, const std::string& subtitle);
-  void finishRows();
+  int entryAt(int row) const {
+    return row >= 0 && row < static_cast<int>(rowEntry.size()) ? rowEntry[row] : ROW_NOTICE;
+  }
   void buildListRows();
-  void buildLinkRows();
+  void showNotice(std::string text);  // back to the list with this first row
   void releaseRows();
   void setStatus(std::string s1, std::string s2, std::string s3);
 
@@ -75,5 +71,8 @@ class WebReadLaterActivity final : public UiListActivity {
   void launchWifi();
   void startFetch();
   void runFetchStep();
-  void finishFetch(const std::string& message);
+  void pollStop();  // reads the touch while a download blocks this task
+  void finishFetch(const char* problem);  // nullptr = all pages were tried
+  static constexpr freeink::ui::ActionId ACTION_STOP = ACTION_USER;
+  static void onStopEvent(const freeink::ui::ActionEvent& event, void* user);
 };

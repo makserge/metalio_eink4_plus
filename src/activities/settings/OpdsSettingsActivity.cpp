@@ -9,6 +9,7 @@
 #include "OpdsServerStore.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
+#include "util/OpdsCleanup.h"
 
 namespace fui = freeink::ui;
 
@@ -172,14 +173,41 @@ void OpdsSettingsActivity::handleSelection() {
         handler);
   } else if (nav.selected == BASE_ITEMS && !isNewServer) {
     // Delete flow is only available for existing servers.
-    if (!OPDS_STORE.removeServer(static_cast<size_t>(serverIndex))) {
-      LOG_ERR("OPS", "Failed to remove OPDS server at index %d", serverIndex);
-      showSaveError = true;
-      requestUpdate();
-      return;
-    }
-    finish();
+    confirmDelete();
   }
+}
+
+void OpdsSettingsActivity::confirmDelete() {
+  const char* options[] = {tr(STR_CANCEL), tr(STR_DELETE)};
+  confirmPopup.showMessage(tr(STR_DELETE_SERVER),
+                           "The saved login and all saved OPDS lists and covers are deleted too. Your books stay.",
+                           options, 2, 0, [this](const int choice) {
+                             if (choice == 1) deleteServer();
+                           });
+  requestUpdate();
+}
+
+void OpdsSettingsActivity::deleteServer() {
+  deleting = true;
+  requestUpdateAndWait();
+  const bool removed = OpdsCleanup::removeServer(static_cast<size_t>(serverIndex));
+  deleting = false;
+  if (!removed) {
+    LOG_ERR("OPS", "Failed to remove OPDS server at index %d", serverIndex);
+    showSaveError = true;
+    requestUpdate();
+    return;
+  }
+  finish();
+}
+
+bool OpdsSettingsActivity::handleCustomInput() {
+  return confirmPopup.handleInput(mappedInput, [this] { requestUpdate(); });
+}
+
+void OpdsSettingsActivity::render(RenderLock&& lock) {
+  if (confirmPopup.processRender(renderer, mappedInput)) return;
+  UiListActivity::render(std::move(lock));
 }
 
 void OpdsSettingsActivity::buildScreen(UiScreen& screen) {
@@ -234,7 +262,9 @@ const char* OpdsSettingsActivity::headerTitle() const {
 
 void OpdsSettingsActivity::drawFooter() {
   UiListActivity::drawFooter();
-  if (showSaveError) {
+  if (deleting) {
+    GUI.drawPopup(renderer, tr(STR_CLEARING_CACHE));
+  } else if (showSaveError) {
     GUI.drawPopup(renderer, tr(STR_ERROR_GENERAL_FAILURE));
   }
 }

@@ -6,7 +6,9 @@
 #include <Logging.h>
 #include <WiFi.h>
 
-#include "WebForm.h"
+#include <cstdlib>
+#include <cstring>
+
 #include "WebProxy.h"
 #include "network/HttpDownloader.h"
 
@@ -14,14 +16,59 @@ namespace ProxyClient {
 
 namespace {
 constexpr uint32_t kVerifyTtlMs = 5 * 60 * 1000;  // /info is repeated after this much idle time
-constexpr uint32_t kReachTtlMs = 60 * 1000;       // a recent successful answer skips the TCP pre-check
+constexpr uint32_t kReachTtlMs = 10 * 1000;       // a recent successful answer skips the TCP pre-check
+constexpr uint32_t kPageTimeoutMs = 30000;        // the helpers answer within about 25 s
 constexpr size_t kMaxJson = 2048;
 
-bool g_verified = false;
-uint32_t g_verifiedAt = 0;
-uint32_t g_lastOkAt = 0;
-bool g_down = false;
-uint32_t g_downAt = 0;
+using AbortFn = std::function<bool()>;
+
+// State per stored helper; it belongs to one address + name and starts empty when another helper takes the index.
+struct Health {
+  std::string key;
+  bool verified = false;
+  bool down = false;    // last contact failed
+  bool hasOk = false;
+  bool authFailed = false;  // the last answer to the stored code was 401
+  bool mismatch = false;    // another device answered /info
+  uint32_t verifiedAt = 0;
+  uint32_t downAt = 0;
+  uint32_t lastOkAt = 0;
+};
+Health g_health[WebProxy::MAX_HELPERS];
+
+std::function<void(const std::string&)> g_progress;
+
+Health& healthOf(const int helper) {
+  Health& h = g_health[helper];
+  const std::string key = WebProxy::helperAddress(helper) + "|" + WebProxy::helperName(helper);
+  if (h.key != key) {
+    h = Health{};
+    h.key = key;
+  }
+  return h;
+}
+
+bool aborted(const AbortFn& shouldAbort) { return shouldAbort && shouldAbort(); }
+
+// delay() in short steps. False when cancelled.
+bool waitMs(uint32_t ms, const AbortFn& shouldAbort) {
+  const uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    if (aborted(shouldAbort)) return false;
+    delay(50);
+  }
+  return true;
+}
+
+// Remembers a cancel: the caller's function may report the touch only once.
+struct AbortLatch {
+  const AbortFn& fn;
+  bool hit = false;
+  bool operator()() {
+    if (!hit && fn && fn()) hit = true;
+    return hit;
+  }
+};
 
 bool splitHostPort(const std::string& hp, std::string& host, uint16_t& port) {
   const size_t c = hp.rfind(':');
@@ -32,8 +79,6 @@ bool splitHostPort(const std::string& hp, std::string& host, uint16_t& port) {
   return true;
 }
 
-std::string pct(const std::string& s) { return WebProxy::urlEncode(s); }
-
 // Message from a JSON error body {"error":"..."} (or "message"), else "HTTP <status>".
 std::string errorText(const std::string& body, int status) {
   JsonDocument doc;
@@ -41,70 +86,168 @@ std::string errorText(const std::string& body, int status) {
     const char* e = doc["error"] | doc["message"] | "";
     if (e[0]) return std::string(e).substr(0, 120);
   }
-  return "proxy answered HTTP " + std::to_string(status);
+  return "HTTP " + std::to_string(status);
 }
 
-void markDownNow() {
-  g_down = true;
-  g_downAt = millis();
-  g_verified = false;
-  LOG_INF("PXC", "host unreachable: down for %u s", (unsigned)(kDownMs / 1000));
+void markDown(const int helper) {
+  Health& h = healthOf(helper);
+  h.down = true;
+  h.downAt = millis();
+  h.verified = false;
+  h.hasOk = false;
+  LOG_INF("PXC", "helper %s is down for %u s", WebProxy::helperType(helper).c_str(), (unsigned)(kDownMs / 1000));
 }
 
-// Pre-check before anything is sent: skipped while a recent answer proves the host is up.
-Status ensureReachable(const std::string& hostPort, std::string& error) {
-  const uint32_t now = millis();
-  if (g_down && now - g_downAt < kDownMs) {
-    error = "Proxy not reachable (retrying in a few seconds)";
+void markOk(const int helper) {
+  Health& h = healthOf(helper);
+  h.down = false;
+  h.hasOk = true;
+  h.lastOkAt = millis();
+}
+
+// Reachable (skipped while a recent answer proves it) and really the stored helper (GET /info). The token is not
+// involved.
+Status ensureReady(const int helper, const AbortFn& shouldAbort, std::string& error) {
+  Health& h = healthOf(helper);
+  const std::string hostPort = WebProxy::helperAddress(helper);
+  uint32_t now = millis();
+  if (h.down && now - h.downAt < kDownMs) {
+    error = "helper is down";
     return Status::Unreachable;
   }
-  g_down = false;
-  if (g_lastOkAt != 0 && now - g_lastOkAt < kReachTtlMs) return Status::Ok;
-  if (!tcpReachable(hostPort)) {
-    markDownNow();
-    error = "Proxy not reachable: " + hostPort;
-    return Status::Unreachable;
+  if (!h.hasOk || now - h.lastOkAt >= kReachTtlMs) {
+    if (!tcpReachable(hostPort, shouldAbort)) {
+      if (aborted(shouldAbort)) return Status::Cancelled;
+      if (WiFi.status() == WL_CONNECTED) markDown(helper);  // no Wi-Fi says nothing about the helper
+      error = "helper not reachable: " + hostPort;
+      return Status::Unreachable;
+    }
   }
-  return Status::Ok;
-}
-
-// GET /info and compare with the stored pairing. The token is not involved.
-Status ensureVerified(const std::string& hostPort, std::string& error) {
-  const uint32_t now = millis();
-  if (g_verified && now - g_verifiedAt < kVerifyTtlMs) return Status::Ok;
+  now = millis();
+  if (h.verified && now - h.verifiedAt < kVerifyTtlMs) return Status::Ok;
+  h.verified = false;
   Info info;
-  if (!fetchInfo(hostPort, info, error)) {  // fetchInfo retries a lost first request itself
-    g_verified = false;
-    return Status::Failed;
+  if (!fetchInfo(hostPort, info, error, shouldAbort)) {
+    if (aborted(shouldAbort)) return Status::Cancelled;
+    markDown(helper);
+    return Status::Unreachable;
   }
-  if (info.name != WebProxy::pairedName() || info.type != WebProxy::pairedType()) {
-    error = "Another device answers at " + hostPort + " (" + info.name + "). Pair again.";
-    LOG_ERR("PXC", "pairing mismatch: got %s/%s", info.name.c_str(), info.type.c_str());
-    g_verified = false;
+  if (info.name != WebProxy::helperName(helper) || info.type != WebProxy::helperType(helper)) {
+    LOG_ERR("PXC", "another device answers: got %s/%s", info.name.c_str(), info.type.c_str());
+    error = "another device answers at " + hostPort;
+    h.mismatch = true;
     return Status::Mismatch;
   }
-  g_verified = true;
-  g_verifiedAt = millis();
+  h.verified = true;
+  h.verifiedAt = millis();
+  h.mismatch = false;
+  markOk(helper);
   return Status::Ok;
 }
 
-// Streams one authenticated GET to onData. Returns the status mapping; `status` is the HTTP status (0 = none).
-bool authGet(const std::string& pathAndQuery, uint32_t timeoutMs, const std::function<bool()>& shouldAbort,
-             const std::function<bool(const uint8_t*, size_t)>& onData, int& status) {
+// One GET to the selected helper with its token. True when a complete answer arrived (an error status is enough). The body of an error answer
+// reaches onData only with errorBodies.
+bool authGet(const std::string& pathAndQuery, const AbortFn& shouldAbort,
+             const std::function<bool(const uint8_t*, size_t)>& onData, const bool errorBodies, int& status,
+             std::string* liteHeader = nullptr) {
   status = 0;
+  bool complete = false;
   HttpDownloader::FetchOptions opt;
   opt.statusOut = &status;
+  opt.completeOut = &complete;
   opt.shouldAbort = shouldAbort;
-  opt.timeoutMs = timeoutMs;
+  opt.timeoutMs = kPageTimeoutMs;
   opt.maxRedirects = 0;
-  opt.deliverErrorBodies = true;
-  if (!WebProxy::token().empty()) opt.headers.push_back({"X-Token", WebProxy::token()});
+  opt.deliverErrorBodies = errorBodies;
+  opt.responseHeaderName = "X-Lite";
+  opt.responseHeaderOut = liteHeader;
+  const std::string token = WebProxy::token();
+  if (!token.empty()) opt.headers.push_back({"X-Token", token});
   const bool ok = HttpDownloader::fetchUrl(WebProxy::baseUrl() + pathAndQuery, onData, opt);
-  return ok && status > 0;
+  if (status == 200 || status == 401) healthOf(WebProxy::selected()).authFailed = status == 401;
+  return status == 200 ? ok && complete : status > 0;
+}
+
+Status statusOf(const int http) {
+  if (http == 200) return Status::Ok;
+  if (http == 401) return Status::AuthFailed;
+  if (http == 400 || http == 403) return Status::Refused;
+  return Status::Rejected;
+}
+
+// "chars=1200;forms=1;challenge=0"
+void parseLiteHeader(const std::string& v, LiteResult& out) {
+  const auto num = [&v](const char* key, const int fallback) {
+    const size_t p = v.find(key);
+    return p == std::string::npos ? fallback : atoi(v.c_str() + p + strlen(key));
+  };
+  out.chars = num("chars=", -1);
+  out.forms = num("forms=", 0);
+  out.challenge = num("challenge=", 0) == 1;
+}
+
+// GET /lite of the selected helper into kLiteTmpPath.
+Status fetchLite(const int helper, const std::string& url, const AbortFn& shouldAbort, std::string& error,
+                 LiteResult& out) {
+  const Status ready = ensureReady(helper, shouldAbort, error);
+  if (ready != Status::Ok) return ready;
+
+  Storage.mkdir("/.crosspoint");
+  Storage.remove(kLiteTmpPath);
+  HalFile file;
+  if (!Storage.openFileForWrite("PXC", kLiteTmpPath, file)) {
+    error = "cannot write the SD card";
+    return Status::Failed;
+  }
+  bool writeFailed = false;
+  size_t total = 0;
+  int http = 0;
+  std::string header;
+  const bool answered = authGet(
+      "/lite?url=" + WebProxy::urlEncode(url) + "&w=" + std::to_string(kLiteWidth), shouldAbort,
+      [&](const uint8_t* d, size_t n) {
+        if (file.write(d, n) != n) {
+          writeFailed = true;
+          return false;
+        }
+        total += n;
+        return true;
+      },
+      true, http, &header);
+  file.close();
+  Status result = Status::Ok;
+  if (aborted(shouldAbort)) {
+    result = Status::Cancelled;
+  } else if (writeFailed) {
+    error = "SD card write failed";
+    result = Status::Failed;
+  } else if (!answered) {
+    // We connected a moment ago, so this is a timeout / broken stream, not a dead host: not marked down.
+    healthOf(helper).verified = false;  // check /info again next time
+    healthOf(helper).hasOk = false;
+    error = "no answer in time";
+    result = Status::Failed;
+  } else {
+    markOk(helper);
+    result = statusOf(http);
+    if (result != Status::Ok) {
+      std::string body;
+      Storage.readFileToString("PXC", kLiteTmpPath, kMaxJson, body);
+      error = errorText(body, http);
+    }
+  }
+  if (result != Status::Ok) {
+    Storage.remove(kLiteTmpPath);
+    return result;
+  }
+  parseLiteHeader(header, out);
+  LOG_INF("PXC", "lite ok: %u B to SD, chars %d, forms %d, challenge %d", (unsigned)total, out.chars, out.forms,
+          (int)out.challenge);
+  return Status::Ok;
 }
 }  // namespace
 
-bool tcpReachable(const std::string& hostPort) {
+bool tcpReachable(const std::string& hostPort, const std::function<bool()>& shouldAbort) {
   if (WiFi.status() != WL_CONNECTED) return false;
   std::string host;
   uint16_t port = 0;
@@ -115,38 +258,35 @@ bool tcpReachable(const std::string& hostPort) {
   }
   // The Wi-Fi link drops some first packets (seen on the S31 after joining and after idle): try twice.
   for (int attempt = 0; attempt < 2; attempt++) {
+    if (aborted(shouldAbort) || (attempt > 0 && !waitMs(150, shouldAbort))) return false;
     WiFiClient c;
-    const bool ok = c.connect(ip, port, 3000);
+    const bool ok = c.connect(ip, port, kConnectTimeoutMs);
     c.stop();
     if (ok) return true;
-    delay(150);
   }
   return false;
 }
 
-namespace {
-std::function<void(const std::string&)> g_progress;
-}  // namespace
-
 void setProgressHandler(std::function<void(const std::string&)> handler) { g_progress = std::move(handler); }
 
-bool fetchInfo(const std::string& hostPort, Info& out, std::string& error) {
+bool fetchInfo(const std::string& hostPort, Info& out, std::string& error, const std::function<bool()>& shouldAbort) {
   std::string body;
   int status = 0;
   bool ok = false;
-  // The first request after joining Wi-Fi or after idle is often lost: up to 3 attempts with backoff
-  // (0.5 s, then 1 s), only when the proxy gave no answer at all (a real HTTP error is not retried).
-  for (int attempt = 0; attempt < 3; attempt++) {
+  // The first request after joining Wi-Fi or after idle is often lost: a second attempt, only when there was no answer
+  // at all (a real HTTP error is not repeated).
+  for (int attempt = 0; attempt < 2; attempt++) {
     if (attempt > 0) {
-      LOG_INF("PXC", "no answer to /info, retry %d of 2", attempt);
-      if (g_progress) g_progress("Proxy: no answer, attempt " + std::to_string(attempt + 1) + " of 3");
-      delay(500u << (attempt - 1));
+      LOG_INF("PXC", "no answer to /info, trying again");
+      if (g_progress) g_progress("No answer yet, trying again");
+      if (!waitMs(300, shouldAbort)) break;
     }
     body.clear();
     status = 0;
     HttpDownloader::FetchOptions opt;  // no token header on purpose
     opt.statusOut = &status;
-    opt.timeoutMs = 6000;
+    opt.shouldAbort = shouldAbort;
+    opt.timeoutMs = kInfoTimeoutMs;
     opt.maxRedirects = 0;
     opt.deliverErrorBodies = true;
     ok = HttpDownloader::fetchUrl(
@@ -157,180 +297,133 @@ bool fetchInfo(const std::string& hostPort, Info& out, std::string& error) {
           return true;
         },
         opt);
-    if (status != 0) break;  // the proxy answered (200 or an error): do not retry
+    if (status != 0) break;  // the helper answered (200 or an error)
   }
-  if (!ok || status != 200) {
-    error = status ? errorText(body, status) : "No answer after 3 attempts";
+  if (status == 0) {
+    error = "No answer.";
     return false;
   }
   JsonDocument doc;
-  if (deserializeJson(doc, body)) {
-    error = "Proxy /info answer unreadable";
-    return false;
+  if (ok && status == 200 && !deserializeJson(doc, body)) {
+    out.name = doc["name"] | "";
+    out.type = doc["type"] | "";
+    out.version = doc["version"] | "";
+    out.haReady = doc["ha_ready"] | true;
+    out.auth = doc["auth"] | true;
+    if (!out.name.empty() && !out.type.empty()) return true;
   }
-  out.name = doc["name"] | "";
-  out.type = doc["type"] | "";
-  out.version = doc["version"] | "";
-  out.haReady = doc["ha_ready"] | true;
-  out.auth = doc["auth"] | true;
-  if (out.name.empty() || out.type.empty()) {
-    error = "This is not an e-ink proxy";
-    return false;
-  }
-  return true;
+  LOG_INF("PXC", "/info of %s: status %d, not a helper", hostPort.c_str(), status);
+  error = "There is no helper at this address.";
+  return false;
 }
 
 bool checkToken(const std::string& hostPort, const std::string& token, std::string& error) {
-  std::string body;
   int status = 0;
   HttpDownloader::FetchOptions opt;
   opt.statusOut = &status;
   opt.timeoutMs = 4000;
   opt.maxRedirects = 0;
-  opt.deliverErrorBodies = true;
   opt.headers.push_back({"X-Token", token});
-  // Empty url: a proxy with the right token answers 400, a wrong token 401/403 (no page is fetched).
-  const bool ok = HttpDownloader::fetchUrl(
+  // Empty url: a helper answers 400 to the right token and 401 to a wrong one (no page is fetched).
+  HttpDownloader::fetchUrl(
       "http://" + hostPort + "/lite?url=&w=" + std::to_string(kLiteWidth),
-      [&](const uint8_t* d, size_t n) {
-        if (body.size() + n > kMaxJson) return true;  // keep draining
-        body.append(reinterpret_cast<const char*>(d), n);
-        return true;
-      },
-      opt);
-  if (!ok || status == 0) {
-    error = "No answer from the proxy";
+      [](const uint8_t*, size_t) { return true; }, opt);
+  if (status == 0) {
+    error = "No answer.";
     return false;
   }
-  if (status == 401 || status == 403) {
-    error = "Wrong token";
+  if (status == 401) {
+    error = "That code did not match.";
     return false;
   }
   return true;
 }
 
-Status fetchLite(const std::string& url, const std::function<bool()>& shouldAbort, std::string& error) {
-  error.clear();
-  if (!WebProxy::isLite()) {
-    error = "No proxy paired";
-    return Status::NotPaired;
+Status fetchLiteAny(const std::string& url, const std::function<bool()>& shouldAbort, std::string& error,
+                    LiteResult& out) {
+  out = LiteResult{};
+  error = "no helper stored";
+  const int before = WebProxy::selected();
+  AbortLatch latch{shouldAbort};
+  const AbortFn abort = [&latch] { return latch(); };
+  Status last = Status::NotPaired;
+  bool authFailed = false;
+  static const char* const kOrder[] = {"android", "ha"};
+  for (const char* type : kOrder) {
+    const int i = WebProxy::helperIndexOf(type);
+    if (i < 0) continue;
+    WebProxy::select(i);
+    last = fetchLite(i, url, abort, error, out);
+    if (last == Status::Ok) {
+      out.helper = i;
+      return last;
+    }
+    if (last == Status::Cancelled) error = "cancelled";
+    LOG_INF("PXC", "helper %s: %s", type, error.c_str());
+    if (last == Status::Cancelled || last == Status::Refused) break;
+    if (last == Status::AuthFailed) authFailed = true;
   }
-  const std::string hostPort = WebProxy::address();
-  Status s = ensureReachable(hostPort, error);
-  if (s != Status::Ok) return s;
-  s = ensureVerified(hostPort, error);
-  if (s != Status::Ok) return s;  // token not sent
+  WebProxy::select(before);
+  if (authFailed && last != Status::Cancelled) return Status::AuthFailed;
+  return last;
+}
 
-  Storage.mkdir("/.crosspoint");
-  Storage.remove(kLiteTmpPath);
-  HalFile file;
-  if (!Storage.openFileForWrite("PXC", kLiteTmpPath, file)) {
-    error = "Cannot write the SD card";
-    return Status::Failed;
+Status acquire(const int helper, const std::function<bool()>& shouldAbort, std::string& error) {
+  error = "no helper stored";
+  AbortLatch latch{shouldAbort};
+  const AbortFn abort = [&latch] { return latch(); };
+  const int count = WebProxy::helperCount();
+  if (helper >= count) return Status::NotPaired;
+  const int first = helper >= 0 ? helper : WebProxy::selected();
+  Status last = Status::NotPaired;
+  for (int k = 0; k < (helper >= 0 ? 1 : count); k++) {
+    const int i = (first + k) % count;
+    if (WebProxy::helperName(i).empty()) continue;  // an old-style proxy cannot do this
+    const Status s = ensureReady(i, abort, error);
+    if (s == Status::Ok) WebProxy::select(i);
+    if (s == Status::Ok || s == Status::Cancelled) return s;
+    last = s;
   }
-  bool writeFailed = false;
-  size_t total = 0;
-  int status = 0;
-  const bool answered = authGet(
-      "/lite?url=" + pct(url) + "&w=" + std::to_string(kLiteWidth), 30000, shouldAbort,
-      [&](const uint8_t* d, size_t n) {
-        if (file.write(d, n) != n) {
-          writeFailed = true;
-          return false;
-        }
-        total += n;
-        return true;
-      },
-      status);
-  file.close();
-  if (shouldAbort && shouldAbort()) {
-    Storage.remove(kLiteTmpPath);
-    error = "cancelled";
-    return Status::Cancelled;
-  }
-  if (writeFailed) {
-    Storage.remove(kLiteTmpPath);
-    error = "SD card write failed";
-    return Status::Failed;
-  }
-  if (!answered) {
-    Storage.remove(kLiteTmpPath);
-    // We connected a moment ago, so this is a timeout / broken stream, not a dead host: not marked down.
-    g_verified = false;  // check /info again next time
-    error = "The proxy did not answer in time";
-    return Status::Failed;
-  }
-  g_lastOkAt = millis();
-  if (status != 200) {
-    std::string body;
-    Storage.readFileToString("PXC", kLiteTmpPath, kMaxJson, body);
-    Storage.remove(kLiteTmpPath);
-    error = errorText(body, status);
-    if (status == 401 || status == 403) error = "Wrong or expired token. Pair again (>> Proxy).";
-    LOG_INF("PXC", "lite HTTP %d: %s", status, error.c_str());
-    return Status::Rejected;
-  }
-  LOG_INF("PXC", "lite ok: %u B to SD", (unsigned)total);
-  return Status::Ok;
+  return last;
+}
+
+bool isDown(const int helper) { return helper >= 0 && helper < WebProxy::helperCount() && healthOf(helper).down; }
+
+bool needsCode(const int helper) {
+  if (helper < 0 || helper >= WebProxy::helperCount()) return false;
+  const Health& h = healthOf(helper);
+  return h.authFailed || h.mismatch;
+}
+
+void noteAuthFailed() {
+  const int helper = WebProxy::selected();
+  if (helper >= 0) healthOf(helper).authFailed = true;
 }
 
 Status fetchImage(const std::string& imageUrl, const int width, const std::function<bool()>& shouldAbort,
                   const std::function<bool(const uint8_t*, size_t)>& onData, std::string& error) {
-  error.clear();
-  if (!WebProxy::isLite()) {
-    error = "No proxy paired";
-    return Status::NotPaired;
-  }
-  const std::string hostPort = WebProxy::address();
-  Status s = ensureReachable(hostPort, error);
-  if (s != Status::Ok) return s;
-  s = ensureVerified(hostPort, error);
-  if (s != Status::Ok) return s;
-  // A rewritten address already is "http://host:port/img?..."; take its path and query (the token header
-  // is sent in any case, and only to the paired host).
-  std::string path;
-  const std::string base = WebProxy::baseUrl();
-  if (imageUrl.rfind(base + "/img?", 0) == 0) {
-    path = imageUrl.substr(base.size());
-  } else if (imageUrl.rfind("/img?", 0) == 0) {
-    path = imageUrl;
-  } else {
-    path = "/img?u=" + pct(imageUrl) + "&w=" + std::to_string(width);
-  }
-  std::string body;
-  int status = 0;
-  const bool answered = authGet(
-      path, 30000, shouldAbort,
-      [&](const uint8_t* d, size_t n) {
-        if (status != 0 && status != 200) return true;  // never true while streaming; kept for safety
-        return onData(d, n);
-      },
-      status);
-  if (shouldAbort && shouldAbort()) {
+  AbortLatch latch{shouldAbort};
+  const AbortFn abort = [&latch] { return latch(); };
+  const Status ready = acquire(-1, abort, error);
+  if (ready != Status::Ok) return ready;
+  int http = 0;
+  const bool answered = authGet("/img?u=" + WebProxy::urlEncode(imageUrl) + "&w=" + std::to_string(width), abort,
+                                onData, false, http);
+  if (latch.hit) {
     error = "cancelled";
     return Status::Cancelled;
   }
   if (!answered) {
-    error = "The proxy did not answer in time";
+    error = "no answer in time";
     return Status::Failed;
   }
-  g_lastOkAt = millis();
-  if (status != 200) {
-    error = "proxy answered HTTP " + std::to_string(status);
-    return Status::Rejected;
-  }
-  return Status::Ok;
-}
-
-std::string modeLabel() {
-  if (!WebProxy::isLite()) return "";
-  return "Lite (" + WebProxy::pairedName() + ")";
+  markOk(WebProxy::selected());
+  if (http != 200) error = "HTTP " + std::to_string(http);
+  return statusOf(http);
 }
 
 void reset() {
-  g_verified = false;
-  g_down = false;
-  g_lastOkAt = 0;
+  for (Health& h : g_health) h = Health{};
 }
 
 }  // namespace ProxyClient

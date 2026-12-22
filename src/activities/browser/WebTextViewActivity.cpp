@@ -1,7 +1,9 @@
 #include "WebTextViewActivity.h"
 
-#include <FontCacheManager.h>
+#include <Arduino.h>
 #include <Bitmap.h>
+#include <FontCacheManager.h>
+#include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
@@ -10,17 +12,55 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <cstring>
 
 #include "CrossPointSettings.h"
 #include "HapticFeedback.h"
 #include "activities/reader/ReaderUtils.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/UITheme.h"
+#include "components/UiAppHelpers.h"
+#include "components/icons/opdsIcons.h"
+#include "components/icons/readerToolbarIcons.h"
+#include "components/icons/search32.h"
+#include "fontIds.h"
 
 namespace {
 constexpr size_t SD_FONT_CHUNK = 1536;  // source bytes preloaded per page for SD card fonts
+
+// Browser mode, logical units.
+constexpr int STATUS_STRIP_BOTTOM = 44;  // no touch target above this line
+constexpr int BACK_CELL_W = 64;          // header back button plus its touch padding
+constexpr int MENU_CELL_W = 58;
+constexpr int ADDRESS_BOX_H = 42;
+constexpr int BOTTOM_BAR_H = 52;  // visible part, above the bezel inset
+constexpr int BOX_RADIUS = 8;
+constexpr int SEARCH_ICON_SIZE = 22;
+constexpr int LINK_REACH_PANEL_PX = 24;
+constexpr unsigned long PAGE_COUNT_BUDGET_MS = 150;  // per frame, to show "Page 1 of 3" on short pages
+
+bool inside(const Rect& r, const int x, const int y) {
+  return x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
 }
+
+void drawIconIn(const GfxRenderer& renderer, const freeink::Icon& icon, const int cx, const int cy, const int size) {
+  auto target = makeUiTarget(renderer);
+  target.bitmap(freeink::ui::Rect{static_cast<int16_t>(cx - size / 2), static_cast<int16_t>(cy - size / 2),
+                                  static_cast<int16_t>(size), static_cast<int16_t>(size)},
+                freeink::ui::bitmapFromIcon(icon), freeink::ui::BitmapMode::Contain);
+}
+
+// Outlined box with the search glyph and one line of text.
+void drawInputBox(const GfxRenderer& renderer, const Rect& box, const char* label, const bool placeholder) {
+  constexpr int PAD = 10;
+  renderer.drawRoundedRect(box.x, box.y, box.width, box.height, 1, BOX_RADIUS, true);
+  drawIconIn(renderer, icon_search_32, box.x + PAD + SEARCH_ICON_SIZE / 2, box.y + box.height / 2, SEARCH_ICON_SIZE);
+  const auto style = placeholder ? EpdFontFamily::REGULAR : EpdFontFamily::BOLD;
+  const int textX = box.x + PAD + SEARCH_ICON_SIZE + 8;
+  const std::string shown = renderer.truncatedText(UI_12_FONT_ID, label, box.x + box.width - PAD - textX, style);
+  renderer.drawText(UI_12_FONT_ID, textX, box.y + (box.height - renderer.getLineHeight(UI_12_FONT_ID)) / 2,
+                    shown.c_str(), true, style);
+}
+}  // namespace
 
 // Measures through the GfxRenderer with the four faces of this view.
 class WebTextViewActivity::RendererMetrics final : public WebText::Metrics {
@@ -76,7 +116,8 @@ void WebTextViewActivity::onEnter() {
       f.close();
     }
   }
-  layoutFailed = area.width <= 0 || area.height <= 0;
+  if (hasBottomBar()) layoutBars();
+  layoutFailed = area.width <= 0 || area.height - firstPageOffset() <= 0;
   if (layoutFailed) LOG_ERR("WTV", "Invalid viewport %dx%d", area.width, area.height);
   requestUpdate();
 }
@@ -98,11 +139,26 @@ WebTextViewActivity::BodyArea WebTextViewActivity::bodyArea() const {
   const int x = contentLeft + metrics.contentSidePadding;
   const int y = std::max(top, isInverted ? metrics.buttonHintsHeight : 0) + metrics.topPadding + metrics.headerHeight +
                 metrics.verticalSpacing;
-  // One body line is reserved at the bottom for the "Hold the screen" hint.
-  const int hintRow = confirmAction ? renderer.getLineHeight(SETTINGS.getReaderFontId(), SETTINGS.getReaderLineCompression()) : 0;
-  const int bottomArea = std::max(bottom, metrics.buttonHintsHeight) + metrics.verticalSpacing + hintRow;
+  const int bottomArea = hasBottomBar() ? bottom + BOTTOM_BAR_H + 8
+                                        : std::max(bottom, metrics.buttonHintsHeight) + metrics.verticalSpacing;
   return {x, y, renderer.getScreenWidth() - contentLeft - contentRight - 2 * metrics.contentSidePadding,
           renderer.getScreenHeight() - y - bottomArea};
+}
+
+// Touch cells of the bars and the search box. Uses `area`, so bodyArea() comes first.
+void WebTextViewActivity::layoutBars() {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  const int x0 = area.x - metrics.contentSidePadding;
+  const int x1 = area.x + area.width + metrics.contentSidePadding;
+  const int headerBottom = area.y - metrics.verticalSpacing;
+  const int cellTop = headerBottom - metrics.topPadding - metrics.headerHeight + STATUS_STRIP_BOTTOM;
+  menuCell = Rect(x1 - MENU_CELL_W, cellTop, MENU_CELL_W, headerBottom - cellTop);
+  addressCell = Rect(x0 + BACK_CELL_W, cellTop, x1 - x0 - BACK_CELL_W - MENU_CELL_W, headerBottom - cellTop);
+  // The cells reach down to the glass edge, over the part hidden by the bezel.
+  bottomBar = Rect(x0, renderer.getScreenHeight() - bottom - BOTTOM_BAR_H, x1 - x0, BOTTOM_BAR_H + bottom);
+  searchBox = Rect(area.x, area.y + pictureOffset() + 2, area.width, SEARCH_BOX_H);
 }
 
 void WebTextViewActivity::prepareSdFonts(const size_t from) {
@@ -126,7 +182,7 @@ bool WebTextViewActivity::layoutAt(const size_t index) {
   const bool reachedEnd =
       WebText::layoutPage(text.c_str(), text.size(), starts[index], metrics, area.width,
                           index == 0 ? area.height - firstPageOffset() : area.height, lines, next,
-                          linkHandler ? &pageLinks : nullptr);
+                          browserMode || linkHandler ? &pageLinks : nullptr);
   if (index + 1 == starts.size() && !ended) {
     if (reachedEnd) {
       ended = true;
@@ -148,126 +204,133 @@ bool WebTextViewActivity::ensurePage(const size_t index) {
   return index < starts.size();
 }
 
+bool WebTextViewActivity::turnPage(const bool forward) {
+  auto page = std::atomic_ref(currentPage);
+  if (forward) {
+    bool ok;
+    {
+      RenderLock lock;  // blocks while a refresh is drawing; may lay out the page after the current one
+      ok = ensurePage(static_cast<size_t>(page.load()) + 1);
+    }
+    if (!ok) return false;
+    page++;
+  } else {
+    if (page.load() <= 0) return false;
+    page--;
+  }
+  if (pageObserver) pageObserver(page.load());
+  requestUpdate();
+  return true;
+}
+
+// Opens the link at (or within `reach` of) a tap. True when a link was hit.
+bool WebTextViewActivity::openLinkAt(const int tx, const int ty, const int reach) {
+  LinkBox hit{};
+  {
+    RenderLock lock;
+    if (!hitTestLink(tx, ty, reach, hit)) return false;
+    // flash: a 2 px frame around the link, shown at once
+    const int pad = 3;
+    const int x = hit.x0 - pad, y = hit.y0 - pad, w = hit.x1 - hit.x0 + 2 * pad, h = hit.y1 - hit.y0 + 2 * pad;
+    renderer.fillRect(x, y, w, 2, true);
+    renderer.fillRect(x, y + h - 2, w, 2, true);
+    renderer.fillRect(x, y, 2, h, true);
+    renderer.fillRect(x + w - 2, y, 2, h, true);
+    renderer.displayBuffer();
+  }
+  const std::string url = WebText::linkUrl(text.c_str(), text.size(), hit.tagOff);
+  const auto& handler = browserMode ? browser.onLink : linkHandler;
+  if (!url.empty() && handler) {
+    haptic_feedback::touchAction();
+    handler(url);
+    if (browserMode) {
+      finish();
+      return true;
+    }
+  }
+  requestUpdate();  // redraws the page without the frame if the viewer stays
+  return true;
+}
+
+// Bars first, then the search box and links, so a near link never takes a bar tap; the rest turns pages.
+void WebTextViewActivity::handleBrowserTap(const int tx, const int ty) {
+  const auto choose = [this](const std::function<void()>& action) {
+    if (!action) return;
+    haptic_feedback::touchAction();
+    action();
+    finish();
+  };
+  if (browserMode && inside(menuCell, tx, ty)) {
+    choose(browser.onMenu);
+    return;
+  }
+  if (browserMode && inside(addressCell, tx, ty)) {
+    choose(browser.onAddress);
+    return;
+  }
+  if (ty < menuCell.y + menuCell.height) return;  // rest of the header
+  if (ty >= bottomBar.y) {
+    // Thirds: previous, page number (not a button), next. turnPage() refuses where no chevron is drawn.
+    const int third = bottomBar.width / 3;
+    const bool prev = tx < bottomBar.x + third;
+    const bool next = tx >= bottomBar.x + bottomBar.width - third;
+    if ((prev || next) && turnPage(next)) haptic_feedback::touchAction();
+    return;
+  }
+  if (hasSearchBox() && std::atomic_ref(currentPage).load() == 0) {
+    constexpr int PAD = 5;
+    const Rect touch(searchBox.x - PAD, searchBox.y - PAD, searchBox.width + 2 * PAD, searchBox.height + 2 * PAD);
+    if (inside(touch, tx, ty)) {
+      choose(browser.onSearch);
+      return;
+    }
+  }
+  const int reach = static_cast<int>(LINK_REACH_PANEL_PX / renderer.uiScale() + 0.5f);
+  if (openLinkAt(tx, ty, reach)) return;
+  if (turnPage(tx >= renderer.getScreenWidth() / 3)) haptic_feedback::touchAction();
+}
+
 void WebTextViewActivity::loop() {
   if (layoutFailed) {
     finish();
     return;
   }
-  int sx = 0;
-  int sy = 0;
-  const bool longPress = confirmAction && mappedInput.wasScreenLongPress(sx, sy);
-  const bool headerLongPress = longPress && HeaderBackTapTarget::containsUnpadded(sx, sy);
-  if (headerLongPress || mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    finish();
-    return;
-  }
-  if (confirmAction && longPress) {  // touch screens have no Confirm button: hold the text
-    haptic_feedback::touchAction(true);
-    confirmAction();
-    finish();
-    return;
-  }
-  if (confirmAction && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    confirmAction();
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     finish();
     return;
   }
 
-  auto page = std::atomic_ref(currentPage);
-  const auto turn = [this, &page](const bool forward) {
-    if (forward) {
-      bool ok;
-      {
-        RenderLock lock;  // blocks while a refresh is drawing; may lay out the page after the current one
-        ok = ensurePage(static_cast<size_t>(page.load()) + 1);
-      }
-      if (!ok) return false;
-      page++;
-    } else {
-      if (page.load() <= 0) return false;
-      page--;
-    }
-    if (pageObserver) pageObserver(page.load());
-    requestUpdate();
-    return true;
-  };
-
-  if (addressAction) {  // tap on the header = address line: type a new address
-    int hx = 0;
-    int hy = 0;
-    if (mappedInput.wasScreenTapped(hx, hy) && hy < area.y && !HeaderBackTapTarget::contains(hx, hy)) {
-      haptic_feedback::touchAction();
-      addressAction();
-      finish();
-      return;
-    }
-  }
-
-  if (linkHandler) {  // a tap on inline link text (checked before the page-turn tap zones)
+  if (hasBottomBar()) {  // does not depend on the reader's touch settings
     int tx = 0;
     int ty = 0;
-    if (mappedInput.wasScreenTapped(tx, ty) && ty >= area.y) {
-      LinkBox hit{};
-      bool found;
-      {
-        RenderLock lock;
-        found = hitTestLink(tx, ty, hit);
-        if (found) {  // flash: a 2 px frame around the link, shown at once
-          const int pad = 3;
-          const int x = hit.x0 - pad, y = hit.y0 - pad, w = hit.x1 - hit.x0 + 2 * pad, h = hit.y1 - hit.y0 + 2 * pad;
-          renderer.fillRect(x, y, w, 2, true);
-          renderer.fillRect(x, y + h - 2, w, 2, true);
-          renderer.fillRect(x, y, 2, h, true);
-          renderer.fillRect(x + w - 2, y, 2, h, true);
-          renderer.displayBuffer();
-        }
+    if (std::atomic_ref(firstDrawDone).load()) {
+      if (mappedInput.wasScreenTapped(tx, ty)) {
+        handleBrowserTap(tx, ty);
+        return;
       }
-      if (found) {
-        const std::string url = WebText::linkUrl(text.c_str(), text.size(), hit.tagOff);
-        if (!url.empty()) {
-          haptic_feedback::touchAction();
-          linkHandler(url);
-          requestUpdate();  // redraws the page without the frame if the handler stayed here
-          return;
-        }
-        requestUpdate();
-      }
-    }
-  }
-
-  if (linkAction && !linkHandler) {  // a tap on a "[n]" marker opens that link (checked before the page-turn tap zones)
-    int tx = 0;
-    int ty = 0;
-    if (mappedInput.wasScreenTapped(tx, ty)) {
-      int hit = 0;
-      {
-        RenderLock lock;
-        for (const auto& h : linkHits) {
-          if (tx >= h.x0 && tx < h.x1 && ty >= h.y0 && ty < h.y1) {
-            hit = h.n;
-            break;
-          }
-        }
-      }
-      if (hit > 0) {
-        haptic_feedback::touchAction();
-        linkAction(hit);
-        finish();
+      const auto dir = mappedInput.wasSwipe();
+      if (dir == MappedInputManager::SwipeDir::Left || dir == MappedInputManager::SwipeDir::Right) {
+        if (turnPage(dir == MappedInputManager::SwipeDir::Left)) haptic_feedback::touchAction();
         return;
       }
     }
-  }
-
-  const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, false, /*reserveReaderMenuTap=*/false);
-  if (touch.prev || touch.next) {
-    if (turn(touch.next)) haptic_feedback::touchAction();
-    return;
+  } else {
+    if (linkHandler) {  // a tap on inline link text (checked before the page-turn tap zones)
+      int tx = 0;
+      int ty = 0;
+      if (mappedInput.wasScreenTapped(tx, ty) && ty >= area.y && openLinkAt(tx, ty, 24)) return;
+    }
+    const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, false, /*reserveReaderMenuTap=*/false);
+    if (touch.prev || touch.next) {
+      if (turnPage(touch.next)) haptic_feedback::touchAction();
+      return;
+    }
   }
   const auto frontButtons = ReaderUtils::getFrontPageTurnButtons(mappedInput);
   buttonNavigator.onPressAndContinuous({MappedInputManager::Button::PageForward, frontButtons.next},
-                                       [&turn] { turn(true); });
+                                       [this] { turnPage(true); });
   buttonNavigator.onPressAndContinuous({MappedInputManager::Button::PageBack, frontButtons.previous},
-                                       [&turn] { turn(false); });
+                                       [this] { turnPage(false); });
 
   // Idle: lay out one more page per tick so the page count becomes known. Never blocks a refresh.
   if (!ended) {
@@ -290,15 +353,15 @@ void WebTextViewActivity::collectLinkBoxes(const BodyArea& body) {
   }
 }
 
-// Link under a tap: inside a box padded by 8 px, else the nearest box within 24 px.
-bool WebTextViewActivity::hitTestLink(const int tx, const int ty, LinkBox& out) const {
+// Link under a tap: the nearest box within `reach`.
+bool WebTextViewActivity::hitTestLink(const int tx, const int ty, const int reach, LinkBox& out) const {
   long best = -1;
   for (const auto& b : linkBoxes) {
     const long dx = tx < b.x0 ? b.x0 - tx : (tx >= b.x1 ? tx - b.x1 + 1 : 0);
     const long dy = ty < b.y0 ? b.y0 - ty : (ty >= b.y1 ? ty - b.y1 + 1 : 0);
-    if (dx > 24 || dy > 24) continue;
+    if (dx > reach || dy > reach) continue;
     const long d2 = dx * dx + dy * dy;
-    if (d2 > 24L * 24L) continue;
+    if (d2 > static_cast<long>(reach) * reach) continue;
     if (best < 0 || d2 < best) {
       best = d2;
       out = b;
@@ -307,53 +370,41 @@ bool WebTextViewActivity::hitTestLink(const int tx, const int ty, LinkBox& out) 
   return best >= 0;
 }
 
-// Finds every "[digits]" marker of the lines on this page and keeps its (padded) screen box for taps.
-void WebTextViewActivity::collectLinkHits(const BodyArea& body) {
-  linkHits.clear();
-  if (!linkAction) return;
-  char buf[WebText::MAX_LINE_BYTES + 1];
-  for (const auto& line : lines) {
-    if (line.len == 0) continue;
-    WebText::decode(text.c_str() + line.start, line.len, buf, sizeof(buf));
-    const int font = fontFor(line.face);
-    const auto style = styleFor(line.face);
-    const int lineH = renderer.getLineHeight(font, compression);
-    for (char* p = buf; *p; p++) {
-      if (*p != '[') continue;
-      char* q = p + 1;
-      int n = 0;
-      while (*q >= '0' && *q <= '9' && n < 100000) n = n * 10 + (*q++ - '0');
-      if (q == p + 1 || *q != ']' || n <= 0) continue;
-      const char saveStart = *p;
-      *p = '\0';
-      const int x0 = body.x + line.x + renderer.getTextAdvanceX(font, buf, style);
-      *p = saveStart;
-      const char saveEnd = q[1];
-      q[1] = '\0';
-      const int x1 = body.x + line.x + renderer.getTextAdvanceX(font, buf, style);
-      q[1] = saveEnd;
-      const int y = body.y + line.y;
-      // Underline the marker, and the link text just before it when that text is on this line.
-      int ux0 = x0;
-      const char* lt = linkTextOf ? linkTextOf(n) : "";
-      const size_t ltLen = lt ? std::strlen(lt) : 0;
-      const size_t before = static_cast<size_t>(p - buf);  // bytes of this line before the marker
-      if (ltLen > 0 && before > ltLen && p[-1] == ' ' && std::strncmp(p - 1 - ltLen, lt, ltLen) == 0) {
-        char* start = p - 1 - ltLen;
-        const char saved = *start;
-        *start = '\0';
-        ux0 = body.x + line.x + renderer.getTextAdvanceX(font, buf, style);
-        *start = saved;
-      }
-      if (linkHits.size() < 64) {
-        linkHits.push_back({static_cast<int16_t>(ux0 - 24), static_cast<int16_t>(y - 8),
-                            static_cast<int16_t>(x1 + 24), static_cast<int16_t>(y + lineH + 8),
-                            static_cast<int16_t>(ux0), static_cast<int16_t>(x1), static_cast<int16_t>(y + lineH + 2),
-                            n});
-      }
-      p = q;
-    }
+void WebTextViewActivity::drawTopBar() const {
+  // In line with the back arrow (its rect was recorded by drawHeader just before).
+  const int cellMid = addressCell.y + addressCell.height / 2;
+  const int mid = HeaderBackTapTarget::w > 0 ? HeaderBackTapTarget::y + HeaderBackTapTarget::h / 2 : cellMid;
+  const int boxMax = addressCell.y + addressCell.height - ADDRESS_BOX_H - 6;
+  const int boxY = std::min(mid - ADDRESS_BOX_H / 2, boxMax);
+  drawInputBox(renderer, Rect(addressCell.x, boxY, addressCell.width, ADDRESS_BOX_H), browser.addressText.c_str(),
+               browser.addressIsPlaceholder);
+  drawIconIn(renderer, icon_reader_more_24, menuCell.x + menuCell.width / 2, boxY + ADDRESS_BOX_H / 2, 28);
+}
+
+void WebTextViewActivity::drawBottomBar(const int page) const {
+  constexpr int ICON = 32;
+  renderer.drawLine(0, bottomBar.y, renderer.getScreenWidth() - 1, bottomBar.y, true);
+  const int mid = bottomBar.y + BOTTOM_BAR_H / 2;
+  const int third = bottomBar.width / 3;
+  const int pages = static_cast<int>(starts.size());  // all pages only when `ended`
+  if (page > 0) drawIconIn(renderer, icon_page_prev_32, bottomBar.x + third / 2, mid, ICON);
+  if (!ended || page + 1 < pages) {
+    drawIconIn(renderer, icon_page_next_32, bottomBar.x + bottomBar.width - third / 2, mid, ICON);
   }
+  if (ended && pages <= 1) return;
+  char label[32];
+  if (ended) {
+    snprintf(label, sizeof(label), "Page %d of %d", page + 1, pages);
+  } else {
+    snprintf(label, sizeof(label), "Page %d", page + 1);
+  }
+  const int w = renderer.getTextWidth(UI_12_FONT_ID, label);
+  renderer.drawText(UI_12_FONT_ID, bottomBar.x + (bottomBar.width - w) / 2,
+                    mid - renderer.getLineHeight(UI_12_FONT_ID) / 2, label);
+}
+
+void WebTextViewActivity::drawSearchBox() const {
+  drawInputBox(renderer, searchBox, browser.searchLabel.c_str(), /*placeholder=*/true);
 }
 
 void WebTextViewActivity::drawBody(const BodyArea& body) const {
@@ -366,6 +417,7 @@ void WebTextViewActivity::drawBody(const BodyArea& body) const {
 }
 
 void WebTextViewActivity::render(RenderLock&&) {
+  if (starts.empty()) return;  // a late draw request of the screen below can arrive before onEnter()
   int page = std::atomic_ref(currentPage).load();
   if (!ensurePage(static_cast<size_t>(page)) && static_cast<size_t>(page) >= starts.size()) {
     // A restored page index (setInitialPage) past the end of the text: show the last page.
@@ -373,13 +425,18 @@ void WebTextViewActivity::render(RenderLock&&) {
     std::atomic_ref(currentPage).store(page);
   }
   const size_t index = std::min<size_t>(static_cast<size_t>(page), starts.size() - 1);
+  if (hasBottomBar()) {  // count a short text to its end now, so the bar can say "Page 1 of 3"
+    const unsigned long t0 = millis();
+    while (!ended && millis() - t0 < PAGE_COUNT_BUDGET_MS) {
+      if (!layoutAt(starts.size() - 1)) break;
+    }
+  }
   layoutAt(index);
-  BodyArea textArea = area;  // page 1 with a picture: text starts below it
-  if (index == 0 && headerH > 0) {
+  BodyArea textArea = area;  // page 1 with a picture or search box: text starts below it
+  if (index == 0 && firstPageOffset() > 0) {
     textArea.y += firstPageOffset();
     textArea.height -= firstPageOffset();
   }
-  collectLinkHits(textArea);
   collectLinkBoxes(textArea);
   renderer.clearScreen();
 
@@ -393,14 +450,24 @@ void WebTextViewActivity::render(RenderLock&&) {
   const int contentWidth = renderer.getScreenWidth() - hintGutterWidth;
   const int contentY = isInverted ? metrics.buttonHintsHeight : 0;
 
-  char counter[24] = {};
-  if (ended) {
-    if (starts.size() > 1) snprintf(counter, sizeof(counter), "%d/%u", page + 1, static_cast<unsigned>(starts.size()));
+  const Rect header{contentX, contentY + metrics.topPadding, contentWidth, metrics.headerHeight};
+  if (browserMode) {
+    GUI.drawHeader(renderer, header, "");  // empty, not nullptr: keeps the back arrow
+    drawTopBar();
+    if (index == 0 && hasSearchBox()) drawSearchBox();
   } else {
-    snprintf(counter, sizeof(counter), "%d/?", page + 1);
+    char counter[24] = {};
+    if (pageBar) {
+      // the bar shows the page number
+    } else if (ended) {
+      if (starts.size() > 1) {
+        snprintf(counter, sizeof(counter), "%d/%u", page + 1, static_cast<unsigned>(starts.size()));
+      }
+    } else {
+      snprintf(counter, sizeof(counter), "%d/?", page + 1);
+    }
+    GUI.drawHeader(renderer, header, title.c_str(), counter[0] ? counter : nullptr);
   }
-  GUI.drawHeader(renderer, Rect{contentX, contentY + metrics.topPadding, contentWidth, metrics.headerHeight},
-                 title.c_str(), counter[0] ? counter : nullptr);
 
   if (index == 0 && headerH > 0) {  // picture, centered at the top of page 1 (1-bit part of the cached BMP)
     HalFile f;
@@ -424,19 +491,15 @@ void WebTextViewActivity::render(RenderLock&&) {
     drawBody(textArea);
   }
 
-  for (const auto& h : linkHits) renderer.drawLine(h.ux0, h.uy, h.ux1, h.uy, true);  // underline the links
   for (const auto& b : linkBoxes) renderer.drawLine(b.x0, b.y1 + 1, b.x1, b.y1 + 1, true);  // inline links
 
-  const bool hasNext = !ended || static_cast<size_t>(page) + 1 < starts.size();
-  const auto labels = mappedInput.mapLabels(tr(STR_BACK), confirmAction ? confirmLabel.c_str() : "",
-                                            (page > 0 ? "<" : ""), (hasNext ? ">" : ""));
-  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-  if (confirmAction) {
-    const std::string hint = "Hold the screen: " + confirmLabel;
-    const int hintFont = fonts[WebText::FACE_BODY];
-    const int hintLineHeight = renderer.getLineHeight(hintFont, compression);
-    renderer.drawText(hintFont, area.x, renderer.getScreenHeight() - hintLineHeight - 2, hint.c_str(), true,
-                      EpdFontFamily::BOLD);
+  if (hasBottomBar()) {
+    drawBottomBar(page);
+  } else {
+    const bool hasNext = !ended || static_cast<size_t>(page) + 1 < starts.size();
+    const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", (page > 0 ? "<" : ""), (hasNext ? ">" : ""));
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   }
   renderer.displayBuffer();
+  std::atomic_ref(firstDrawDone).store(true);
 }

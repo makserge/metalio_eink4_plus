@@ -7,6 +7,9 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 
 #include <SecureHttpClient.h>
@@ -69,8 +72,8 @@ bool nameIs(const lxb_char_t* name, size_t len, const char* s) { return strlen(s
 // Elements whose whole subtree is not page content.
 bool isSkipped(const lxb_char_t* n, size_t len) {
   static const char* const kSkip[] = {"script", "style",  "noscript", "template", "head",   "nav",   "footer",
-                                      "aside",  "form",   "svg",      "iframe",   "button", "select", "input",
-                                      "textarea", "canvas", "audio",  "video",    "object", "embed", "map"};
+                                      "aside",  "svg",    "iframe",   "button",   "select", "input", "textarea",
+                                      "canvas", "audio",  "video",    "object",   "embed",  "map"};
   for (const char* s : kSkip)
     if (nameIs(n, len, s)) return true;
   return false;
@@ -150,13 +153,13 @@ struct Extract {
   bool lastUnsupported = false;
   std::vector<WebLink>* list = nullptr;
   std::vector<WebImageInfo>* images = nullptr;
-  int linkDepth = 0;  // > 0 while walking the children of a listed <a>
+  int linkDepth = 0;  // > 0 while walking the children of an <a> that becomes a link
   std::string base;
-  size_t flushes = 0;
+  bool fromHelper = false;     // HTML of a helper: pictures point to its /img?u=<original address>
+  bool inlineActions = false;  // see WebPageProbe::run
   bool reader = false;  // walking roots chosen by WebReadability: clutter (share bars, comments) inside is skipped
 
   void flush() {
-    flushes++;
     size_t a = 0, b = para.size();
     while (a < b && para[a] == ' ') a++;
     while (b > a && para[b - 1] == ' ') b--;
@@ -207,7 +210,7 @@ struct Extract {
       if (spacePending && !para.empty()) para += ' ';
       spacePending = false;
       if (cp >= 0x2190 && cp <= 0x2193) {  // arrows
-        static const char kArrow[4] = {'<', '^', '>', 'v'};
+        static const char* const kArrow[4] = {"&lt;", "^", "&gt;", "v"};
         para += kArrow[cp - 0x2190];
         lastUnsupported = false;
         continue;
@@ -244,17 +247,107 @@ std::string unescapeXml(std::string t) {
   return t;
 }
 
-// Absolute http(s) address for a link, or "" when it is not worth listing.
-std::string absoluteLink(const std::string& base, const std::string& href) {
+// Address for the log, without the query: it may hold what was typed into a form.
+std::string logUrl(const std::string& url) { return url.substr(0, url.find('?')); }
+
+// Absolute http(s) address for a link or picture, or "" when there is none. Other schemes are never returned, so a page
+// cannot reach local files ("sd:") or the private "img:" links.
+std::string absoluteLink(const std::string& base, const std::string& raw) {
+  std::string href;
+  href.reserve(raw.size());
+  size_t a = 0, b = raw.size();
+  while (a < b && static_cast<unsigned char>(raw[a]) <= 0x20) a++;
+  while (b > a && static_cast<unsigned char>(raw[b - 1]) <= 0x20) b--;
+  for (size_t i = a; i < b; i++) {
+    const unsigned char c = static_cast<unsigned char>(raw[i]);
+    if (c == ' ')
+      href += "%20";
+    else if (c > 0x20)  // line breaks inside an address are ignored, like browsers do
+      href += raw[i];
+  }
   if (href.empty() || href[0] == '#') return "";
-  if (href.rfind("javascript:", 0) == 0 || href.rfind("mailto:", 0) == 0 || href.rfind("tel:", 0) == 0 ||
-      href.rfind("data:", 0) == 0)
+  const size_t colon = href.find_first_of(":/?#");
+  if (colon != std::string::npos && href[colon] == ':') {  // it has a scheme
+    for (size_t i = 0; i < colon; i++)
+      if (href[i] >= 'A' && href[i] <= 'Z') href[i] = static_cast<char>(href[i] + 32);
+    if (href.rfind("http://", 0) == 0 || href.rfind("https://", 0) == 0) return href;
     return "";
-  if (href.rfind("http://", 0) == 0 || href.rfind("https://", 0) == 0) return href;
-  if (base.rfind("http", 0) != 0) return "";  // relative link on an SD file: no base address
+  }
+  if (base.rfind("http://", 0) != 0 && base.rfind("https://", 0) != 0) return "";  // SD file: no base address
+  if (href[0] == '?') return base.substr(0, base.find_first_of("?#")) + href;
   std::string out;
   if (!freeink::SecureHttpClient::resolveUrl(base, href, out)) return "";
   return out;
+}
+
+// Address of an <a>, "" when it stays plain text.
+std::string linkTarget(const Extract& ex, const std::string& href) {
+  std::string url;
+  if (ex.inlineActions && ex.base.rfind("sd:", 0) == 0 && href.rfind("sd:/", 0) == 0)
+    url = href;
+  else
+    url = absoluteLink(ex.base, href);
+  return url.size() <= WebPageProbe::MAX_LINK_URL_BYTES ? url : std::string();
+}
+
+// A helper rewrites pictures to "/img?u=<address>&w=..&t=..": gives back the address. Other addresses are unchanged.
+std::string originalPicture(const std::string& src) {
+  const size_t q = src.find("/img?");
+  if (q == std::string::npos) return src;
+  size_t p = q + 5;
+  while (p < src.size() && src.compare(p, 2, "u=") != 0) {
+    p = src.find('&', p);
+    if (p == std::string::npos) return src;
+    p++;
+  }
+  if (p >= src.size()) return src;
+  p += 2;
+  const size_t end = std::min(src.find('&', p), src.size());
+  const auto hex = [](const char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::string out;
+  for (; p < end; p++) {
+    if (src[p] == '%' && p + 2 < end && hex(src[p + 1]) >= 0 && hex(src[p + 2]) >= 0) {
+      out += static_cast<char>(hex(src[p + 1]) * 16 + hex(src[p + 2]));
+      p += 2;
+    } else {
+      out += src[p] == '+' ? ' ' : src[p];
+    }
+  }
+  return out;
+}
+
+// The address as it goes into an href attribute.
+std::string escapeHref(const std::string& url) {
+  std::string esc;
+  esc.reserve(url.size() + 16);
+  for (const char c : url) {
+    if (c == '&') esc += "&amp;";
+    else if (c == '<') esc += "&lt;";
+    else if (c == '>') esc += "&gt;";
+    else if (c == '"') esc += "%22";
+    else esc += c;
+  }
+  return esc;
+}
+
+// Makes the text added to ex.para since `from` a link (without the blanks around it). False when there is none.
+bool wrapLink(Extract& ex, const size_t from, const std::string& href) {
+  size_t b = from, e = ex.para.size();
+  while (b < e && ex.para[b] == ' ') b++;
+  while (e > b && ex.para[e - 1] == ' ') e--;
+  if (e <= b) return false;
+  ex.para.insert(e, "</a>");
+  ex.para.insert(b, "<a href=\"" + escapeHref(href) + "\">");
+  return true;
+}
+
+bool endsWithLink(const std::string& para) {
+  return para.size() >= 4 && para.compare(para.size() - 4, 4, "</a>") == 0;
 }
 
 std::string attrValue(lxb_dom_element_t* el, const char* name) {
@@ -263,38 +356,53 @@ std::string attrValue(lxb_dom_element_t* el, const char* name) {
   return v ? std::string(reinterpret_cast<const char*>(v), n) : std::string();
 }
 
-// <img>: a marker line "[image N: alt]" in the text and an entry in ex.images. The browser lists the entries
-// after the links; opening one shows the picture full screen (WebImageActivity). Inside a link the marker stays
-// inline, so the link keeps a text and its number.
+// <img>: "Picture: description" as a paragraph of its own, a link to "img:N" when the viewer handles it (N = index in
+// ex.images). Inside a link it is plain text of that link and not listed.
 void addImage(lxb_dom_element_t* el, Extract& ex) {
   std::string lazy = attrValue(el, "data-src");
   if (lazy.empty()) lazy = attrValue(el, "data-original");
   if (lazy.empty()) lazy = attrValue(el, "data-lazy-src");
   std::string srcset = attrValue(el, "srcset");
   if (srcset.empty()) srcset = attrValue(el, "data-srcset");
-  const std::string src = WebImageLogic::pickSource(attrValue(el, "src"), lazy, srcset);
+  std::string src = WebImageLogic::pickSource(attrValue(el, "src"), lazy, srcset);
   if (src.empty()) return;
+  if (ex.fromHelper) src = originalPicture(src);
   const std::string url = absoluteLink(ex.base, src);  // "" for data:, javascript:, '#', or no base address
+  std::string check = url;
+  if (ex.fromHelper) {  // the helper converts formats that the reader cannot read itself
+    const size_t end = std::min(check.find_first_of("?#"), check.size());
+    if (end >= 5 && (check.compare(end - 5, 5, ".webp") == 0 || check.compare(end - 5, 5, ".avif") == 0))
+      check.erase(end - 5, 5);
+  }
   const std::string alt = attrValue(el, "alt");
-  if (WebImageLogic::shouldSkipImage(url, WebImageLogic::parseDimension(attrValue(el, "width")),
+  if (WebImageLogic::shouldSkipImage(check, WebImageLogic::parseDimension(attrValue(el, "width")),
                                      WebImageLogic::parseDimension(attrValue(el, "height")), alt,
                                      attrValue(el, "style")))
     return;
-  ex.images->push_back({url, WebImageLogic::shortAlt(alt)});
-  const std::string marker = WebImageLogic::imageMarker(static_cast<int>(ex.images->size()), alt);
-  const char* const prevTag = ex.tag;
-  if (ex.linkDepth == 0) {
-    ex.flush();  // text before the picture ends its paragraph; the marker gets a line of its own
-    ex.tag = "p";
-  } else if (!ex.para.empty()) {
+  const std::string desc = WebImageLogic::shortAlt(alt);
+  const std::string text = desc.empty() ? std::string("Picture") : "Picture: " + desc;
+  if (ex.linkDepth > 0) {
     ex.spacePending = true;
+    ex.addText(text.data(), text.size());  // escapes and drops glyphs the font cannot draw
+    ex.spacePending = true;
+    return;
   }
-  ex.addText(marker.data(), marker.size());  // escapes and drops glyphs the font cannot draw
-  if (ex.linkDepth == 0) {
-    ex.flush();
-    ex.tag = prevTag;
-  }
+  if (ex.images->size() >= WebImageLogic::MAX_PAGE_IMAGES) return;
+  const char* const prevTag = ex.tag;
+  ex.flush();
+  ex.tag = "p";
+  ex.addText(text.data(), text.size());
+  if (ex.inlineActions) wrapLink(ex, 0, "img:" + std::to_string(ex.images->size()));
+  ex.images->push_back({url, desc});
+  ex.flush();
+  ex.tag = prevTag;
 }
+
+std::string textOf(lxb_dom_node_t* firstChild, size_t maxBytes = 160);
+
+// Some sites wrap the whole page in one <form>: its text is page text. A small form is only controls and captions; the
+// browser offers it separately (WebPageStats::forms).
+constexpr size_t MIN_WRAPPER_FORM_TEXT = 500;
 
 // single: walk only `n` itself (a root chosen by WebReadability), not the siblings that follow it.
 void walk(lxb_dom_node_t* n, Extract& ex, int depth, bool single = false) {
@@ -321,58 +429,46 @@ void walk(lxb_dom_node_t* n, Extract& ex, int depth, bool single = false) {
         continue;
       }
       if (nameIs(name, len, "img")) {
-        if (ex.images && ex.images->size() < WebImageLogic::MAX_PAGE_IMAGES) addImage(el, ex);
+        if (ex.images) addImage(el, ex);
         continue;
       }
-      if (hrefAttr && ex.list && ex.list->size() < WebPageProbe::MAX_LINKS) {
-        const size_t startPara = ex.para.size();
-        const size_t f0 = ex.flushes;
-        ex.linkDepth++;
+      if (nameIs(name, len, "form") &&
+          textOf(lxb_dom_node_first_child(n), MIN_WRAPPER_FORM_TEXT + 1).size() < MIN_WRAPPER_FORM_TEXT)
+        continue;
+      std::string href;
+      if (hrefAttr && ex.list && ex.linkDepth == 0)
+        href = linkTarget(ex, std::string(reinterpret_cast<const char*>(hrefAttr), alen));
+      if (!href.empty()) {
+        if (endsWithLink(ex.para)) ex.spacePending = true;  // links that only CSS keeps apart
+        const size_t start = ex.para.size();
+        ex.linkDepth++;  // blocks inside do not end the paragraph, so the link stays in one piece
         if (depth < 120) walk(lxb_dom_node_first_child(n), ex, depth + 1);
         ex.linkDepth--;
-        if (ex.flushes == f0 && ex.para.size() > startPara) {
-          std::string text = ex.para.substr(startPara);
+        const bool listed = ex.list->size() < WebPageProbe::MAX_LINKS && href.size() < 300;
+        std::string text = listed ? ex.para.substr(start) : std::string();
+        if (wrapLink(ex, start, href) && listed) {
           size_t a = 0;
           while (a < text.size() && text[a] == ' ') a++;
           text.erase(0, a);
           while (!text.empty() && text.back() == ' ') text.pop_back();
-          const std::string url = absoluteLink(ex.base, std::string(reinterpret_cast<const char*>(hrefAttr), alen));
-          if (!text.empty() && !url.empty() && url.size() < 300) {
-            text = unescapeXml(text);
-            if (text.size() > 48) {  // cut at a UTF-8 boundary
-              size_t cut = 48;
-              while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) cut--;
-              text.resize(cut);
-              text += "...";
-            }
-            ex.list->push_back({url, text});
-            // Inline link span (tapped directly on the page); the old " [n]" suffix only when asked for.
-            {
-              size_t b = startPara;
-              while (b < ex.para.size() && ex.para[b] == ' ') b++;
-              size_t e = ex.para.size();
-              while (e > b && ex.para[e - 1] == ' ') e--;
-              std::string esc;
-              esc.reserve(url.size() + 16);
-              for (const char c : url) {
-                if (c == '&') esc += "&amp;";
-                else if (c == '<') esc += "&lt;";
-                else if (c == '>') esc += "&gt;";
-                else if (c == '"') esc += "%22";
-                else esc += c;
-              }
-              if (e > b) {
-                ex.para.insert(e, "</a>");
-                ex.para.insert(b, "<a href=\"" + esc + "\">");
-              }
-              if (WebReadability::linkSuffix()) ex.para += " [" + std::to_string(ex.list->size()) + "]";
-            }
+          text = unescapeXml(text);
+          if (text.size() > 48) {  // cut at a UTF-8 boundary
+            size_t cut = 48;
+            while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) cut--;
+            text.resize(cut);
+            text += "...";
           }
+          ex.list->push_back({href, text});
+          if (WebReadability::linkSuffix()) ex.para += " [" + std::to_string(ex.list->size()) + "]";
         }
         continue;
       }
       const char* bt = blockTag(name, len);
-      if (bt[0]) {
+      if (bt[0] && ex.linkDepth > 0) {
+        ex.spacePending = true;
+        if (depth < 120) walk(lxb_dom_node_first_child(n), ex, depth + 1);
+        ex.spacePending = true;
+      } else if (bt[0]) {
         ex.flush();
         const char* prev = ex.tag;
         ex.tag = bt;
@@ -438,7 +534,7 @@ void formText(lxb_dom_node_t* n, std::string& out, size_t maxBytes, int depth) {
   }
 }
 
-std::string textOf(lxb_dom_node_t* firstChild, size_t maxBytes = 160) {
+std::string textOf(lxb_dom_node_t* firstChild, size_t maxBytes) {
   std::string s;
   formText(firstChild, s, maxBytes, 0);
   if (s.size() >= maxBytes)  // may end inside a UTF-8 character: drop the multi-byte tail
@@ -698,7 +794,7 @@ void packArena(WebPageStats& out, const std::vector<WebLink>& links, const std::
   }
 }
 
-// ---- proxy (inkbrowser fork): the same fields filled from the JSON of GET /v1/page, POST /v1/submit -----------
+// ---- proxy (inkbrowser fork): the same fields filled from the JSON of GET /v1/page of an old-style proxy ------
 
 // ArduinoJson pool in PSRAM: the answer holds up to 256 KB of text.
 struct PsramJsonAllocator : ArduinoJson::Allocator {
@@ -706,23 +802,6 @@ struct PsramJsonAllocator : ArduinoJson::Allocator {
   void deallocate(void* p) override { heap_caps_free(p); }
   void* reallocate(void* p, size_t n) override { return heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM); }
 };
-
-void jsonEscapeAppend(std::string& out, const std::string& s) {
-  static const char hex[] = "0123456789abcdef";
-  for (const char ch : s) {
-    const unsigned char c = static_cast<unsigned char>(ch);
-    if (c == '"' || c == '\\') {
-      out += '\\';
-      out += ch;
-    } else if (c < 0x20) {
-      out += "\\u00";
-      out += hex[c >> 4];
-      out += hex[c & 15];
-    } else {
-      out += ch;
-    }
-  }
-}
 
 WebFieldType proxyFieldType(const char* t) {
   static const struct {
@@ -742,28 +821,15 @@ WebFieldType proxyFieldType(const char* t) {
 enum class ProxyOutcome { Done, Fallback };  // Done: `out` holds the result (ok or error). Fallback: try direct.
 
 ProxyOutcome runViaProxy(const std::string& url, WebPageStats& out, std::string* readableOut,
-                         const std::function<bool()>& shouldAbort, const WebPageRequest* request) {
-  const bool post = request && request->method == "POST";
+                         const std::function<bool()>& shouldAbort) {
   const uint32_t t0 = millis();
-  std::string path, json;
-  if (post) {
-    json.reserve(request->body.size() + url.size() + request->contentType.size() + 96);
-    json += "{\"action\":\"";
-    jsonEscapeAppend(json, url);
-    json += "\",\"method\":\"POST\",\"content_type\":\"";
-    jsonEscapeAppend(json, request->contentType);
-    json += "\",\"body\":\"";
-    jsonEscapeAppend(json, request->body);
-    json += "\"}";
-    path = "/v1/submit";
-  } else {
-    path = "/v1/page?url=" + WebProxy::urlEncode(url);
-  }
-  LOG_INF("WEB", "proxy %s %s (%u B body)", post ? "submit" : "page", url.c_str(), (unsigned)json.size());
+  std::string json;
+  LOG_INF("WEB", "old-style proxy: %s", logUrl(url).c_str());
 
   WebProxy::Body body;
   int status = 0;
-  const bool answered = WebProxy::request(path, post, json, shouldAbort, 30000, body, status, 1024 * 1024);
+  const bool answered = WebProxy::request("/v1/page?url=" + WebProxy::urlEncode(url), false, json, shouldAbort, 30000,
+                                          body, status, 1024 * 1024);
   if (shouldAbort && shouldAbort()) {
     out.error = "cancelled";
     return ProxyOutcome::Done;
@@ -776,11 +842,6 @@ ProxyOutcome runViaProxy(const std::string& url, WebPageStats& out, std::string*
   }
   if (status != 200) {
     LOG_INF("WEB", "proxy HTTP %d%s", status, status == 401 ? " (wrong or missing token)" : "");
-    // A POST the proxy did process must not be sent a second time; 400/401 mean it was refused unseen.
-    if (post && status != 400 && status != 401) {
-      out.error = "proxy error (HTTP " + std::to_string(status) + ")";
-      return ProxyOutcome::Done;
-    }
     return ProxyOutcome::Fallback;
   }
 
@@ -793,20 +854,11 @@ ProxyOutcome runViaProxy(const std::string& url, WebPageStats& out, std::string*
   out.parseMs = millis() - t1;
   if (err) {
     LOG_ERR("WEB", "proxy JSON error: %s (%u B)", err.c_str(), (unsigned)bodyBytes);
-    if (post) {
-      out.error = "proxy answer unreadable";
-      return ProxyOutcome::Done;
-    }
     return ProxyOutcome::Fallback;
   }
   if (!(doc["ok"] | false)) {
     const char* e = doc["error"] | "proxy error";
     LOG_INF("WEB", "proxy says ok=false: %s", e);
-    if (post) {
-      out.error = e;
-      out.httpStatus = doc["http_status"] | 0;
-      return ProxyOutcome::Done;
-    }
     return ProxyOutcome::Fallback;
   }
 
@@ -819,6 +871,7 @@ ProxyOutcome runViaProxy(const std::string& url, WebPageStats& out, std::string*
     while (tl > 0 && (static_cast<unsigned char>(title[tl]) & 0xC0) == 0x80) tl--;
   }
   out.title.assign(title, tl);
+  out.viaHelper = true;
   out.httpStatus = doc["http_status"] | 200;
 
   std::vector<WebLink> links;
@@ -888,17 +941,16 @@ ProxyOutcome runViaProxy(const std::string& url, WebPageStats& out, std::string*
   out.ok = true;
   LOG_INF("WEB",
           "proxy ok: %s http %d, %u B json, readable %u B, links %u, images %u, forms %u, total %lu ms (parse %lu ms), "
-          "title [%s]",
-          out.finalUrl.c_str(), out.httpStatus, (unsigned)bodyBytes, (unsigned)rl, (unsigned)out.linkList.size(),
-          (unsigned)out.imageList.size(), (unsigned)out.forms.size(), (unsigned long)out.fetchMs,
-          (unsigned long)out.parseMs, out.title.c_str());
+          "title %u B",
+          logUrl(out.finalUrl).c_str(), out.httpStatus, (unsigned)bodyBytes, (unsigned)rl,
+          (unsigned)out.linkList.size(), (unsigned)out.imageList.size(), (unsigned)out.forms.size(), (unsigned long)out.fetchMs,
+          (unsigned long)out.parseMs, (unsigned)out.title.size());
   return ProxyOutcome::Done;
 }
 }  // namespace
 
-// Network context for the log: what the local network gave us, what the host resolves to and
-// whether a raw TCP connect to it works. Helps tell a router/DNS problem from a device problem.
-static void logNetContext(const std::string& url) {
+// What the local network gave us, for the log.
+static void logNetContext() {
   wifi_ap_record_t ap;
   if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
     LOG_INF("WEB", "net: ap rssi %d ch %d/%d auth %d phy b%d g%d n%d ax%d country %c%c", (int)ap.rssi, (int)ap.primary,
@@ -908,28 +960,183 @@ static void logNetContext(const std::string& url) {
   LOG_INF("WEB", "net: ip %s gw %s mask %s dns %s / %s", WiFi.localIP().toString().c_str(),
           WiFi.gatewayIP().toString().c_str(), WiFi.subnetMask().toString().c_str(), WiFi.dnsIP(0).toString().c_str(),
           WiFi.dnsIP(1).toString().c_str());
-  const bool https = url.rfind("https://", 0) == 0;
-  size_t a = url.find("://");
-  if (a == std::string::npos) return;
-  a += 3;
-  size_t b = url.find_first_of("/:", a);
-  std::string host = url.substr(a, b == std::string::npos ? std::string::npos : b - a);
-  IPAddress ip;
-  uint32_t t = millis();
-  const int dnsOk = WiFi.hostByName(host.c_str(), ip);
-  LOG_INF("WEB", "net: dns %s -> %s ok=%d in %lu ms", host.c_str(), ip.toString().c_str(), dnsOk,
-          (unsigned long)(millis() - t));
-  if (!dnsOk || true) return;  // raw TCP probe below is disabled: it added up to 6 s to every load
-  WiFiClient c;
-  t = millis();
-  const bool conn = c.connect(ip, https ? 443 : 80, 6000);
-  LOG_INF("WEB", "net: raw tcp connect to %s:%d ok=%d in %lu ms", ip.toString().c_str(), https ? 443 : 80, (int)conn,
-          (unsigned long)(millis() - t));
-  c.stop();
+}
+
+// ---- page charset -----------------------------------------------------------------------------------------------
+namespace {
+bool validUtf8(const uint8_t* d, const size_t n) {
+  for (size_t i = 0; i < n;) {
+    const uint8_t c = d[i];
+    size_t cl = 0;
+    if (c < 0x80) cl = 1;
+    else if (c >= 0xC2 && c < 0xE0) cl = 2;
+    else if (c >= 0xE0 && c < 0xF0) cl = 3;
+    else if (c >= 0xF0 && c < 0xF5) cl = 4;
+    if (cl == 0 || i + cl > n) return false;
+    for (size_t k = 1; k < cl; k++)
+      if ((d[i + k] & 0xC0) != 0x80) return false;
+    i += cl;
+  }
+  return true;
+}
+
+enum class Charset : uint8_t { Other, Cp1251, Cp1252, Koi8r };
+
+// Value after "charset=" in `s` (Content-Type header or the start of the page).
+Charset charsetIn(const std::string& s) {
+  size_t p = 0;
+  while ((p = s.find("charset", p)) != std::string::npos) {
+    p += 7;
+    size_t q = p;
+    while (q < s.size() && s[q] == ' ') q++;
+    if (q >= s.size() || s[q] != '=') continue;
+    q++;
+    while (q < s.size() && (s[q] == ' ' || s[q] == '"' || s[q] == '\'')) q++;
+    static const struct {
+      const char* name;
+      Charset cs;
+    } kNames[] = {{"windows-1251", Charset::Cp1251}, {"cp1251", Charset::Cp1251},      {"x-cp1251", Charset::Cp1251},
+                  {"windows-1252", Charset::Cp1252}, {"iso-8859-1", Charset::Cp1252},  {"latin1", Charset::Cp1252},
+                  {"us-ascii", Charset::Cp1252},     {"koi8-r", Charset::Koi8r},       {"koi8-u", Charset::Koi8r}};
+    size_t e = q;
+    while (e < s.size() && (isalnum(static_cast<unsigned char>(s[e])) || s[e] == '-' || s[e] == '_')) e++;
+    const std::string name = s.substr(q, e - q);
+    for (const auto& k : kNames)
+      if (name == k.name) return k.cs;
+    return Charset::Other;
+  }
+  return Charset::Other;
+}
+
+uint16_t codePoint(const Charset cs, const uint8_t c) {
+  static const uint16_t k1252[32] = {
+      0x20AC, 0x81, 0x201A, 0x192,  0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152,
+      0x8D, 0x17D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A,
+      0x153, 0x9D, 0x17E, 0x178};
+  static const uint16_t k1251[64] = {
+      0x402,  0x403,  0x201A, 0x453,  0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x409, 0x2039, 0x40A,
+      0x40C,  0x40B,  0x40F,  0x452,  0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x98,  0x2122,
+      0x459,  0x203A, 0x45A,  0x45C,  0x45B,  0x45F,  0xA0,   0x40E,  0x45E,  0x408,  0xA4,  0x490,  0xA6,
+      0xA7,   0x401,  0xA9,   0x404,  0xAB,   0xAC,   0xAD,   0xAE,   0x407,  0xB0,   0xB1,  0x406,  0x456,
+      0x491,  0xB5,   0xB6,   0xB7,   0x451,  0x2116, 0x454,  0xBB,   0x458,  0x405,  0x455, 0x457};
+  // KOI8 letters 0xC0-0xDF as offsets from U+0430; 0xE0-0xFF are the capitals.
+  static const uint8_t kKoi[32] = {30, 0,  1,  22, 4,  5,  20, 3,  21, 8, 9,  10, 11, 12, 13, 14,
+                                   15, 31, 16, 17, 18, 19, 6,  2,  28, 27, 7,  24, 29, 25, 23, 26};
+  if (c < 0x80) return c;
+  switch (cs) {
+    case Charset::Cp1251:
+      return c >= 0xC0 ? 0x410 + (c - 0xC0) : k1251[c - 0x80];
+    case Charset::Koi8r:
+      if (c >= 0xE0) return 0x410 + kKoi[c - 0xE0];
+      if (c >= 0xC0) return 0x430 + kKoi[c - 0xC0];
+      return c == 0xA3 ? 0x451 : c == 0xB3 ? 0x401 : c == 0x9A ? 0xA0 : ' ';  // the rest are box drawing signs
+    default:
+      return c >= 0xA0 ? c : k1252[c - 0x80];
+  }
+}
+
+size_t putUtf8(const uint16_t cp, uint8_t* o) {  // o may be nullptr: only the size
+  if (cp < 0x80) {
+    if (o) o[0] = static_cast<uint8_t>(cp);
+    return 1;
+  }
+  if (cp < 0x800) {
+    if (o) {
+      o[0] = static_cast<uint8_t>(0xC0 | (cp >> 6));
+      o[1] = static_cast<uint8_t>(0x80 | (cp & 0x3F));
+    }
+    return 2;
+  }
+  if (o) {
+    o[0] = static_cast<uint8_t>(0xE0 | (cp >> 12));
+    o[1] = static_cast<uint8_t>(0x80 | ((cp >> 6) & 0x3F));
+    o[2] = static_cast<uint8_t>(0x80 | (cp & 0x3F));
+  }
+  return 3;
+}
+
+// Lexbor reads UTF-8 only: converts a page in a single-byte charset (named by the server or by <meta>). `buf` is
+// replaced (PSRAM). Text that already is UTF-8 stays as it is, whatever the page says.
+void toUtf8(uint8_t*& buf, size_t& len, const std::string& contentType) {
+  if (validUtf8(buf, len)) return;
+  Charset cs = Charset::Other;
+  const std::string header = lowerOf(contentType);
+  if (header.find("charset") != std::string::npos)
+    cs = charsetIn(header);
+  else
+    cs = charsetIn(lowerOf(std::string(reinterpret_cast<const char*>(buf), std::min<size_t>(len, 4096))));
+  if (cs == Charset::Other) return;
+  size_t need = 0;
+  for (size_t i = 0; i < len; i++) need += putUtf8(codePoint(cs, buf[i]), nullptr);
+  auto* nb = static_cast<uint8_t*>(heap_caps_malloc(need + 1, MALLOC_CAP_SPIRAM));
+  if (!nb) return;
+  size_t o = 0;
+  for (size_t i = 0; i < len; i++) o += putUtf8(codePoint(cs, buf[i]), nb + o);
+  nb[o] = 0;
+  LOG_INF("WEB", "charset converted: %u -> %u B", (unsigned)len, (unsigned)o);
+  heap_caps_free(buf);
+  buf = nb;
+  len = o;
+}
+
+// "" when it cannot be read (wrong charset); callers then show the site name.
+std::string cleanTitle(const lxb_char_t* t, const size_t n) {
+  if (!t || !validUtf8(t, n)) return "";
+  const std::string title(reinterpret_cast<const char*>(t), n);
+  if (title.find("\xEF\xBF\xBD") != std::string::npos) return "";
+  return WebFormCodec::cleanText(title, 120);
+}
+
+bool isHttp(const std::string& url) { return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0; }
+
+WebError errorOfStatus(const int status) {
+  if (status == 404 || status == 410) return WebError::NotFound;
+  if (status == 0 || status >= 500 || status == 408 || status == 429) return WebError::Network;
+  return WebError::Other;
+}
+
+bool enoughHeapForTls() {
+  const size_t free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  const size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  if (free >= HttpDownloader::MIN_TLS_FREE_HEAP && block >= HttpDownloader::MIN_TLS_MAX_ALLOC) return true;
+  LOG_ERR("WEB", "heap too low for https: free=%u max block=%u", (unsigned)free, (unsigned)block);
+  return false;
+}
+
+// Something a person can fill in or choose.
+bool hasVisibleField(const std::vector<WebForm>& forms) {
+  for (const auto& f : forms)
+    for (const auto& ff : f.fields)
+      if (ff.type != WebFieldType::Hidden && ff.type != WebFieldType::Submit) return true;
+  return false;
+}
+}  // namespace
+
+bool WebPageProbe::isPrivateUrl(const std::string& url) {
+  const size_t a = url.find("://");
+  if (a == std::string::npos) return false;
+  std::string host = lowerOf(url.substr(a + 3, url.find_first_of("/?#", a + 3) - (a + 3)));
+  if (host.find('@') != std::string::npos) return true;  // carries a user name, maybe a password
+  if (!host.empty() && host[0] == '[') return true;      // IPv6 literal
+  const size_t colon = host.find(':');
+  if (colon != std::string::npos) host.resize(colon);
+  while (!host.empty() && host.back() == '.') host.pop_back();
+  if (host.find('.') == std::string::npos) return true;  // localhost, "nas"
+  static const char* const kLocal[] = {".localhost", ".local", ".lan", ".home.arpa"};
+  for (const char* e : kLocal) {
+    const size_t n = strlen(e);
+    if (host.size() > n && host.compare(host.size() - n, n, e) == 0) return true;
+  }
+  if (host.find_first_not_of("0123456789.") != std::string::npos) return false;
+  const int b0 = atoi(host.c_str());
+  const int b1 = atoi(host.c_str() + host.find('.') + 1);
+  return b0 == 10 || b0 == 127 || (b0 == 172 && b1 >= 16 && b1 <= 31) || (b0 == 192 && b1 == 168) ||
+         (b0 == 169 && b1 == 254);
 }
 
 bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* readableOut,
-                       const std::function<bool()>& shouldAbort, const WebPageRequest* request) {
+                       const std::function<bool()>& shouldAbort, const WebPageRequest* request, const Via via,
+                       const bool inlineActions) {
   out = WebPageStats{};
   if (readableOut) readableOut->clear();
   static bool lexborReady = false;
@@ -937,31 +1144,51 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     lexbor_memory_setup(cntMalloc, cntRealloc, cntCalloc, cntFree);
     lexborReady = true;
   }
+  // The caller may report a cancel only once: remember it.
+  bool cancelled = false;
+  const std::function<bool()> abortNow = [&cancelled, &shouldAbort]() {
+    if (!cancelled && shouldAbort && shouldAbort()) cancelled = true;
+    return cancelled;
+  };
+  const auto failed = [&out](const WebError kind, const std::string& text) {
+    out.errorKind = kind;
+    out.error = text;
+    return false;
+  };
 
-  // 0. Proxy (inkbrowser fork): when one is configured and healthy it does the TLS, parsing and extraction.
-  // Any failure falls through to the direct path below.
-  // Lite mode (paired proxy, /info protocol): ProxyClient streams the cleaned HTML to a temp file on the SD card,
-  // which is then read like an "sd:" page below. Proxy errors are shown, never hidden by a direct fetch.
+  // 0. Helper: it opens the page in a real browser and sends cleaned HTML, which is read from a temp file on the SD
+  // card like an "sd:" page below. When it fails or refuses the address, the page is loaded directly, once.
+  const bool isPost = request && request->method != "GET";
   bool liteFile = false;
-  if ((url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) && WebProxy::isLite() &&
-      !(request && request->method != "GET")) {  // lite has no form submit: a POST goes direct
+  bool helperAuth = false;
+  if (isHttp(url) && !isPost && via != Via::DirectOnly && !isPrivateUrl(url)) {
+    ProxyClient::LiteResult lite;
     std::string perr;
-    const ProxyClient::Status ps = ProxyClient::fetchLite(url, shouldAbort, perr);
-    if (ps != ProxyClient::Status::Ok) {
-      out.error = ps == ProxyClient::Status::Cancelled ? perr : "Proxy: " + perr;
-      return false;
-    }
-    liteFile = true;
-  }
-  if (!liteFile && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)) {
-    if (!WebProxy::pairedName().empty()) {
-      // Paired (new protocol) proxy that is switched off, or a form POST: direct, below.
-    } else if (WebProxy::available()) {
-      if (runViaProxy(url, out, readableOut, shouldAbort, request) == ProxyOutcome::Done) return out.ok;
+    const ProxyClient::Status ps = ProxyClient::fetchLiteAny(url, abortNow, perr, lite);
+    if (ps == ProxyClient::Status::Cancelled) return failed(WebError::None, "cancelled");
+    if (ps == ProxyClient::Status::Ok) {
+      out.viaHelper = true;
+      out.finalUrl = url;
+      if (lite.challenge) {
+        Storage.remove(ProxyClient::kLiteTmpPath);
+        return failed(WebError::RobotCheck, "robot check");
+      }
+      liteFile = true;
+    } else if (ps == ProxyClient::Status::NotPaired && WebProxy::available()) {
+      if (runViaProxy(url, out, readableOut, abortNow) == ProxyOutcome::Done) {
+        if (out.ok && out.readableBytes == 0 && out.forms.size() == 0) {
+          out.ok = false;
+          return failed(WebError::NoText, "no readable text");
+        }
+        return out.ok;
+      }
       out = WebPageStats{};  // direct path starts clean
       if (readableOut) readableOut->clear();
-    } else if (WebProxy::configured()) {
-      LOG_INF("WEB", "proxy configured but not available: direct");
+    }
+    helperAuth = ps == ProxyClient::Status::AuthFailed;
+    if (!liteFile) {
+      if (via == Via::Helper) return failed(helperAuth ? WebError::HelperAuth : WebError::Network, "helper: " + perr);
+      if (ps != ProxyClient::Status::NotPaired) LOG_INF("WEB", "helper failed (%s): direct", perr.c_str());
     }
   }
 
@@ -974,6 +1201,7 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
   const uint32_t t0 = millis();
   bool fetched = false;
   int status = 0;
+  std::string contentType;
   out.finalUrl = url;
 
   uint32_t tFirst = 0, tLast = 0, maxGap = 0;
@@ -1013,14 +1241,11 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
   };
 
   const bool fromSd = liteFile || url.rfind("sd:", 0) == 0;
-  if (!fromSd) logNetContext(url);
   if (fromSd) {
     const std::string path = liteFile ? std::string(ProxyClient::kLiteTmpPath) : url.substr(3);
     HalFile file;
-    if (!Storage.openFileForRead("WEB", path.c_str(), file)) {
-      out.error = "file not found: " + path;
-      return false;
-    }
+    if (!Storage.openFileForRead("WEB", path.c_str(), file))
+      return failed(WebError::NotFound, "file not found: " + path);
     // inkbrowser fork: PSRAM chunk (was a static 2 KB in internal DRAM); small stack buffer as fallback.
     uint8_t smallChunk[256];
     uint8_t* chunk = static_cast<uint8_t*>(heap_caps_malloc(2048, MALLOC_CAP_SPIRAM));
@@ -1040,9 +1265,18 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     if (liteFile) Storage.remove(ProxyClient::kLiteTmpPath);
     status = 200;
   } else {
+    logNetContext();
+    // Checked here and not earlier: a page through a helper needs no TLS, and the heap may have changed since.
+    if (url.rfind("https://", 0) == 0 && !enoughHeapForTls()) {
+      out.lowTlsHeap = true;
+      return failed(helperAuth ? WebError::HelperAuth : WebError::Memory, "not enough memory for https");
+    }
     HttpDownloader::FetchOptions opt;
     opt.statusOut = &status;
-    opt.shouldAbort = shouldAbort;
+    opt.shouldAbort = abortNow;
+    if (!isPost) opt.timeoutMs = 12000;  // a POST keeps the long default: it is sent only once
+    opt.responseHeaderName = "Content-Type";
+    opt.responseHeaderOut = &contentType;
     opt.accept = "text/html,application/xhtml+xml;q=0.5,*/*;q=0.5";
     // inkbrowser fork: cookies on every request, and a POST when a form was submitted.
     opt.finalUrlOut = &out.finalUrl;
@@ -1053,14 +1287,14 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
       out.setCookie = true;  // a page that changes the session is never cached (NavCache)
       WebCookies::jar().setFromHeader(u, setCookie, WebCookies::nowSeconds());
     };
-    if (request && request->method == "POST") {
-      opt.method = "POST";
+    if (isPost) {
+      opt.method = request->method;
       opt.body = request->body;  // wiped below (and by fetchUrl)
       opt.contentType = request->contentType;
       opt.deliverErrorBodies = true;  // show the page of a failed login (401/403/422) like a browser
     }
-    LOG_INF("WEB", "request %s %s (body %u bytes)", opt.method.empty() ? "GET" : opt.method.c_str(), url.c_str(),
-            (unsigned)opt.body.size());
+    LOG_INF("WEB", "request %s %s (body %u bytes)", opt.method.empty() ? "GET" : opt.method.c_str(),
+            logUrl(url).c_str(), (unsigned)opt.body.size());
     fetched = HttpDownloader::fetchUrl(url, [&](const uint8_t* d, size_t n) { return append(d, n); }, opt);
     WebFormCodec::secureClear(opt.body);
     if (WebCookies::jar().needsSave()) WebCookies::jar().save();  // only persistent cookies make it dirty
@@ -1074,13 +1308,21 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
   LOG_INF("WEB", "load done: ok=%d status=%d bytes=%u chunks=%u tooBig=%d allocFail=%d %lu ms", (int)fetched, status,
           (unsigned)len, (unsigned)chunks, (int)tooBig, (int)allocFail, (unsigned long)out.fetchMs);
   if (!fetched || !buf) {
-    out.error = tooBig ? "page larger than 2 MB" : allocFail ? "out of memory" : "fetch failed";
-    if (shouldAbort && shouldAbort()) out.error = "cancelled";
-    if (status) out.error += " (HTTP " + std::to_string(status) + ")";
     heap_caps_free(buf);
-    return false;
+    if (abortNow()) return failed(WebError::None, "cancelled");
+    WebError kind = tooBig      ? WebError::TooBig
+                    : allocFail ? WebError::Memory
+                    : fetched   ? WebError::NoText  // an empty answer
+                    : isPost    ? WebError::Form
+                                : errorOfStatus(status);
+    if (helperAuth && (kind == WebError::Network || kind == WebError::TooBig || kind == WebError::Memory))
+      kind = WebError::HelperAuth;  // the page needs the helper, and the helper needs its code again
+    std::string why = tooBig ? "page larger than 2 MB" : allocFail ? "out of memory" : "fetch failed";
+    if (status) why += " (HTTP " + std::to_string(status) + ")";
+    return failed(kind, why);
   }
   buf[len] = 0;
+  toUtf8(buf, len, contentType);
 
   // 2. Parse.
   g_live = g_peak = 0;
@@ -1094,7 +1336,7 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
   if (st == LXB_STATUS_OK) {
     size_t tl = 0;
     const lxb_char_t* t = lxb_html_document_title(doc, &tl);
-    if (t) out.title.assign(reinterpret_cast<const char*>(t), tl > 120 ? 120 : tl);
+    out.title = cleanTitle(t, tl);
     const uint32_t t2 = millis();
     Extract ex;
     ex.stats = &out;
@@ -1103,7 +1345,8 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     std::vector<WebImageInfo> images;
     ex.images = &images;
     ex.base = out.finalUrl.empty() ? url : out.finalUrl;  // relative links: against the answering address
-    if (liteFile) ex.base = WebProxy::baseUrl();           // lite HTML: links absolute, images relative to the proxy
+    ex.fromHelper = liteFile;
+    ex.inlineActions = inlineActions;
     lxb_dom_node_t* top = lxb_dom_node_first_child(lxb_dom_interface_node(doc));
     // Reader mode: main content by Readability scoring. Fallback (link lists such as Hacker News, small or
     // undecidable pages, switch off) keeps the old <main>/<article>/whole-page walk unchanged.
@@ -1133,33 +1376,36 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
       }
     }
     ex.flush();
-    if (liteFile) out.readerInfo = ProxyClient::modeLabel() + ", " + out.readerInfo;
+    bool canFillIn = false;
     {
       std::vector<WebForm> forms;
       collectForms(top, ex.base, forms, 0);
+      canFillIn = hasVisibleField(forms);
       out.forms = WebFormSet::pack(forms);  // one PSRAM block; the WebForm strings go away here
     }
     out.extractMs = millis() - t2;
     packArena(out, links, images);
+    if (liteFile && ex.out == "<p>(no readable content)</p>\n") ex.out.clear();  // the helpers' text for an empty page
     out.readableBytes = ex.out.size();
+    if (ex.out.empty() && !canFillIn) failed(WebError::NoText, "no readable text");
     if (readableOut) *readableOut = std::move(ex.out);
   } else {
-    out.error = "parse failed";
+    failed(!doc || st == LXB_STATUS_ERROR_MEMORY_ALLOCATION ? WebError::Memory : WebError::Other, "parse failed");
   }
   out.domPeakBytes = g_peak;
   if (doc) lxb_html_document_destroy(doc);
   heap_caps_free(buf);
   out.internalFreeAfter = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
   out.internalMaxBlockAfter = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-  out.ok = st == LXB_STATUS_OK;
+  out.ok = out.errorKind == WebError::None;
   LOG_INF("WEB",
           "%s: %u B html, load %lu ms, parse %lu ms, extract %lu ms, readable %u B, DOM peak %u B, nodes %u, "
-          "internal free %u -> %u, links %u, images %u, forms %u, paragraphs %u, headings %u, title [%s]",
-          url.c_str(), (unsigned)out.htmlBytes, (unsigned long)out.fetchMs, (unsigned long)out.parseMs,
+          "internal free %u -> %u, links %u, images %u, forms %u, paragraphs %u, headings %u, title %u B",
+          logUrl(url).c_str(), (unsigned)out.htmlBytes, (unsigned long)out.fetchMs, (unsigned long)out.parseMs,
           (unsigned long)out.extractMs, (unsigned)out.readableBytes, (unsigned)out.domPeakBytes, (unsigned)out.nodes,
           (unsigned)out.internalFreeBefore, (unsigned)out.internalFreeAfter, (unsigned)out.linkList.size(),
           (unsigned)out.imageList.size(), (unsigned)out.forms.size(), (unsigned)out.paragraphs,
-          (unsigned)out.headings, out.title.c_str());
+          (unsigned)out.headings, (unsigned)out.title.size());  // a title can hold search words
   return out.ok;
 }
 
@@ -1171,7 +1417,7 @@ bool WebPageProbe::readerMode() { return WebReadability::enabled(); }
 // WebFormSet::get, packed again on restore), readable XHTML. Little-endian, this firmware only.
 namespace {
 constexpr uint8_t kCacheMagic = 0x57;  // 'W'
-constexpr uint8_t kCacheVersion = 1;   // bump on any layout change
+constexpr uint8_t kCacheVersion = 2;   // bump on any layout change, also of the readable text
 
 struct StrRef {
   const char* p;
@@ -1186,6 +1432,7 @@ bool WebPageProbe::packForCache(const WebPageStats& s, const std::string& readab
   w.str(s.title);
   w.str(s.finalUrl);
   w.str(s.readerInfo);
+  w.u8(s.viaHelper ? 1 : 0);
   w.i32(s.httpStatus);
   u(s.htmlBytes);
   u(s.fetchMs);
@@ -1216,8 +1463,8 @@ bool WebPageProbe::packForCache(const WebPageStats& s, const std::string& readab
       f.wipe();
       return false;
     }
-    for (const auto& ff : f.fields) {  // CSRF tokens and the like must not be written to RAM/SD cache: refuse the page
-      if (ff.type == WebFieldType::Hidden && !ff.value.empty()) {
+    for (const auto& ff : f.fields) {  // hidden values of a POST form are session secrets (CSRF): not cached
+      if (f.post && ff.type == WebFieldType::Hidden && !ff.value.empty()) {
         f.wipe();
         return false;
       }
@@ -1259,6 +1506,7 @@ bool WebPageProbe::unpackFromCache(const uint8_t* data, const size_t size, WebPa
   r.str(out.title);
   r.str(out.finalUrl);
   r.str(out.readerInfo);
+  out.viaHelper = r.u8() != 0;
   out.httpStatus = r.i32();
   out.htmlBytes = r.u32();
   out.fetchMs = r.u32();

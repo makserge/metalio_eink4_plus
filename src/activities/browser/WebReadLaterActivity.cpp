@@ -6,42 +6,39 @@
 #include <Memory.h>
 #include <WiFi.h>
 
+#include <algorithm>
 #include <cstring>
-#include <ctime>
 
+#include "BrowserUi.h"
 #include "MappedInputManager.h"
-#include "SilentRestart.h"
+#include "WebBrowserActivity.h"
+#include "WebTextViewActivity.h"
 #include "activities/CatalogActivity.h"  // inkbrowser fork: wifiGrace*() (main.cpp)
 #include "activities/RenderLock.h"
 #include "activities/network/WifiSelectionActivity.h"
-#include "activities/reader/DictionaryDefinitionActivity.h"
 #include "components/CatalogScreens.h"
 #include "components/UITheme.h"
 
 namespace fui = freeink::ui;
 namespace RL = WebReadLater;
 
+static_assert(RL::MAX_ENTRIES <= 127, "rowEntry is int8_t");
+
 namespace {
-std::string hostOf(const char* url) {
-  const char* p = std::strstr(url, "://");
-  p = p ? p + 3 : url;
-  const char* end = p;
-  while (*end && *end != '/' && *end != '?' && *end != '#') end++;
-  return std::string(p, static_cast<size_t>(end - p));
-}
+constexpr const char* LOW_MEMORY = "The reader is low on memory.";
+std::string pages(const int n) { return std::to_string(n) + (n == 1 ? " page" : " pages"); }
 }  // namespace
 
 WebReadLaterActivity::WebReadLaterActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, bool autoFetch)
     : UiListActivity("WebReadLater", renderer, mappedInput, /*wantsTouchLongPress=*/true), autoFetch(autoFetch) {}
 
-const char* WebReadLaterActivity::headerTitle() const { return mode == Mode::Links ? "Links" : "Read later"; }
-
 void WebReadLaterActivity::onEnter() {
   UiListActivity::onEnter();
+  app.on(ACTION_STOP, &WebReadLaterActivity::onStopEvent, this);
   wifiGraceScreenEnter();  // inkbrowser fork: reuses a live connection; cancels the grace timer
   if (!queue.load()) {
     LOG_ERR("WRL", "OOM: queue");
-    notice = "Memory error";
+    notice = LOW_MEMORY;
   }
   buildListRows();
   autoFetchPending = autoFetch;
@@ -57,80 +54,57 @@ void WebReadLaterActivity::onExit() {
 
 // ---- rows -----------------------------------------------------------------------------------------
 
-void WebReadLaterActivity::addRow(const std::string& label, const std::string& subtitle) {
-  lines.push_back(label);
-  lines.push_back(subtitle);
-}
-
-// Row views point into `lines`; call after the last addRow() so the strings never move.
-void WebReadLaterActivity::finishRows() {
+void WebReadLaterActivity::buildListRows() {
+  RenderLock lock(*this);
   rows.clear();
-  rows.reserve(lines.size() / 2);
-  for (size_t i = 0; i + 1 < lines.size(); i += 2) {
+  lines.clear();
+  rowEntry.clear();
+  mode = Mode::List;
+
+  // Texts first, two per row; the row views follow when `lines` does not move any more.
+  const auto add = [this](const int8_t entry, const std::string& label, const std::string& subtitle) {
+    rowEntry.push_back(entry);
+    lines += label;
+    lines += '\0';
+    lines += subtitle;
+    lines += '\0';
+  };
+  rowEntry.reserve(queue.size() + 2);
+  lines.reserve(256 + queue.size() * 160);
+  if (!notice.empty()) add(ROW_NOTICE, notice, "");
+  const int waiting = static_cast<int>(queue.countState(RL::State::Queued));
+  if (waiting > 0) {
+    add(ROW_DOWNLOAD, "Download " + std::to_string(waiting) + (waiting == 1 ? " waiting page" : " waiting pages"),
+        RL::Fetcher::wifiUp() ? "" : "Connects to Wi-Fi first");
+  }
+  for (size_t i = 0; i < queue.size(); i++) {
+    const RL::Entry& e = queue.at(i);
+    const std::string site = BrowserUi::siteName(e.url);
+    add(static_cast<int8_t>(i), BrowserUi::readableTitle(e.title) ? e.title : site,
+        e.state == RL::State::Fetched  ? "Ready - " + site
+        : e.state == RL::State::Queued ? "Waiting - " + site
+                                       : "Could not download - tap to try again");
+  }
+
+  rows.reserve(rowEntry.size());
+  const char* p = lines.c_str();
+  for (size_t i = 0; i < rowEntry.size(); i++) {
     fui::ListItem item;
-    item.label = lines[i].c_str();
-    item.subtitle = lines[i + 1].c_str();
-    item.actionValue = static_cast<int16_t>(rows.size());  // touch reports this as the row index
+    item.label = p;
+    p += std::strlen(p) + 1;
+    if (*p) item.subtitle = p;
+    p += std::strlen(p) + 1;
+    item.actionValue = static_cast<int16_t>(i);  // touch reports this as the row index
     rows.push_back(item);
   }
   const int count = static_cast<int>(rows.size());
   if (nav.selected >= count) nav.selected = count > 0 ? count - 1 : 0;
 }
 
-void WebReadLaterActivity::buildListRows() {
-  RenderLock lock(*this);
-  rows.clear();
-  lines.clear();
-  mode = Mode::List;
-  if (queue.size() > 0) {
-    const size_t waiting = queue.countState(RL::State::Queued);
-    std::string fetchInfo = notice;
-    if (fetchInfo.empty()) {
-      if (waiting == 0)
-        fetchInfo = "nothing waiting";
-      else if (!RL::Fetcher::wifiUp())
-        fetchInfo = std::to_string(waiting) + " waiting - tap to connect Wi-Fi";
-      else
-        fetchInfo = std::to_string(waiting) + " waiting";
-    }
-    addRow(">> Fetch now", fetchInfo);
-    for (size_t i = 0; i < queue.size(); i++) {
-      const RL::Entry& e = queue.at(i);
-      std::string info;
-      switch (e.state) {
-        case RL::State::Queued:
-          info = "Queued";
-          break;
-        case RL::State::Fetched:
-          info = "Fetched, " + std::to_string((e.bytes + 1023) / 1024) + " KB";
-          if (e.saved != 0) {
-            const time_t t = static_cast<time_t>(e.saved);
-            struct tm tmv;
-            char d[16];
-            if (localtime_r(&t, &tmv) && std::strftime(d, sizeof(d), "%Y-%m-%d", &tmv) > 0) info += std::string(", ") + d;
-          }
-          break;
-        case RL::State::Failed:
-          info = std::string("Failed: ") + (e.error[0] ? e.error : "error") + " (tap to retry)";
-          break;
-      }
-      info += " - " + hostOf(e.url);
-      addRow(e.title[0] ? e.title : e.url, info);
-    }
-    finishRows();
-  }
-}
-
-void WebReadLaterActivity::buildLinkRows() {
-  RenderLock lock(*this);
-  rows.clear();
-  lines.clear();
-  mode = Mode::Links;
-  addRow(">> Tap a link to add it to Read later", notice.empty() ? std::string("saved pages are kept on the SD card") : notice);
-  for (size_t i = 0; i < pageStats.linkList.size(); i++) {
-    addRow("[" + std::to_string(i + 1) + "] " + pageStats.linkList[i].text, pageStats.linkList[i].url);
-  }
-  finishRows();
+void WebReadLaterActivity::showNotice(std::string text) {
+  notice = std::move(text);
+  buildListRows();
+  requestUpdate();
 }
 
 // A screen left open under another one keeps no row strings in internal RAM.
@@ -138,6 +112,7 @@ void WebReadLaterActivity::releaseRows() {
   RenderLock lock(*this);
   rows.clear();
   rows.shrink_to_fit();
+  rowEntry.clear();
   lines.clear();
   lines.shrink_to_fit();
 }
@@ -153,51 +128,43 @@ void WebReadLaterActivity::setStatus(std::string s1, std::string s2, std::string
 
 void WebReadLaterActivity::openEntry(const int entry) {
   RL::Entry& e = queue.at(static_cast<size_t>(entry));
-  if (e.state == RL::State::Failed) {
-    queue.requeue(static_cast<size_t>(entry));
-    notice = "Queued again - tap Fetch now";
-    buildListRows();
-    requestUpdate();
+  if (e.state != RL::State::Fetched) {
+    if (e.state == RL::State::Failed) queue.requeue(static_cast<size_t>(entry));
+    startFetch();
     return;
   }
-  if (e.state == RL::State::Queued) {
-    notice = "Not fetched yet - tap Fetch now";
-    buildListRows();
-    requestUpdate();
-    return;
-  }
+  WebPageStats stats;
   std::string text;
-  if (!RL::loadPage(e.id, pageStats, text)) {
+  if (!RL::loadPage(e.id, stats, text)) {
     LOG_ERR("WRL", "page %u cannot be read", (unsigned)e.id);
-    queue.requeue(static_cast<size_t>(entry));  // the file is damaged or gone: fetch it again
-    notice = "Saved page damaged - queued again";
-    buildListRows();
-    requestUpdate();
+    queue.requeue(static_cast<size_t>(entry));  // the file is damaged or gone
+    showNotice("This page must be downloaded again.");
     return;
   }
-  const std::string headword = e.title[0] ? e.title : e.url;
-  auto viewer = makeUniqueNoThrow<DictionaryDefinitionActivity>(renderer, mappedInput, headword, std::move(text),
-                                                               /*htmlDefinition=*/true);
+  auto viewer = makeUniqueNoThrow<WebTextViewActivity>(renderer, mappedInput, BrowserUi::titleOrSite(e.title, e.url),
+                                                      std::move(text));
   if (!viewer) {
     LOG_ERR("WRL", "OOM: viewer");
-    pageStats = WebPageStats{};
-    notice = "Memory error";
-    buildListRows();
-    requestUpdate();
+    showNotice(LOW_MEMORY);
     return;
   }
-  if (!pageStats.linkList.empty()) viewer->setConfirmAction("Links", [this] { showLinksAfterViewer = true; });
+  // The browser opens on top of the viewer, so Back returns to the saved page. The handler runs in the viewer's loop().
+  viewer->setLinkHandler([this, view = viewer.get()](const std::string& url) {
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) return;
+    auto browser = makeUniqueNoThrow<WebBrowserActivity>(renderer, mappedInput, url);
+    if (!browser) {
+      LOG_ERR("WRL", "OOM: browser");
+      return;
+    }
+    view->startActivityForResult(std::move(browser), [](const ActivityResult&) {});
+  });
+  viewer->setPageBar();
+  notice.clear();
   releaseRows();
   startActivityForResult(std::move(viewer), [this](const ActivityResult&) {
-    notice.clear();
-    if (showLinksAfterViewer) {
-      showLinksAfterViewer = false;
-      nav.reset();
-      buildLinkRows();
-    } else {
-      pageStats = WebPageStats{};
-      buildListRows();
-    }
+    // The browser may have saved more pages meanwhile.
+    if (!queue.load()) notice = LOW_MEMORY;
+    buildListRows();
     requestUpdate();
   });
 }
@@ -208,16 +175,19 @@ void WebReadLaterActivity::showActions(const int entry) {
   const RL::Entry& e = queue.at(static_cast<size_t>(entry));
   const uint32_t id = e.id;
   const bool queued = e.state == RL::State::Queued;
-  static const char* const withAgain[] = {"Fetch again", "Delete", "Delete all", "Cancel"};
-  static const char* const queuedOnly[] = {"Delete", "Delete all", "Cancel"};
-  popup.show("Read later", e.title[0] ? e.title : e.url, queued ? queuedOnly : withAgain, queued ? 3 : 4, 0,
+  static const char* const withAgain[] = {"Download again", "Remove", "Remove all", "Cancel"};
+  static const char* const queuedOnly[] = {"Remove", "Remove all", "Cancel"};
+  const std::string name = BrowserUi::titleOrSite(e.title, e.url);
+  popup.show("Saved pages", name.c_str(), queued ? queuedOnly : withAgain, queued ? 3 : 4, 0,
              [this, id, queued](const int choice) {
                const int idx = queue.indexOfId(id);
-               // Map the choice to an action: 0 again, 1 delete, 2 delete all, other = cancel.
+               // Map the choice to an action: 0 again, 1 remove, 2 remove all, other = cancel.
                const int action = queued ? choice + 1 : choice;
                if (action == 0 && idx >= 0) {
                  queue.requeue(static_cast<size_t>(idx));
-                 notice = "Queued again - tap Fetch now";
+                 notice.clear();
+                 startFetch();
+                 return;
                } else if (action == 1 && idx >= 0) {
                  queue.remove(static_cast<size_t>(idx));
                  notice.clear();
@@ -235,41 +205,21 @@ void WebReadLaterActivity::showActions(const int entry) {
 }
 
 void WebReadLaterActivity::onRowLongPress(const int index) {
-  if (mode != Mode::List || index < 1) return;
-  showActions(index - 1);
+  if (mode == Mode::List) showActions(entryAt(index));
 }
 
 void WebReadLaterActivity::activateIndex(const int index) {
   app.clearTapFlash();
   if (popup.isActive() || index < 0 || index >= static_cast<int>(rows.size())) return;
-  if (mode == Mode::Links) {
-    if (index == 0 || static_cast<size_t>(index - 1) >= pageStats.linkList.size()) return;
-    const WebLinkRef& link = pageStats.linkList[static_cast<size_t>(index - 1)];
-    switch (queue.add(link.text, link.url)) {
-      case RL::AddResult::Added:
-        notice = std::string("Added: ") + link.text;
-        break;
-      case RL::AddResult::Exists:
-        notice = "Already in Read later";
-        break;
-      case RL::AddResult::Full:
-        notice = "Read later is full (" + std::to_string(RL::MAX_ENTRIES) + ") - delete some first";
-        break;
-      default:
-        notice = "Cannot add this address";
-        break;
-    }
-    buildLinkRows();
-    requestUpdate();
-    return;
-  }
   if (mode != Mode::List) return;
+  const int entry = entryAt(index);
+  if (entry == ROW_NOTICE) return;
   notice.clear();
-  if (index == 0) {
+  if (entry == ROW_DOWNLOAD) {
     startFetch();
-    return;
+  } else {
+    openEntry(entry);
   }
-  openEntry(index - 1);
 }
 
 // ---- fetching ---------------------------------------------------------------------------------------
@@ -277,18 +227,13 @@ void WebReadLaterActivity::activateIndex(const int index) {
 void WebReadLaterActivity::launchWifi() {
   auto wifi = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput);
   if (!wifi) {
-    notice = "Memory error";
-    buildListRows();
-    requestUpdate();
+    showNotice(LOW_MEMORY);
     return;
   }
-  wifiStarted = true;
   releaseRows();
   startActivityForResult(std::move(wifi), [this](const ActivityResult& result) {
     if (result.isCancelled || !RL::Fetcher::wifiUp()) {
-      notice = "Wi-Fi not connected";
-      buildListRows();
-      requestUpdate();
+      showNotice("Wi-Fi is not connected.");
     } else {
       notice.clear();
       startFetch();
@@ -299,9 +244,7 @@ void WebReadLaterActivity::launchWifi() {
 void WebReadLaterActivity::startFetch() {
   const size_t waiting = queue.countState(RL::State::Queued);
   if (waiting == 0) {
-    notice = "Nothing waiting";
-    buildListRows();
-    requestUpdate();
+    showNotice("");
     return;
   }
   if (!RL::Fetcher::wifiUp()) {
@@ -309,36 +252,51 @@ void WebReadLaterActivity::startFetch() {
     return;
   }
   if (!RL::Fetcher::allowed()) {  // Wi-Fi is up, so a book must be open somewhere on the stack
-    notice = "Close the book first";
-    buildListRows();
-    requestUpdate();
+    showNotice("Close the book first.");
     return;
   }
   fetchTotal = static_cast<int>(waiting);
   fetchDone = fetchFailed = netFailures = 0;
-  cancelled = false;
+  cancelled = goHomeAfter = false;
   phase = Phase::Announce;
   current = -1;
   releaseRows();
-  setStatus("Read later", "", "");
+  setStatus("Downloading...", "", "");
   mode = Mode::Fetching;
   requestUpdate(true);
 }
 
-void WebReadLaterActivity::finishFetch(const std::string& message) {
-  notice = message + " (" + std::to_string(fetchDone) + " fetched" +
-           (fetchFailed ? ", " + std::to_string(fetchFailed) + " failed" : std::string()) + ")";
+void WebReadLaterActivity::onStopEvent(const fui::ActionEvent&, void* user) {
+  static_cast<WebReadLaterActivity*>(user)->cancelled = true;
+}
+
+void WebReadLaterActivity::pollStop() {
+  if (mappedInput.wasHomeGesture()) goHomeAfter = cancelled = true;
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) cancelled = true;
+  routeTouch(mappedInput);  // the Stop button
+}
+
+void WebReadLaterActivity::finishFetch(const char* problem) {
+  if (goHomeAfter) {  // the list is not drawn again before Home
+    onGoHome();
+    return;
+  }
+  std::string text = problem ? problem : "";
+  if (fetchDone > 0) text += (text.empty() ? "" : " ") + pages(fetchDone) + " ready.";
+  if (fetchFailed > 0 && !problem) text += (text.empty() ? "" : " ") + pages(fetchFailed) + " could not be downloaded.";
+  notice = std::move(text);
   current = -1;
+  app.clearTapFlash();
   buildListRows();  // also leaves Mode::Fetching
   requestUpdate(true);
 }
 
-// One page per call. The first call of a page only draws "Fetching k of n" (the screen is rendered by
+// One page per call. The first call of a page only draws "Downloading k of n" (the screen is rendered by
 // another task while this loop is busy); the next call does the blocking download.
 void WebReadLaterActivity::runFetchStep() {
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) cancelled = true;
+  pollStop();
   if (cancelled) {
-    finishFetch("Cancelled");
+    finishFetch("Stopped.");
     return;
   }
 
@@ -351,21 +309,20 @@ void WebReadLaterActivity::runFetchStep() {
       }
     }
     if (current < 0) {
-      finishFetch("Done");
+      finishFetch(nullptr);
       return;
     }
     const RL::Entry& e = queue.at(static_cast<size_t>(current));
     const bool first = fetchDone + fetchFailed == 0;
-    setStatus("Fetching " + std::to_string(fetchDone + fetchFailed + 1) + " of " + std::to_string(fetchTotal),
-              e.title[0] ? e.title : hostOf(e.url),
-              first ? "Waiting for the network can take a minute - Back = cancel" : "Back = cancel");
+    setStatus("Downloading " + std::to_string(fetchDone + fetchFailed + 1) + " of " + std::to_string(fetchTotal),
+              BrowserUi::titleOrSite(e.title, e.url), first ? "This can take a minute." : "");
     phase = Phase::Run;
     requestUpdate(true);
     return;
   }
 
   phase = Phase::Announce;
-  // Poll the Back button while the fetch waits on the network (this loop is blocked meanwhile).
+  // Poll the touch while the download waits on the network (this loop is blocked meanwhile).
   unsigned long lastPoll = 0;
   RL::Fetcher::Options options;
   options.shouldAbort = [this, &lastPoll]() {
@@ -373,7 +330,7 @@ void WebReadLaterActivity::runFetchStep() {
     if (!cancelled && now - lastPoll >= 50) {
       lastPoll = now;
       mappedInput.update(true);
-      if (mappedInput.wasReleased(MappedInputManager::Button::Back)) cancelled = true;
+      pollStop();
     }
     return cancelled;
   };
@@ -382,7 +339,7 @@ void WebReadLaterActivity::runFetchStep() {
     if (waitedMs - lastShown < 10000) return;  // e-ink: redraw only every 10 s
     lastShown = waitedMs;
     std::string s1 = status1, s2 = status2;
-    setStatus(s1, s2, "No answer yet, trying again (" + std::to_string(waitedMs / 1000) + " s) - Back = cancel");
+    setStatus(s1, s2, "No answer yet. Trying again.");
     requestUpdate();
   };
   // The network may pass no data for ~45 s after a Wi-Fi join: the first page waits up to 75 s,
@@ -400,16 +357,16 @@ void WebReadLaterActivity::runFetchStep() {
       break;
     case RL::Fetcher::Result::NetworkFailed:
       fetchFailed++;
-      if (++netFailures >= 2) finishFetch("Network not answering");
+      if (++netFailures >= 2) finishFetch("The internet is not answering.");
       break;
     case RL::Fetcher::Result::Cancelled:
-      finishFetch("Cancelled");
+      finishFetch("Stopped.");
       break;
     case RL::Fetcher::Result::NoNetwork:
-      finishFetch("Wi-Fi not connected");
+      finishFetch("Wi-Fi is not connected.");
       break;
     case RL::Fetcher::Result::LowMemory:
-      finishFetch("Not enough memory, leave the browser first");
+      finishFetch(LOW_MEMORY);
       break;
   }
 }
@@ -436,16 +393,13 @@ bool WebReadLaterActivity::handleCustomInput() {
   return popup.handleInput(mappedInput, [this] { requestUpdate(); });
 }
 
-void WebReadLaterActivity::onBackButton() {
-  if (mode == Mode::Links) {  // back to the list of saved pages
-    pageStats = WebPageStats{};
-    notice.clear();
-    nav.reset();
-    buildListRows();
-    requestUpdate();
+// On touch boards the button hints are empty; their band tells how to remove a page.
+void WebReadLaterActivity::drawFooter() {
+  if (!mappedInput.hasTouch()) {
+    UiListActivity::drawFooter();
     return;
   }
-  finish();
+  if (mode == Mode::List && queue.size() > 0) BrowserUi::drawFooterNote(renderer, "Hold an item for more");
 }
 
 void WebReadLaterActivity::buildScreen(UiScreen& screen) {
@@ -460,13 +414,24 @@ void WebReadLaterActivity::buildScreen(UiScreen& screen) {
   screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
 
   if (mode == Mode::Fetching) {
+    const auto& theme = screen.theme();
+    fui::ButtonProps stop;
+    stop.label = "Stop";
+    stop.action = ACTION_STOP;
+    stop.styles = theme.button;
+    stop.styles.normal.border = fui::Paint::solid(fui::Color::Black);
+    stop.styles.normal.borderWidth = 1;
+    stop.radius = theme.controlRadius;
+    const fui::Rect body = screen.body();
+    const int16_t btnW = static_cast<int16_t>(body.width / 3);
+    const int16_t btnH = std::max<int16_t>(theme.rowHeight, 54);
+    screen.button(stop, fui::Rect{static_cast<int16_t>(body.x + (body.width - btnW) / 2),
+                                  static_cast<int16_t>(body.y + body.height * 2 / 3), btnW, btnH});
     catalogCenteredBlock(screen, {{status1.c_str(), true}, {status2.c_str()}, {status3.c_str()}});
     return;
   }
   if (rows.empty()) {
-    catalogCenteredBlock(screen, {{"Read later is empty", true},
-                                  {"Hold a link in the browser's"},
-                                  {"link list to save it for later"}});
+    catalogCenteredBlock(screen, {{"No saved pages yet."}});
     return;
   }
   fui::ListProps props;

@@ -13,6 +13,66 @@
 
 namespace fui = freeink::ui;
 
+namespace {
+// A label the page wrote for people: not empty and not the field's internal name.
+bool usable(const std::string& label, const std::string& name) { return !label.empty() && label != name; }
+
+bool isChoice(const WebFormField& f) { return f.type == WebFieldType::Checkbox || f.type == WebFieldType::Radio; }
+
+// Fewer than 3 letters ("q") say nothing about a text field; for a checkbox ("No") they do.
+bool hasLabel(const WebFormField& f) {
+  if (!usable(f.label, f.name)) return false;
+  int letters = 0;
+  for (const char c : f.label) letters += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+  return letters >= 3 || isChoice(f);
+}
+
+const char* typeWord(const WebFieldType type) {
+  switch (type) {
+    case WebFieldType::Search:
+      return "Search";
+    case WebFieldType::Password:
+      return "Password";
+    case WebFieldType::Email:
+      return "E-mail";
+    case WebFieldType::Number:
+      return "Number";
+    case WebFieldType::Checkbox:
+    case WebFieldType::Radio:
+    case WebFieldType::Select:
+      return "Choice";
+    default:
+      return "Text";
+  }
+}
+
+// Label of a field; fields without one are "Text", "Text 2", ...
+std::string labelOf(const WebForm& form, const size_t index) {
+  const WebFormField& f = form.fields[index];
+  if (hasLabel(f)) return f.label;
+  const std::string word = typeWord(f.type);
+  int n = 1;
+  for (size_t i = 0; i < index; i++) {
+    const WebFormField& o = form.fields[i];
+    if (o.type == WebFieldType::Hidden || o.type == WebFieldType::Submit || hasLabel(o)) continue;
+    if (word == typeWord(o.type)) n++;
+  }
+  return n == 1 ? word : word + " " + std::to_string(n);
+}
+
+std::string submitLabel(const WebFormField& f) {
+  if (usable(f.label, f.name)) return f.label;
+  return usable(f.value, f.name) ? f.value : "Send";
+}
+
+// Plain sentence for a reason of WebForm::buildRequest().
+const char* refusalText(const std::string& reason) {
+  if (reason.rfind("Password", 0) == 0) return "Not safe to send a password";
+  if (reason == "Query too long" || reason == "Form data too large") return "The text is too long";
+  return "This form cannot be sent";
+}
+}  // namespace
+
 WebFormActivity::WebFormActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, WebForm formIn,
                                  std::shared_ptr<WebFormSubmission> outIn)
     : UiListActivity("WebForm", renderer, mappedInput), form(std::move(formIn)), out(std::move(outIn)) {}
@@ -31,10 +91,12 @@ void WebFormActivity::onExit() {
 const char* WebFormActivity::headerTitle() const {
   if (!errorText.empty()) return errorText.c_str();
   if (mode == Mode::Options && pickField >= 0 && pickField < static_cast<int>(form.fields.size())) {
-    const std::string& l = form.fields[pickField].label;
-    return l.empty() ? "Choose" : l.c_str();
+    const WebFormField& f = form.fields[pickField];
+    return hasLabel(f) ? f.label.c_str() : "Choose";
   }
-  return form.title.empty() ? "Form" : form.title.c_str();
+  // One word can be an internal name ("loginForm", "login.php"): only a title with a space is shown.
+  const bool internal = form.title.find(' ') == std::string::npos;
+  return form.title.empty() || internal ? "Fill in form" : form.title.c_str();
 }
 
 // Rebuilds the rows. The strings are complete before any ListItem points at them, and the render lock keeps the
@@ -57,23 +119,28 @@ void WebFormActivity::rebuildRows() {
     for (size_t o = 0; o < f.options.size(); o++) {
       const WebFormOption& op = f.options[o];
       addRow(RowKind::Option, static_cast<int>(o), op.label.empty() ? op.value : op.label,
-             static_cast<int>(o) == f.selected ? "(*)" : "");
+             static_cast<int>(o) == f.selected ? "Chosen" : "");
     }
   } else {
     for (size_t i = 0; i < form.fields.size(); i++) {
       const WebFormField& f = form.fields[i];
       if (f.type == WebFieldType::Hidden || f.type == WebFieldType::Submit) continue;
-      std::string label = !f.label.empty() ? f.label : !f.name.empty() ? f.name : "(unnamed)";
-      addRow(RowKind::Field, static_cast<int>(i), std::move(label), form.displayValue(i));
+      std::string value;
+      if (f.type == WebFieldType::Radio) {
+        if (f.checked) value = "Chosen";
+      } else if (f.type == WebFieldType::Select ? f.selected >= 0 : !f.value.empty()) {
+        value = form.displayValue(i);
+      }
+      addRow(RowKind::Field, static_cast<int>(i), labelOf(form, i), std::move(value));
     }
     bool anySubmit = false;
     for (size_t i = 0; i < form.fields.size(); i++) {
       const WebFormField& f = form.fields[i];
       if (f.type != WebFieldType::Submit) continue;
       anySubmit = true;
-      addRow(RowKind::Submit, static_cast<int>(i), ">> " + (!f.label.empty() ? f.label : f.value.empty() ? "Submit" : f.value), "");
+      addRow(RowKind::Submit, static_cast<int>(i), submitLabel(f), "");
     }
-    if (!anySubmit) addRow(RowKind::Submit, -1, ">> Submit", "");
+    if (!anySubmit) addRow(RowKind::Submit, -1, "Send", "");
   }
 
   rowItems_.reserve(rowInfo.size());
@@ -99,7 +166,7 @@ void WebFormActivity::rebuildRows() {
 void WebFormActivity::editText(const int fi) {
   const WebFormField& f = form.fields[fi];
   const bool password = f.type == WebFieldType::Password;
-  const std::string title = !f.label.empty() ? f.label : !f.name.empty() ? f.name : "Text";
+  const std::string title = labelOf(form, static_cast<size_t>(fi));
   auto keyboard = makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, title, f.value, form.limitFor(fi),
                                                           password ? InputType::Password : InputType::Text);
   if (!keyboard) {
@@ -122,7 +189,7 @@ void WebFormActivity::submit(const int fi) {
   WebFormRequest request;
   std::string error;
   if (!form.buildRequest(fi, request, error)) {
-    errorText = error;  // short text in the header
+    errorText = refusalText(error);  // shown in the header
     LOG_INF("WEBF", "form refused: %s", error.c_str());  // reason only: no field values
     requestUpdate();
     return;

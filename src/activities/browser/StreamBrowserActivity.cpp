@@ -10,6 +10,7 @@
 #ifdef local
 #undef local  // zlib's zutil.h (via PNGdec) defines `local`; FreeInkUI headers use it as an identifier
 #endif
+#include <FreeInkUIIcon.h>
 #include <SecureHttpClient.h>
 #include <WiFi.h>
 
@@ -22,26 +23,25 @@
 #include <new>
 #include <variant>
 
+#include "HapticFeedback.h"
 #include "MappedInputManager.h"
+#include "ProxyClient.h"
+#include "ProxyPairActivity.h"
+#include "WebProxy.h"
+#include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
+#include "components/HeaderBackTapTarget.h"
+#include "components/UiAppHelpers.h"
+#include "components/icons/headerIcons.h"
 #include "fontIds.h"
 
 namespace {
-constexpr const char* kPairingPath = "/.crosspoint/web-proxy.txt";
 constexpr const char* kFramePath = "/.crosspoint/stream-frame.png";
-constexpr int kCornerZone = 120;       // top-right corner tap = full refresh
-constexpr int kScrollPercent = 80;     // of the page height (device px; proxy divides by its zoom)
+constexpr int kScrollPercent = 80;     // of the page height (device px; the helper divides by its zoom)
 constexpr unsigned long kFastPollMs = 400;
 constexpr unsigned long kIdlePollMs = 1500;
 constexpr unsigned long kBusyWindowMs = 3000;  // after the last change keep polling fast this long
 constexpr unsigned long kFullRefreshHoldMs = 800;
-
-std::string trimStr(const std::string& s) {
-  size_t a = 0, b = s.size();
-  while (a < b && static_cast<unsigned char>(s[a]) <= 0x20) a++;
-  while (b > a && static_cast<unsigned char>(s[b - 1]) <= 0x20) b--;
-  return s.substr(a, b - a);
-}
 
 void wipe(std::string& s) {
   for (size_t i = 0; i < s.size(); i++) s[i] = 0;
@@ -120,23 +120,6 @@ bool jsonTrue(const std::string& body, const char* key) {
   k += pat.size();
   while (k < body.size() && (body[k] == ' ' || body[k] == ':')) k++;
   return body.compare(k, 4, "true") == 0;
-}
-
-std::string pctEncode(const std::string& s) {
-  static const char hex[] = "0123456789ABCDEF";
-  std::string out;
-  for (const char ch : s) {
-    const unsigned char c = static_cast<unsigned char>(ch);
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' ||
-        c == '_' || c == '~') {
-      out += ch;
-    } else {
-      out += '%';
-      out += hex[c >> 4];
-      out += hex[c & 15];
-    }
-  }
-  return out;
 }
 
 // ---- PNG decoding (PNGdec, file callbacks as in PngToFramebufferConverter) ----
@@ -275,24 +258,33 @@ inline void toPanel(const GfxRenderer::Orientation o, const int x, const int y, 
   }
 }
 
-std::string describeFailure(const int status, const std::string& body) {
+// What the screen says for an answer of the helper (0 = no answer).
+const char* userText(const int status) {
+  switch (status) {
+    case 0:
+      return "Your helper is not answering.";
+    case 401:
+      return "Your helper must be connected again.";
+    case 400:
+    case 403:
+      return "Your helper cannot open this page.";
+    case 404:
+      return "The page was closed. Open it again.";
+    case 502:
+    case 504:
+      return "The site did not answer.";
+    case 503:
+      return "Your helper is not ready for this page.";
+    default:
+      return "Your helper had a problem.";
+  }
+}
+
+// Error text of a JSON answer, for the log only.
+std::string logText(const int status, const std::string& body) {
   std::string msg = jsonString(body, "error");
   if (msg.empty()) msg = jsonString(body, "message");
-  if (msg.empty()) msg = jsonString(body, "detail");
-  std::string head;
-  if (status == 0) {
-    head = "Proxy not reachable";
-  } else if (status == 401 || status == 403) {
-    head = "Proxy refused the token (HTTP " + std::to_string(status) + ")";
-  } else if (status == 404) {
-    head = "Session not found or ended";
-  } else if (status == 502) {
-    head = "Proxy could not load the page (HTTP 502)";
-  } else {
-    head = "Proxy error HTTP " + std::to_string(status);
-  }
-  if (!msg.empty()) head += ": " + msg;
-  return head;
+  return "HTTP " + std::to_string(status) + " " + msg.substr(0, 120);
 }
 }  // namespace
 
@@ -305,8 +297,27 @@ void StreamBrowserActivity::onEnter() {
   connectStarted = false;
   cancelled = false;
   closing = false;
+  goHomeAfter = false;
+  pageShown = false;
+  tapQueued = false;
+  queuedSwipe = MappedInputManager::SwipeDir::None;
   errorText.clear();
   requestUpdate();
+}
+
+// The home gesture ends the session here, before the ActivityManager takes the RenderLock for onExit().
+bool StreamBrowserActivity::handleHomeGesture() {
+  closeSession();
+  return false;
+}
+
+void StreamBrowserActivity::leave() {
+  closeSession();
+  if (goHomeAfter) {
+    onGoHome();
+  } else {
+    finish();
+  }
 }
 
 void StreamBrowserActivity::onExit() {
@@ -321,7 +332,7 @@ void StreamBrowserActivity::onExit() {
 bool StreamBrowserActivity::allocFrame() {
   if (frameBuf) return true;
   frameW = kFrameW;
-  frameH = kFrameH;
+  frameH = kPageH;
   frameStride = static_cast<size_t>((frameW + 1) / 2);
   const size_t bytes = frameStride * static_cast<size_t>(frameH);
   frameBuf = HalMemory::allocatePsram(bytes);
@@ -346,56 +357,71 @@ void StreamBrowserActivity::freeFrame() {
   fbValid = false;
 }
 
-bool StreamBrowserActivity::loadPairing() {
-  host.clear();
-  wipe(token);
-  std::string text;
-  if (!Storage.exists(kPairingPath) || !Storage.readFileToString("STR", kPairingPath, 512, text)) return false;
-  const size_t nl = text.find('\n');
-  std::string addr = trimStr(text.substr(0, nl));
-  if (nl != std::string::npos) {  // the token is line 2 only (empty in home-network mode); lines 3+ are name and type
-    const size_t nl2 = text.find('\n', nl + 1);
-    token = trimStr(text.substr(nl + 1, nl2 == std::string::npos ? std::string::npos : nl2 - nl - 1));
-  }
-  wipe(text);
-  if (addr.rfind("http://", 0) == 0) addr.erase(0, 7);
-  while (!addr.empty() && addr.back() == '/') addr.pop_back();
-  if (addr.empty() || addr.find('/') != std::string::npos) return false;
-  if (addr.find(':') == std::string::npos) addr += ":8099";
-  host = addr;
-  return true;
+// Bar button under a tap in logical units: 0 Close, 1 Type, 2 Refresh, -1 = the page.
+int StreamBrowserActivity::barButtonAt(const int x, const int y) const {
+  const float us = renderer.uiScale();
+  if (lroundf(static_cast<float>(y) * us) < kPageH) return -1;
+  return std::clamp(static_cast<int>(static_cast<float>(x) * us) * 3 / kFrameW, 0, 2);
 }
 
+// Runs while a request blocks this task. Reads the touch: Cancel / Close / Back stop the request; other touches on the
+// page are kept for loop() while a frame is fetched, but not while an earlier touch is still being sent.
 bool StreamBrowserActivity::pollAbort() {
   if (closing) return false;
   const unsigned long now = millis();
   if (!cancelled && now - lastAbortPoll >= 50) {
     lastAbortPoll = now;
     mappedInput.update(true);
-    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) cancelled = true;
+    int x = 0, y = 0;
+    if (mappedInput.wasHomeGesture()) {
+      goHomeAfter = cancelled = true;
+    } else if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      cancelled = true;
+    } else if (mappedInput.wasScreenTapped(x, y)) {
+      const bool shown = pageShown.load();
+      if (shown ? barButtonAt(x, y) == 0 : BrowserUi::hitButton(statusButton, x, y)) {
+        haptic_feedback::touchAction();
+        cancelled = true;
+      } else if (shown && queueTouches) {
+        tapQueued = true;
+        tapX = x;
+        tapY = y;
+      }
+    } else if (pageShown.load() && queueTouches && !mappedInput.wasLightPanelGesture()) {
+      const auto swipe = mappedInput.wasSwipe();
+      if (swipe != MappedInputManager::SwipeDir::None) queuedSwipe = swipe;
+    }
   }
   return cancelled;
 }
 
-// One request to the proxy (plain http). toFile: a 200 body goes to the temp PNG on SD, else the body (max 4 KB) to
-// reply.body. Returns true when the proxy answered (reply.status > 0).
-bool StreamBrowserActivity::http(const char* method, const std::string& path, const std::string* json, const bool toFile,
-                                 Reply& reply, const uint32_t timeoutMs) {
+// One request to the helper (plain http). toFile: a 200 body goes to the temp PNG on SD, else the body (max 4 KB) to
+// reply.body. Returns true when the helper answered (reply.status > 0).
+// Only a frame (toFile) is asked for twice. Everything else acts on the page, so it is sent once: on a fresh
+// connection opened by connect(), because the client repeats a request that fails on a reused one.
+bool StreamBrowserActivity::http(const char* method, const std::string& path, const std::string* json,
+                                 const bool toFile, Reply& reply, const uint32_t timeoutMs, const int connectTries) {
   const uint32_t t0 = millis();
-  freeink::SecureHttpClient& client = httpClient;  // kept across polls: the proxy connection is reused
+  freeink::SecureHttpClient& client = httpClient;  // kept across polls: the connection is reused
   bool writeFailed = false;
   int st = 0;
-  for (int attempt = 0; attempt < 2; attempt++) {
+  reply = Reply();
+  if (!toFile) client.end();
+  for (int attempt = 0; attempt < (toFile ? 2 : 1); attempt++) {
     reply = Reply();
     writeFailed = false;
-    if (!client.begin("http://" + host + path)) return false;
-    client.setTimeout(timeoutMs);
+    if (!client.begin(baseUrl + path)) return false;
     client.setReuse(true);
+    client.setTimeout(ProxyClient::kConnectTimeoutMs);
+    bool connected = false;
+    for (int i = 0; i < connectTries && !connected && !pollAbort(); i++) connected = client.connect();
+    if (cancelled && !closing) break;
+    if (!connected) continue;
+    client.setTimeout(timeoutMs);
     if (!token.empty()) client.addHeader("X-Token", token);
     if (json) client.addHeader("Content-Type", "application/json");
 
     HalFile file;
-    bool fileOpen = false;
     if (toFile) {
       Storage.mkdir("/.crosspoint");
       Storage.remove(kFramePath);
@@ -403,7 +429,6 @@ bool StreamBrowserActivity::http(const char* method, const std::string& path, co
         LOG_ERR("STR", "cannot open temp frame file");
         return false;
       }
-      fileOpen = true;
     }
     const uint8_t* payload = json ? reinterpret_cast<const uint8_t*>(json->data()) : nullptr;
     const size_t payloadLen = json ? json->size() : 0;
@@ -421,9 +446,9 @@ bool StreamBrowserActivity::http(const char* method, const std::string& path, co
           return true;
         },
         [this]() { return pollAbort(); });
-    if (fileOpen) file.close();
+    if (toFile) file.close();
     if (st > 0 || cancelled || writeFailed) break;
-    client.end();  // stale socket or no answer: retry once on a fresh connection
+    client.end();
   }
   LOG_INF("STR", "http %lu ms", static_cast<unsigned long>(millis() - t0));
   reply.status = st > 0 ? st : 0;
@@ -435,47 +460,119 @@ bool StreamBrowserActivity::http(const char* method, const std::string& path, co
   return reply.status > 0 && !writeFailed;
 }
 
-void StreamBrowserActivity::fail(const std::string& text) {
-  LOG_ERR("STR", "failed: %s", text.c_str());
-  errorText = text;
-  state = State::FAILED;
+// text is shown on the screen, detail goes to the log.
+void StreamBrowserActivity::fail(const char* text, const std::string& detail, const FailButton button) {
+  LOG_ERR("STR", "failed: %s (%s)", text, detail.c_str());
+  {
+    RenderLock lock;
+    errorText = text;
+    failButton = button;
+    state = State::FAILED;
+  }
+  pageShown = false;
   requestUpdate();
+}
+
+void StreamBrowserActivity::failAnswer(const Reply& r) {
+  if (r.status == 401) ProxyClient::noteAuthFailed();
+  fail(userText(r.status), logText(r.status, r.body), r.status == 401 ? helperButton() : FailButton::Retry);
+}
+
+void StreamBrowserActivity::reconnect() {
+  closeSession();
+  ProxyClient::reset();  // ask a helper that was down again
+  {
+    RenderLock lock;
+    haveFrame = frameFresh = grayFresh = false;
+    state = State::CONNECTING;
+  }
+  connectStarted = false;
+  cancelled = false;
+  requestUpdate();
+}
+
+void StreamBrowserActivity::pressFailButton() {
+  std::unique_ptr<Activity> child;
+  switch (failButton) {
+    case FailButton::Retry:
+      reconnect();
+      return;
+    case FailButton::GoBack:
+      leave();
+      return;
+    case FailButton::Wifi:
+      child = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput);
+      break;
+    case FailButton::SetUpHelper:
+      child = makeUniqueNoThrow<ProxyPairActivity>(renderer, mappedInput);
+      break;
+  }
+  if (!child) {
+    fail("The reader is low on memory.", "child screen");
+    return;
+  }
+  // Cancelled Wi-Fi: the error screen again (drawn by the activity manager). The helper screen always ends "cancelled".
+  startActivityForResult(std::move(child), [this](const ActivityResult&) {
+    if (WiFi.status() == WL_CONNECTED) reconnect();
+  });
 }
 
 void StreamBrowserActivity::connect() {
   if (WiFi.status() != WL_CONNECTED) {
-    fail("No Wi-Fi connection");
+    fail("Wi-Fi is not connected.", std::string(), FailButton::Wifi);
     return;
   }
-  if (!loadPairing()) {
-    fail("No proxy paired. Open Web browser > Links > Proxy.");
+  const bool dashboard = startUrl.empty();
+  const int helper = dashboard ? WebProxy::helperIndexOf("ha") : -1;
+  if (dashboard && helper < 0) {
+    fail("Home Assistant is not connected.", std::string(), FailButton::GoBack);
     return;
   }
+  // Checks that the stored helper answers before its code is sent.
+  std::string error;
+  const ProxyClient::Status ready = ProxyClient::acquire(helper, [this] { return pollAbort(); }, error);
+  if (cancelled) {
+    leave();
+    return;
+  }
+  if (ready != ProxyClient::Status::Ok) {
+    if (ready == ProxyClient::Status::NotPaired)
+      fail("No helper is connected.", error, helperButton());
+    else if (ready == ProxyClient::Status::Mismatch)  // another device has its address now
+      fail(userText(401), error, helperButton());
+    else
+      fail(userText(0), error);
+    return;
+  }
+  baseUrl = WebProxy::baseUrl();
+  wipe(token);
+  token = WebProxy::token();
+
   Reply r;
   bool ok;
-  if (startUrl.empty()) {
-    ok = http("GET", "/ha-dashboard", nullptr, false, r, 20000);
+  if (dashboard) {
+    ok = http("GET", "/ha-dashboard?h=" + std::to_string(kPageH), nullptr, false, r, 35000);
   } else {
     std::string json = "{\"url\":\"" + jsonEscape(startUrl) + "\",\"w\":" + std::to_string(kFrameW) +
-                       ",\"h\":" + std::to_string(kFrameH) + "}";
-    ok = http("POST", "/stream/open", &json, false, r, 30000);
+                       ",\"h\":" + std::to_string(kPageH) + "}";
+    ok = http("POST", "/stream/open", &json, false, r, 35000);
   }
   if (cancelled) {
-    finish();
+    leave();
     return;
   }
   if (!ok || r.status < 200 || r.status >= 300) {
-    fail(describeFailure(r.status, r.body));
+    failAnswer(r);
     return;
   }
   session = jsonString(r.body, "session");
   if (session.empty()) {
-    fail("Proxy answer has no session");
+    fail(userText(500), "no session in the answer");
     return;
   }
   if (!allocFrame()) {
     closeSession();
-    fail("Out of memory (frame store)");
+    fail("The reader is low on memory.");
     return;
   }
   sinceFrame = 0;
@@ -490,14 +587,14 @@ void StreamBrowserActivity::connect() {
 }
 
 void StreamBrowserActivity::closeSession() {
-  if (session.empty() || host.empty()) {
+  if (session.empty() || baseUrl.empty()) {
     session.clear();
     return;
   }
   closing = true;
   Reply r;
   std::string json = "{\"session\":\"" + jsonEscape(session) + "\"}";
-  http("POST", "/stream/close", &json, false, r, 1500);  // best effort; the proxy also expires idle sessions
+  http("POST", "/stream/close", &json, false, r, 1500, 1);  // best effort; the helper also ends idle sessions
   closing = false;
   session.clear();
 }
@@ -514,7 +611,7 @@ bool StreamBrowserActivity::decodeFrameFile(const bool settle) {
     LOG_ERR("STR", "PNG open failed: %d", rc);
     return false;
   }
-  if (png->getWidth() != frameW || png->getHeight() > frameH) {
+  if (png->getWidth() != frameW || png->getHeight() > kFrameH) {  // rows below the bar are dropped
     LOG_ERR("STR", "unexpected frame size %dx%d", png->getWidth(), png->getHeight());
     png->close();
     return false;
@@ -532,20 +629,22 @@ bool StreamBrowserActivity::decodeFrameFile(const bool settle) {
 }
 
 void StreamBrowserActivity::pollFrame(const bool settle) {
-  std::string path = "/stream/frame?session=" + pctEncode(session) + "&since=" +
+  std::string path = "/stream/frame?session=" + WebProxy::urlEncode(session) + "&since=" +
                      std::to_string(settle ? 0u : static_cast<unsigned>(sinceFrame)) +
                      (settle ? "&mode=settle" : "&mode=fast");
   Reply r;
+  queueTouches = true;
   const bool ok = http("GET", path, nullptr, true, r, settle ? 20000 : 10000);
+  queueTouches = false;
   if (cancelled) return;
   const unsigned long now = millis();
   if (!ok) {
     if (r.status == 0 || r.status == 200) {  // no answer (or SD write failed)
-      if (++failedPolls >= 4) fail("Lost connection to the proxy");
+      if (++failedPolls >= 4) fail(userText(0), "no frame");
       if (settle) settledFrame = sinceFrame;  // do not hammer
       return;
     }
-    fail(describeFailure(r.status, r.body));
+    failAnswer(r);
     return;
   }
   failedPolls = 0;
@@ -554,7 +653,7 @@ void StreamBrowserActivity::pollFrame(const bool settle) {
     return;
   }
   if (r.status != 200) {
-    fail(describeFailure(r.status, r.body));
+    failAnswer(r);
     return;
   }
 
@@ -571,7 +670,8 @@ void StreamBrowserActivity::pollFrame(const bool settle) {
       haveDirty = true;
     }
   }
-  const bool noChange = haveDirty && (dw <= 0 || dh <= 0);
+  // A change below kPageH is behind the bar (a helper that ignores "h").
+  const bool noChange = haveDirty && (dw <= 0 || dh <= 0 || dy >= frameH);
   const bool fullBox = settle || sinceFrame == 0 || !haveDirty;
   if (noChange && !settle) {
     // "No change, just ask for settle" (or an empty diff)
@@ -585,7 +685,7 @@ void StreamBrowserActivity::pollFrame(const bool settle) {
   LOG_INF("STR", "decode %lu ms", static_cast<unsigned long>(millis() - decodeT0));
   if (!decoded) {
     if (settle) settledFrame = sinceFrame;
-    if (++failedPolls >= 4) fail("Could not decode frames from the proxy");
+    if (++failedPolls >= 4) fail(userText(500), "frames cannot be decoded");
     return;
   }
   const uint32_t newFrame = frameNo ? static_cast<uint32_t>(frameNo) : sinceFrame;
@@ -602,6 +702,8 @@ void StreamBrowserActivity::pollFrame(const bool settle) {
       x1 = std::max(x1, dirtyX + dirtyW);
       y1 = std::max(y1, dirtyY + dirtyH);
     }
+    // A 1-bit frame that was never painted: the framebuffer misses its changes after the gray frame.
+    if (settle && frameFresh && !grayFresh) fbValid = false;
     dirtyX = x0;
     dirtyY = y0;
     dirtyW = std::max(0, x1 - x0);
@@ -624,22 +726,22 @@ void StreamBrowserActivity::pollFrame(const bool settle) {
 void StreamBrowserActivity::sendInput(const std::string& jsonIn) {
   std::string json = jsonIn;
   Reply r;
-  const bool ok = http("POST", "/input", &json, false, r, 5000);
+  // The helper answers after the page has reacted, which can take long on a slow page.
+  http("POST", "/input", &json, false, r, 20000);
   wipe(json);
   if (cancelled) return;
-  if (!ok) {
-    if (r.status == 0) return;  // transient: the next frame poll will report a dead proxy
-    fail(describeFailure(r.status, r.body));
+  lastChangeAt = millis();
+  settleOffered = false;
+  if (r.status == 0) {  // maybe done, maybe not: look at the page, never send it again
+    nextPollAt = 0;
     return;
   }
   if (r.status < 200 || r.status >= 300) {
-    fail(describeFailure(r.status, r.body));
+    failAnswer(r);
     return;
   }
   // Whether or not the page says it changed, look soon (a click may start a slow load).
   nextPollAt = millis() + (jsonTrue(r.body, "changed") ? 200 : 500);
-  lastChangeAt = millis();
-  settleOffered = false;
 }
 
 void StreamBrowserActivity::sendScroll(const int x, const int y, const int dy) {
@@ -654,7 +756,7 @@ void StreamBrowserActivity::requestFullRefresh() {
     fullRefreshNext = true;
     fbValid = false;
   }
-  sinceFrame = 0;  // the proxy then sends the whole frame
+  sinceFrame = 0;  // the helper then sends the whole frame
   settledFrame = 0xFFFFFFFFu;
   nextPollAt = 0;
 }
@@ -686,26 +788,18 @@ void StreamBrowserActivity::loop() {
   int x = 0, y = 0;
   if (state == State::FAILED) {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-      finish();
-    } else if (mappedInput.wasScreenTapped(x, y) || mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-      closeSession();
-      state = State::CONNECTING;
-      connectStarted = false;
-      cancelled = false;
-      requestUpdate();
+      leave();
+    } else if ((mappedInput.wasScreenTapped(x, y) && BrowserUi::hitButton(statusButton, x, y)) ||
+               mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      haptic_feedback::touchAction();
+      pressFailButton();
     }
     return;
   }
 
   // ---- STREAMING ----
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    closeSession();
-    finish();
-    return;
-  }
-  if (cancelled) {
-    closeSession();
-    finish();
+  if (cancelled || mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    leave();
     return;
   }
 
@@ -718,55 +812,78 @@ void StreamBrowserActivity::loop() {
     return;
   }
 
-  const int sw = renderer.getScreenWidth();
+  bool tapped = mappedInput.wasScreenTapped(x, y);
+  if (!tapped && tapQueued) {
+    tapped = true;
+    x = tapX;
+    y = tapY;
+  }
+  tapQueued = false;
+  if (!pageShown.load()) {  // still "Opening full page..."
+    queuedSwipe = MappedInputManager::SwipeDir::None;
+    if (tapped && BrowserUi::hitButton(statusButton, x, y)) {
+      haptic_feedback::touchAction();
+      leave();
+      return;
+    }
+    tapped = false;
+  }
   if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, kFullRefreshHoldMs)) {
     requestFullRefresh();
     return;
   }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) || mappedInput.wasScreenLongPress(x, y)) {
+  int hx = 0, hy = 0;
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) ||
+      (pageShown.load() && mappedInput.wasScreenLongPress(hx, hy) && barButtonAt(hx, hy) < 0)) {
     openKeyboard();
     return;
   }
-  if (mappedInput.wasScreenTapped(x, y)) {
-    if (x >= sw - kCornerZone && y < kCornerZone) {
-      requestFullRefresh();
-    } else if (x < kCornerZone && y < kCornerZone) {  // top-left corner = leave (touch-only exit, same as Back)
-      closeSession();
-      finish();
-    } else {
-      char buf[48];
-      // Touch coordinates are logical (UI-scaled) units; the page is in panel pixels.
-      const float us = renderer.uiScale();
-      const int tx = static_cast<int>(lroundf(static_cast<float>(x) * us));
-      const int ty = static_cast<int>(lroundf(static_cast<float>(y) * us));
-      snprintf(buf, sizeof(buf), ",\"x\":%d,\"y\":%d}", std::clamp(tx, 0, kFrameW - 1), std::clamp(ty, 0, kFrameH - 1));
-      sendInput("{\"session\":\"" + jsonEscape(session) + "\",\"type\":\"tap\"" + buf);
+  if (tapped) {
+    const int button = barButtonAt(x, y);
+    if (button >= 0) {
+      haptic_feedback::touchAction();
+      if (button == 0) {
+        leave();
+      } else if (button == 1) {
+        openKeyboard();
+      } else {
+        requestFullRefresh();
+      }
+      return;
     }
+    char buf[48];
+    // Touch coordinates are logical (UI-scaled) units; the page is in panel pixels.
+    const float us = renderer.uiScale();
+    const int tx = static_cast<int>(lroundf(static_cast<float>(x) * us));
+    const int ty = static_cast<int>(lroundf(static_cast<float>(y) * us));
+    snprintf(buf, sizeof(buf), ",\"x\":%d,\"y\":%d}", std::clamp(tx, 0, kFrameW - 1), std::clamp(ty, 0, kPageH - 1));
+    sendInput("{\"session\":\"" + jsonEscape(session) + "\",\"type\":\"tap\"" + buf);
     return;
   }
-  const int dyPx = kFrameH * kScrollPercent / 100;
-  int sx = 0, sy = 0;
-  const MappedInputManager::SwipeDir swipe = mappedInput.wasSwipe(&sx, &sy);
+  const int dyPx = kPageH * kScrollPercent / 100;
+  MappedInputManager::SwipeDir swipe = mappedInput.wasSwipe();
+  if (swipe == MappedInputManager::SwipeDir::None) swipe = queuedSwipe;
+  queuedSwipe = MappedInputManager::SwipeDir::None;
   if (swipe == MappedInputManager::SwipeDir::Up) {  // finger moves up = the page moves up = scroll down
-    sendScroll(kFrameW / 2, kFrameH / 2, dyPx);
+    sendScroll(kFrameW / 2, kPageH / 2, dyPx);
     return;
   }
   if (swipe == MappedInputManager::SwipeDir::Down) {
-    sendScroll(kFrameW / 2, kFrameH / 2, -dyPx);
+    sendScroll(kFrameW / 2, kPageH / 2, -dyPx);
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::PageForward) ||
       mappedInput.wasReleased(MappedInputManager::Button::Down) ||
       mappedInput.wasReleased(MappedInputManager::Button::NavNext) ||
       mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-    sendScroll(kFrameW / 2, kFrameH / 2, dyPx);
+    sendScroll(kFrameW / 2, kPageH / 2, dyPx);
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::PageBack) ||
       mappedInput.wasReleased(MappedInputManager::Button::Up) ||
       mappedInput.wasReleased(MappedInputManager::Button::NavPrevious) ||
       mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-    sendScroll(kFrameW / 2, kFrameH / 2, -dyPx);
+    sendScroll(kFrameW / 2, kPageH / 2, -dyPx);
     return;
   }
 
@@ -779,29 +896,54 @@ void StreamBrowserActivity::loop() {
     pollFrame(false);
   }
   if (cancelled) {
-    closeSession();
-    finish();
+    leave();
     return;
   }
   const unsigned long after = millis();
   nextPollAt = after + ((after - lastChangeAt < kBusyWindowMs) ? kFastPollMs : kIdlePollMs);
 }
 
-void StreamBrowserActivity::drawStatus(const char* l1, const char* l2) {
+void StreamBrowserActivity::drawStatus(const char* bold, const char* detail, const char* button) {
   renderer.clearScreen();
-  const int w = renderer.getScreenWidth();
-  const int h = renderer.getScreenHeight();
-  const std::string a = renderer.truncatedText(UI_10_FONT_ID, l1, w - 24);
-  renderer.drawCenteredText(UI_10_FONT_ID, h / 2 - 20, a.c_str());
-  if (l2 && l2[0]) {
-    const std::string b = renderer.truncatedText(UI_10_FONT_ID, l2, w - 24);
-    renderer.drawCenteredText(UI_10_FONT_ID, h / 2 + 10, b.c_str());
-  }
+  statusButton = BrowserUi::drawMessage(renderer, "Full page", bold, detail, button);
   fbValid = false;
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
 }
 
+// The button bar below the page, into the framebuffer (logical units; not inside a PhysicalScope).
+void StreamBrowserActivity::drawBar() const {
+  {
+    const GfxRenderer::PhysicalScope physical(renderer);
+    const int w = renderer.getScreenWidth();
+    const int h = renderer.getScreenHeight();
+    renderer.fillRect(0, kPageH, w, h - kPageH, false);
+    renderer.fillRect(0, kPageH, w, 2, true);
+    renderer.fillRect(kFrameW / 3 - 1, kPageH, 2, h - kPageH, true);
+    renderer.fillRect(kFrameW * 2 / 3 - 1, kPageH, 2, h - kPageH, true);
+  }
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);  // the case covers the lowest rows
+  const int barTop = static_cast<int>(lroundf(kPageH / renderer.uiScale()));
+  const int mid = barTop + (renderer.getScreenHeight() - bottom - barTop) / 2;
+  const int cell = renderer.getScreenWidth() / 3;
+  static const char* const kLabels[] = {"Close", "Type", "Refresh"};
+  constexpr int ICON = 24, GAP = 4;
+  for (int i = 0; i < 3; i++) {
+    const int lead = i == 0 ? ICON + GAP : 0;
+    const int w = lead + renderer.getTextWidth(UI_12_FONT_ID, kLabels[i], EpdFontFamily::BOLD);
+    const int x = cell * i + (cell - w) / 2;
+    if (lead) {
+      auto target = makeUiTarget(renderer);
+      target.bitmap(freeink::ui::Rect{static_cast<int16_t>(x), static_cast<int16_t>(mid - ICON / 2), ICON, ICON},
+                    freeink::ui::bitmapFromIcon(icon_header_back_32), freeink::ui::BitmapMode::Contain);
+    }
+    renderer.drawText(UI_12_FONT_ID, x + lead, mid - renderer.getLineHeight(UI_12_FONT_ID) / 2, kLabels[i], true,
+                      EpdFontFamily::BOLD);
+  }
+}
+
 void StreamBrowserActivity::renderFrame() {
+  if (!fbValid) drawBar();
   const GfxRenderer::PhysicalScope physical(renderer);  // the frame is panel pixels: no UI scaling
   const int sw = renderer.getScreenWidth();
   const int sh = renderer.getScreenHeight();
@@ -833,6 +975,7 @@ void StreamBrowserActivity::renderFrame() {
 bool StreamBrowserActivity::renderGray() {
 #if CROSSPOINT_GRAY_UI
   if (!display.supportsGray16Image()) return false;
+  drawBar();
   const GfxRenderer::PhysicalScope physical(renderer);  // panel pixels, not UI-scaled units
   const int pw = renderer.getDisplayWidth();
   const int ph = renderer.getDisplayHeight();
@@ -862,6 +1005,17 @@ bool StreamBrowserActivity::renderGray() {
       dst = static_cast<uint8_t>((dst & ~(0x0F << shift)) | (lvl << shift));
     }
   }
+  // The bar comes from the framebuffer (1 bit per pixel, 0 = black, panel rows).
+  const uint8_t* fb = renderer.getFrameBuffer();
+  for (int y = kPageH; y < renderer.getScreenHeight(); y++) {
+    for (int x = 0; x < renderer.getScreenWidth(); x++) {
+      int px = 0, py = 0;
+      toPanel(o, x, y, px, py, pw, ph);
+      if (px < 0 || px >= pw || py < 0 || py >= ph) continue;
+      if (fb[static_cast<size_t>(py) * static_cast<size_t>((pw + 7) / 8) + (px >> 3)] & (0x80u >> (px & 7))) continue;
+      img[static_cast<size_t>(py) * stride + (px >> 1)] |= static_cast<uint8_t>((px & 1) ? 0x0F : 0xF0);
+    }
+  }
   return display.displayGray16Image(img.get(), false);
 #else
   return false;
@@ -869,22 +1023,28 @@ bool StreamBrowserActivity::renderGray() {
 }
 
 void StreamBrowserActivity::render(RenderLock&&) {
-  if (state == State::CONNECTING) {
-    drawStatus("Connecting...", "(Back = cancel)");
-    return;
+  if (paintedVisit != activityManager.visit()) {  // e.g. the light panel was open: paint the page and the bar anew
+    paintedVisit = activityManager.visit();
+    fbValid = false;
   }
   if (state == State::FAILED) {
-    drawStatus(errorText.c_str(), "Tap = retry, Back = leave");
+    drawStatus("Full page view stopped", errorText.c_str(),
+               failButton == FailButton::Wifi          ? "Connect to Wi-Fi"
+               : failButton == FailButton::SetUpHelper ? "Set up helper"
+               : failButton == FailButton::GoBack      ? "Go back"
+                                                       : "Try again");
     return;
   }
-  if (!haveFrame || !frameBuf) {
-    drawStatus("Waiting for the first frame...", "(Back = leave)");
+  if (state == State::CONNECTING || !haveFrame || !frameBuf) {
+    drawStatus("Opening full page...", nullptr, "Cancel");
     return;
   }
+  HeaderBackTapTarget::clear();  // the page has its own top left corner
   if (grayFresh && frameFresh) {
     grayFresh = false;
     if (renderGray()) {
       frameFresh = false;  // the framebuffer still holds the last 1-bit frame; fbValid stays as it was
+      pageShown = true;
       return;
     }
     // no 16-level path: paint the whole settle frame as 1-bit
@@ -892,4 +1052,5 @@ void StreamBrowserActivity::render(RenderLock&&) {
     fullRefreshNext = true;
   }
   renderFrame();
+  pageShown = true;
 }

@@ -14,6 +14,8 @@
 #include <cstring>
 #include <vector>
 
+#include "ProxyClient.h"
+#include "WebPageProbe.h"
 #include "WebProxy.h"
 #include "network/HttpDownloader.h"
 
@@ -21,6 +23,7 @@ namespace WL = WebImageLogic;
 
 namespace {
 constexpr const char* TAG = "WIMG";
+constexpr size_t MAX_HELPER_BYTES = 2 * 1024 * 1024;  // a dithered PNG is larger than the photo it came from
 
 bool aborted(const std::function<bool()>& f) { return f && f(); }
 
@@ -51,11 +54,50 @@ void markBad(const std::string& url) {
   }
 }
 
+// Address without its query, for the log.
+std::string logName(const std::string& url) { return url.substr(0, url.find_first_of("?#")); }
+
+// A paired helper is stored and may be asked for this address.
+bool helperFor(const std::string& url) {
+  if (WebPageProbe::isPrivateUrl(url)) return false;
+  for (int i = 0; i < WebProxy::helperCount(); i++)
+    if (!WebProxy::helperName(i).empty()) return true;
+  return false;
+}
+
+// The picture through a helper (it reads WebP and AVIF too) into `raw`. False on any failure.
+bool downloadViaHelper(const std::string& url, const std::string& raw, const int width,
+                       const std::function<bool()>& shouldAbort) {
+  Storage.remove(raw.c_str());
+  HalFile out;
+  if (!Storage.openFileForWrite(TAG, raw, out)) return false;
+  const uint32_t start = millis();
+  size_t total = 0;
+  std::string err;
+  const ProxyClient::Status st = ProxyClient::fetchImage(
+      url, width, shouldAbort,
+      [&](const uint8_t* d, size_t n) {
+        if (total + n > MAX_HELPER_BYTES || out.write(d, n) != n) return false;
+        total += n;
+        return true;
+      },
+      err);
+  out.close();
+  if (st == ProxyClient::Status::Ok && total > 0) {
+    LOG_INF(TAG, "helper: %u B in %lu ms: %s", (unsigned)total, (unsigned long)(millis() - start),
+            logName(url).c_str());
+    return true;
+  }
+  LOG_INF(TAG, "helper failed (%d %s)", static_cast<int>(st), err.c_str());
+  Storage.remove(raw.c_str());
+  return false;
+}
+
 // Download the original to `raw`. Returns false with `err` set. Retries a failed connection for up to 75 s
 // (the same style as the page load: the first minute after a Wi-Fi join is unreliable on some networks),
 // but not an HTTP answer: a 4xx/5xx means the picture is not there.
-bool download(const std::string& url, const std::string& raw, const std::function<bool()>& shouldAbort,
-              std::string& err) {
+bool download(const std::string& url, const std::string& raw, const int maxTries,
+              const std::function<bool()>& shouldAbort, std::string& err) {
   const bool https = url.rfind("https://", 0) == 0;
   const uint32_t start = millis();
   int tries = 0;
@@ -82,6 +124,7 @@ bool download(const std::string& url, const std::string& raw, const std::functio
     HttpDownloader::FetchOptions opt;
     opt.statusOut = &status;
     opt.shouldAbort = shouldAbort;
+    opt.timeoutMs = 12000;
     opt.accept = "image/jpeg,image/png,image/gif;q=0.9,*/*;q=0.1";  // no WebP/AVIF: servers often honour this
     const bool ok = HttpDownloader::fetchUrl(
         url,
@@ -100,7 +143,8 @@ bool download(const std::string& url, const std::string& raw, const std::functio
         opt);
     out.close();
     if (ok && total > 0 && !tooBig && !writeFail) {
-      LOG_INF(TAG, "downloaded %u B in %lu ms: %s", (unsigned)total, (unsigned long)(millis() - start), url.c_str());
+      LOG_INF(TAG, "downloaded %u B in %lu ms: %s", (unsigned)total, (unsigned long)(millis() - start),
+              logName(url).c_str());
       return true;
     }
     Storage.remove(raw.c_str());
@@ -120,7 +164,7 @@ bool download(const std::string& url, const std::string& raw, const std::functio
       err = "HTTP " + std::to_string(status);
       return false;
     }
-    if (++tries >= 8 || millis() - start >= 75000) {
+    if (++tries >= maxTries || millis() - start >= 75000) {
       err = "download failed";
       return false;
     }
@@ -173,7 +217,7 @@ bool fetchViaProxy(const std::string& url, const int maxW, const int maxH, WebIm
     return false;
   }
   LOG_INF(TAG, "proxy img %dx%d, %u B in %lu ms: %s", bw, bh, (unsigned)total, (unsigned long)(millis() - t0),
-          url.c_str());
+          logName(url).c_str());
   out.path = finalPath;
   out.width = bw;
   out.height = bh;
@@ -193,54 +237,12 @@ bool convert(WL::Format fmt, HalFile& in, HalFile& out, int tw, int th) {
       return false;
   }
 }
-}  // namespace
 
-bool WebImage::lookup(const std::string& url, const int maxW, const int maxH, Prepared& out) {
-  out = Prepared{};
-  const std::string path = WL::bmpPath(url, maxW, maxH);
-  if (!Storage.exists(path.c_str())) return false;
-  if (!bmpSize(path, out.width, out.height)) {
-    Storage.remove(path.c_str());  // truncated by a power loss: drop it
-    return false;
-  }
-  out.path = path;
-  out.fromCache = true;
-  return true;
-}
-
-bool WebImage::prepare(const std::string& url, const int maxW, const int maxH, Prepared& out,
-                       const std::function<bool()>& shouldAbort) {
-  if (lookup(url, maxW, maxH, out)) return true;
-  out = Prepared{};
-  if (!ensureCacheDir()) {
-    out.error = "SD cache folder failed";
-    return false;
-  }
-  if (Storage.exists(WL::badPath(url).c_str())) {
-    out.error = "image not supported";
-    return false;
-  }
-
-  // 0. proxy (when configured and healthy): it downloads, decodes and dithers; we only store the BMP
-  if (WebProxy::available()) {
-    if (fetchViaProxy(url, maxW, maxH, out, shouldAbort)) return true;
-    out = Prepared{};
-    if (aborted(shouldAbort)) {
-      out.error = "cancelled";
-      return false;
-    }
-  }
-
-  // 1. fetch the original
-  const std::string raw = WL::rawPath(url);
-  if (!download(url, raw, shouldAbort, out.error)) return false;
-  if (aborted(shouldAbort)) {
-    Storage.remove(raw.c_str());
-    out.error = "cancelled";
-    return false;
-  }
-
-  // 2. what is it, and how big
+// Turns the downloaded file into the cached BMP and removes it. original: the file is the picture of the site itself,
+// so a file that cannot be used is remembered and not fetched again.
+bool decodeRaw(const std::string& url, const std::string& raw, const int maxW, const int maxH, const bool original,
+               WebImage::Prepared& out) {
+  // what is it, and how big
   WL::Format fmt = WL::Format::Unknown;
   int sw = 0, sh = 0;
   {
@@ -258,20 +260,20 @@ bool WebImage::prepare(const std::string& url, const int maxW, const int maxH, P
     in.close();
     if (!sized) {
       Storage.remove(raw.c_str());
-      markBad(url);
+      if (original) markBad(url);
       out.error = fmt == WL::Format::Unknown ? "unsupported image type" : "unreadable image";
       return false;
     }
   }
   if (sw < WL::MIN_IMAGE_PX || sh < WL::MIN_IMAGE_PX) {
     Storage.remove(raw.c_str());
-    markBad(url);
+    if (original) markBad(url);
     out.error = "image too small";
     return false;
   }
   if (sw > WL::MAX_SRC_WIDTH || sh > WL::MAX_SRC_HEIGHT) {
     Storage.remove(raw.c_str());
-    markBad(url);
+    if (original) markBad(url);
     out.error = "image too large (max 2048x3072)";
     return false;
   }
@@ -282,7 +284,7 @@ bool WebImage::prepare(const std::string& url, const int maxW, const int maxH, P
     return false;
   }
 
-  // 3. decode to a temporary BMP, then rename: a half written file is never taken for a cached picture
+  // decode to a temporary BMP, then rename: a half written file is never taken for a cached picture
   const std::string finalPath = WL::bmpPath(url, maxW, maxH);
   const std::string tmpPath = finalPath + ".tmp";
   Storage.remove(tmpPath.c_str());
@@ -316,8 +318,68 @@ bool WebImage::prepare(const std::string& url, const int maxW, const int maxH, P
     return false;
   }
   out.path = finalPath;
-  pruneCache();
+  WebImage::pruneCache();
   return true;
+}
+}  // namespace
+
+bool WebImage::lookup(const std::string& url, const int maxW, const int maxH, Prepared& out) {
+  out = Prepared{};
+  const std::string path = WL::bmpPath(url, maxW, maxH);
+  if (!Storage.exists(path.c_str())) return false;
+  if (!bmpSize(path, out.width, out.height)) {
+    Storage.remove(path.c_str());  // truncated by a power loss: drop it
+    return false;
+  }
+  out.path = path;
+  out.fromCache = true;
+  return true;
+}
+
+bool WebImage::prepare(const std::string& url, const int maxW, const int maxH, Prepared& out,
+                       const std::function<bool()>& shouldAbort) {
+  if (lookup(url, maxW, maxH, out)) return true;
+  out = Prepared{};
+  if (!ensureCacheDir()) {
+    out.error = "SD cache folder failed";
+    return false;
+  }
+  // 0. old-style proxy (when configured and healthy): it downloads, decodes and dithers; we only store the BMP
+  if (WebProxy::available()) {
+    if (fetchViaProxy(url, maxW, maxH, out, shouldAbort)) return true;
+    out = Prepared{};
+    if (aborted(shouldAbort)) {
+      out.error = "cancelled";
+      return false;
+    }
+  }
+
+  // 1. through a helper; whatever goes wrong there, the site itself is asked once
+  const std::string raw = WL::rawPath(url);
+  const bool helper = helperFor(url);
+  const auto cancelled = [&] {
+    if (!aborted(shouldAbort)) return false;
+    Storage.remove(raw.c_str());
+    out = Prepared{};
+    out.error = "cancelled";
+    return true;
+  };
+  if (helper) {
+    const bool got = downloadViaHelper(url, raw, maxW, shouldAbort);
+    if (cancelled()) return false;
+    if (got && decodeRaw(url, raw, maxW, maxH, /*original=*/false, out)) return true;
+    if (got) LOG_INF(TAG, "helper picture not usable: %s", out.error.c_str());
+    out = Prepared{};
+  }
+
+  // 2. the original
+  if (Storage.exists(WL::badPath(url).c_str())) {
+    out.error = "image not supported";
+    return false;
+  }
+  if (!download(url, raw, helper ? 1 : 8, shouldAbort, out.error)) return false;
+  if (cancelled()) return false;
+  return decodeRaw(url, raw, maxW, maxH, /*original=*/true, out);
 }
 
 bool WebImage::draw(GfxRenderer& renderer, const std::string& bmpPath, const int x, const int y, const int maxW,

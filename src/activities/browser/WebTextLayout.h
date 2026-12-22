@@ -7,7 +7,8 @@
 // Inline links (optional): `<a href="ABSOLUTE_URL">link text</a>` inside a block. The URL has &amp; &lt; &gt;
 // escapes and no '"' (use %22). An anchor never spans blocks (an unclosed one ends with its block). Anchors do not
 // nest. No spaces right after the opening or right before the closing tag. These tags are zero width: decode()
-// strips them and layoutPage() reports where the link text landed (see LinkTable).
+// strips them and layoutPage() reports where the link text landed (see LinkTable). The href is passed on as it is, so
+// private forms such as "img:3" work too.
 //
 // Nothing here owns text. A page is laid out on demand from a resume position (Pos) into a small
 // vector of Line spans that point into the original text; the caller caches only the 8-byte Pos of

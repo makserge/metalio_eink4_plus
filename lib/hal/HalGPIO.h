@@ -55,6 +55,7 @@ class HalGPIO {
   unsigned long tapDownMs = 0;
   unsigned long tapHoldMs = 0;
   bool tapPressEdge = false;
+  mutable bool tapLongFired = false;  // the long press was reported; like a finger, no tap follows
 #endif
 
  public:
@@ -159,6 +160,7 @@ class HalGPIO {
     tapNx = nx;
     tapNy = ny;
     tapPhase = 1;
+    tapLongFired = false;
     tapPressEdge = true;
     tapDownMs = millis();
     tapHoldMs = holdMs;

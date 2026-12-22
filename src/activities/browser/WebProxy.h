@@ -1,10 +1,12 @@
 #pragma once
-// inkbrowser fork: optional page/image proxy (see companion-ha/proxy/PROXY-API.md).
+// inkbrowser fork: the stored helpers (page proxies). At most two, at most one per type ("android" = phone app,
+// "ha" = Home Assistant add-on). A stored helper is always on.
 //
-// Config: SD file /.crosspoint/web-proxy.txt, line 1 "host:port", optional line 2 = token. Read once, cached.
-// available() = configured and GET /v1/health answered within 2 s; the answer (also a failure) is cached for 60 s,
-// so a dead proxy costs one 1.5 s probe per 15 s (healthy answers are trusted 60 s). The probe never carries the token and direct fetching is not delayed otherwise.
-// Every request carries X-Reader-Id (MAC without colons) and, when set, X-Proxy-Token.
+// Config: one SD file per helper, /.crosspoint/web-proxy.txt and /.crosspoint/web-proxy-2.txt. Lines: 1 "host:port",
+// 2 token (may be empty), 3 name, 4 type. A fifth line "direct" of older versions is ignored. Read once, cached.
+// A file without a name is an old-style /v1 proxy (name and type are ""). Paired helpers are used through
+// ProxyClient.h; available(), request() and requestStream() below are only for the old /v1 protocol.
+// address(), token(), baseUrl(), pairedName() and pairedType() refer to the selected helper.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -13,6 +15,8 @@
 namespace WebProxy {
 
 constexpr const char* CONFIG_PATH = "/.crosspoint/web-proxy.txt";
+constexpr const char* CONFIG_PATH_2 = "/.crosspoint/web-proxy-2.txt";
+constexpr int MAX_HELPERS = 2;
 
 // A response body collected in PSRAM.
 struct Body {
@@ -27,28 +31,38 @@ struct Body {
   void release();
 };
 
-bool configured();
+// The stored helpers, 0 .. helperCount()-1. Strings are "" for an index out of range. An index is valid until the next
+// setPairing(), setAddress() or forgetHelper().
+int helperCount();
+int helperIndexOf(const std::string& type);  // -1 = no helper of this type
+std::string helperName(int i);
+std::string helperType(int i);
+std::string helperAddress(int i);  // "host:port"
+bool forgetHelper(int i);
+// The helper that the functions below refer to. Not stored: 0 after a restart. selected() is -1 without a helper.
+void select(int i);
+int selected();
+
+bool configured();      // at least one helper is stored
 std::string address();  // "host:port" or ""
-std::string token();    // "" = none
-// "host:port" or "host:port token" (also "http://host:port/"). Empty text deletes the file (proxy off).
+std::string token();    // "" = none; never log it
+// Old-style /v1 proxy: "host:port" or "host:port token" (also "http://host:port/"). Empty text = forget().
 bool setAddress(const std::string& text);
 
-// True when configured and the proxy answered /v1/health (probes at most once per 60 s).
+// True when the selected helper is an old-style one and answered /v1/health (asked again after 60 s, or
+// after 15 s when it was down).
 bool available();
-// A request failed at network level: treat the proxy as down for 60 s.
+// A /v1 request failed at network level: treat the old-style proxy as down for 15 s.
 void markDown();
 // Forget the cached health answer (a retry probes again at once).
 void resetHealth();
-// Pairing (new /info protocol): config lines 3 = paired name, 4 = type ("ha"/"android"). The old code ignores them.
-// setPairing writes all four lines (hostPort is "host:port"). forget() = proxy off and pairing deleted.
+// Stores a helper (hostPort is "host:port"), replaces the one of the same type and selects it. False: not stored.
 bool setPairing(const std::string& hostPort, const std::string& token, const std::string& name,
-                const std::string& type, bool liteOff = false);
-void forget();
-// Paired proxy on (Lite) or off (Direct fetching; the pairing is kept). Line 5 of the file: "direct".
-bool setLiteEnabled(bool on);
-std::string pairedName();  // "" = not paired (old /v1 proxy or none)
+                const std::string& type);
+void forget();             // forgetHelper(selected())
+std::string pairedName();  // "" = old-style /v1 proxy or none
 std::string pairedType();
-bool isLite();             // configured, paired and not switched off: pages go through ProxyClient (/lite)
+bool isLite();             // the selected helper is a paired one (pages go through ProxyClient)
 
 // "http://host:port" (no trailing slash), "" when not configured.
 std::string baseUrl();

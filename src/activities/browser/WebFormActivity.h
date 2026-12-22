@@ -3,7 +3,8 @@
 //
 // A list with one row per visible field: tap a text/email/number/search/textarea row to type (KeyboardEntryActivity,
 // InputType::Password for password fields, shown as ******** on screen), tap a checkbox/radio row to toggle, tap a
-// select row to pick an option (the list then shows the options), and ">> Submit" rows at the end.
+// select row to pick an option (the list then shows the options), and the form's buttons (or "Send") at the end.
+// Internal field names are never shown: a field without a label is called "Text", "Password", ...
 // Submit builds the request (WebForm::buildRequest). On success the request is stored in `out` (valid = true) and
 // the screen finishes; the caller then loads it. Back (or a refused form) leaves `out->valid` false.
 // Password values are wiped from RAM when the screen closes; nothing is logged.

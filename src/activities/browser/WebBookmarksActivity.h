@@ -1,7 +1,9 @@
 #pragma once
 // inkbrowser fork: list of the browser's bookmarks or history. Tap (or Confirm) on an entry finishes
 // with a KeyboardResult whose text is the address to open; Back finishes cancelled. Hold an entry
-// (or swipe it left) for "Delete"; the history list also offers "Clear all".
+// (or swipe it left) for "Remove"; the history list also offers "Remove all". Local pages ("sd:") are not listed.
+#include <cstdint>
+#include <string>
 #include <vector>
 
 #include "WebBookmarks.h"
@@ -20,7 +22,9 @@ class WebBookmarksActivity final : public UiListActivity {
  private:
   const Mode mode;
   WebEntryList list;                              // all entry text lives in one PSRAM block
-  std::vector<freeink::ui::ListItem> rowItems_;   // views into `list`; rebuilt only when the list reloads
+  std::vector<freeink::ui::ListItem> rowItems_;   // views into `list` and `sites`; rebuilt when the list reloads
+  std::vector<uint8_t> entryOfRow;                // row -> index into `list`
+  std::string sites;                              // site names of the rows, each with its '\0'
   OptionPopup popup;
 
   int listCount() const override { return static_cast<int>(rowItems_.size()); }
@@ -33,8 +37,9 @@ class WebBookmarksActivity final : public UiListActivity {
 #endif
   bool handleCustomInput() override;
   void onBackButton() override;
+  void drawFooter() override;
   const char* headerTitle() const override;
 
   void reload();
-  void showActions(int index);
+  void showActions(int row);
 };

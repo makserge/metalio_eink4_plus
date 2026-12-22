@@ -15,11 +15,12 @@ bool g_enabled = true;
 
 bool nameIs(const lxb_char_t* n, size_t len, const char* s) { return strlen(s) == len && memcmp(n, s, len) == 0; }
 
-// Same subtree skip list as the WebPageProbe walker: text in here is never shown, so it never scores.
+// Same subtree skip list as the WebPageProbe walker: text in here is never shown, so it never scores. (Forms score: some
+// sites wrap the whole page in one; the walker drops small forms.)
 bool isSkipped(const lxb_char_t* n, size_t len) {
   static const char* const kSkip[] = {"script", "style",  "noscript", "template", "head",   "nav",   "footer",
-                                      "aside",  "form",   "svg",      "iframe",   "button", "select", "input",
-                                      "textarea", "canvas", "audio",  "video",    "object", "embed", "map"};
+                                      "aside",  "svg",    "iframe",   "button",   "select", "input", "textarea",
+                                      "canvas", "audio",  "video",    "object",   "embed",  "map"};
   for (const char* s : kSkip)
     if (nameIs(n, len, s)) return true;
   return false;

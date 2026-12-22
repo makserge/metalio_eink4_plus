@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "WebForm.h"
 #include "network/HttpDownloader.h"
@@ -20,12 +21,17 @@ constexpr uint32_t HEALTH_TTL_MS = 60000;  // a healthy answer is trusted this l
 constexpr uint32_t DOWN_TTL_MS = 15000;    // a failed probe / unreachable host is retried after this long
 constexpr uint32_t HEALTH_TIMEOUT_MS = 1500;
 
+struct Helper {
+  std::string address;
+  std::string token;
+  std::string name;  // "" = old-style /v1 proxy
+  std::string type;  // "android" / "ha"
+  int slot = 0;      // which config file
+};
+
 bool g_loaded = false;
-std::string g_address;
-std::string g_token;
-std::string g_name;  // paired name (line 3), "" = old-style /v1 proxy without pairing
-std::string g_type;  // "ha" / "android" (line 4)
-bool g_liteOff = false;  // line 5 "direct": paired, but pages are fetched directly
+std::vector<Helper> g_helpers;
+int g_selected = 0;
 uint32_t g_ttlMs = HEALTH_TTL_MS;
 
 bool g_checked = false;
@@ -39,28 +45,49 @@ std::string trim(const std::string& s) {
   return s.substr(a, b - a);
 }
 
+const char* slotPath(const int slot) { return slot == 0 ? CONFIG_PATH : CONFIG_PATH_2; }
+
+int indexOf(const std::string& type) {
+  for (size_t i = 0; i < g_helpers.size(); i++)
+    if (g_helpers[i].type == type) return static_cast<int>(i);
+  return -1;
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
-  g_address.clear();
-  g_token.clear();
-  g_name.clear();
-  g_type.clear();
-  g_liteOff = false;
-  std::string text;
-  if (!Storage.exists(CONFIG_PATH) || !Storage.readFileToString("WPX", CONFIG_PATH, 512, text)) return;
-  // Lines: 1 host:port, 2 token, 3 paired name, 4 paired type.
-  std::string mode;
-  std::string* fields[5] = {&g_address, &g_token, &g_name, &g_type, &mode};
-  size_t pos = 0;
-  for (int i = 0; i < 5 && pos <= text.size(); i++) {
-    const size_t nl = text.find('\n', pos);
-    *fields[i] = trim(text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
-    if (nl == std::string::npos) break;
-    pos = nl + 1;
+  g_helpers.clear();
+  for (int slot = 0; slot < MAX_HELPERS; slot++) {
+    std::string text;
+    if (!Storage.exists(slotPath(slot)) || !Storage.readFileToString("WPX", slotPath(slot), 512, text)) continue;
+    Helper h;
+    h.slot = slot;
+    std::string* fields[4] = {&h.address, &h.token, &h.name, &h.type};
+    size_t pos = 0;
+    for (int i = 0; i < 4 && pos <= text.size(); i++) {
+      const size_t nl = text.find('\n', pos);
+      *fields[i] = trim(text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
+      if (nl == std::string::npos) break;
+      pos = nl + 1;
+    }
+    WebFormCodec::secureClear(text);
+    if (h.name.empty()) h.type.clear();
+    if (h.address.empty() || indexOf(h.type) >= 0) continue;
+    LOG_INF("WEB", "helper config %d: %s %s%s", slot + 1, h.address.c_str(), h.type.empty() ? "/v1" : h.type.c_str(),
+            h.token.empty() ? "" : " +token");
+    g_helpers.push_back(std::move(h));
   }
-  g_liteOff = mode == "direct";
-  LOG_INF("WEB", "proxy config: %s%s", g_address.empty() ? "(none)" : g_address.c_str(), g_token.empty() ? "" : " +token");
+}
+
+const Helper* at(const int i) {
+  load();
+  return i >= 0 && i < static_cast<int>(g_helpers.size()) ? &g_helpers[i] : nullptr;
+}
+
+const Helper& current() {
+  static const Helper none;
+  const Helper* h = at(g_selected);
+  return h ? *h : none;
 }
 
 const std::string& readerId() {
@@ -80,7 +107,7 @@ const std::string& readerId() {
 
 void fillHeaders(HttpDownloader::FetchOptions& opt) {
   opt.headers.push_back({"X-Reader-Id", readerId()});
-  if (!g_token.empty()) opt.headers.push_back({"X-Proxy-Token", g_token});
+  if (!current().token.empty()) opt.headers.push_back({"X-Proxy-Token", current().token});
 }
 
 bool probe() {
@@ -112,8 +139,7 @@ bool probe() {
       needsToken = body.compare(k, 4, "true") == 0;
     }
   }
-  if (needsToken && g_token.empty())
-    LOG_ERR("WEB", "proxy needs a token (second line of %s)", CONFIG_PATH);
+  if (needsToken && current().token.empty()) LOG_ERR("WEB", "proxy needs a token (second line of its config file)");
   LOG_INF("WEB", "proxy health %s: %s status %d in %lu ms", baseUrl().c_str(), healthy ? "up" : "DOWN", status,
           (unsigned long)(millis() - t0));
   return healthy;
@@ -142,34 +168,51 @@ void Body::release() {
   len = cap = 0;
 }
 
-bool configured() {
+int helperCount() {
   load();
-  return !g_address.empty();
+  return static_cast<int>(g_helpers.size());
 }
 
-std::string address() {
+int helperIndexOf(const std::string& type) {
   load();
-  return g_address;
+  return indexOf(type);
 }
 
-std::string token() {
-  load();
-  return g_token;
+std::string helperName(const int i) { return at(i) ? at(i)->name : std::string(); }
+std::string helperType(const int i) { return at(i) ? at(i)->type : std::string(); }
+std::string helperAddress(const int i) { return at(i) ? at(i)->address : std::string(); }
+
+void select(const int i) {
+  if (!at(i) || i == g_selected) return;
+  g_selected = i;
+  g_checked = false;
 }
+
+int selected() { return at(g_selected) ? g_selected : -1; }
+
+bool forgetHelper(const int i) {
+  if (!at(i)) return false;
+  const char* path = slotPath(g_helpers[i].slot);
+  if (Storage.exists(path) && !Storage.remove(path)) return false;
+  WebFormCodec::secureClear(g_helpers[i].token);
+  g_helpers.erase(g_helpers.begin() + i);
+  if (g_selected == i)
+    g_selected = 0;
+  else if (g_selected > i)
+    g_selected--;
+  g_checked = false;
+  return true;
+}
+
+bool configured() { return helperCount() > 0; }
+
+std::string address() { return current().address; }
+
+std::string token() { return current().token; }
 
 bool setAddress(const std::string& text) {
-  load();
-  g_checked = false;
-  g_healthy = false;
-  std::string t = trim(text);
-  if (t.empty()) {
-    g_address.clear();
-    g_token.clear();
-    g_name.clear();
-    g_type.clear();
-    if (Storage.exists(CONFIG_PATH)) return Storage.remove(CONFIG_PATH);
-    return true;
-  }
+  const std::string t = trim(text);
+  if (t.empty()) return selected() < 0 || forgetHelper(selected());
   std::string addr = t, tok;
   const size_t sp = t.find_first_of(" \t");
   if (sp != std::string::npos) {
@@ -180,62 +223,59 @@ bool setAddress(const std::string& text) {
   while (!addr.empty() && addr.back() == '/') addr.pop_back();
   if (addr.empty() || addr.find('/') != std::string::npos) return false;
   if (addr.find(':') == std::string::npos) addr += ":8099";
-  return setPairing(addr, tok, "", "", false);
+  return setPairing(addr, tok, "", "");
 }
 
 bool setPairing(const std::string& hostPort, const std::string& tok, const std::string& name,
-                const std::string& type, const bool liteOff) {
+                const std::string& type) {
   load();
-  g_checked = false;
-  g_healthy = false;
-  std::string content = hostPort + "\n" + tok + "\n";
-  if (!name.empty()) content += name + "\n" + type + "\n";
-  if (!name.empty() && liteOff) content += "direct\n";
+  if (hostPort.empty()) return false;
+  Helper h;
+  h.address = hostPort;
+  h.token = tok;
+  h.name = name;
+  if (!name.empty()) h.type = type;  // no name = old-style proxy, stored without a type
+  int i = indexOf(h.type);
+  if (i < 0 && g_helpers.size() >= static_cast<size_t>(MAX_HELPERS)) i = indexOf("");  // an old-style one makes room
+  if (i < 0 && g_helpers.size() >= static_cast<size_t>(MAX_HELPERS)) return false;
+  if (i >= 0)
+    h.slot = g_helpers[i].slot;
+  else
+    h.slot = !g_helpers.empty() && g_helpers[0].slot == 0 ? 1 : 0;
+
+  std::string content = h.address + "\n" + h.token + "\n";
+  if (!h.name.empty()) content += h.name + "\n" + h.type + "\n";
   Storage.mkdir("/.crosspoint");
-  const bool ok = Storage.writeFile(CONFIG_PATH, String(content.c_str()));
+  const bool ok = Storage.writeFile(slotPath(h.slot), String(content.c_str()));
   WebFormCodec::secureClear(content);
   if (!ok) return false;
-  g_address = hostPort;
-  g_token = tok;
-  g_name = name;
-  g_type = type;
-  g_liteOff = liteOff;
-  LOG_INF("WEB", "proxy paired: %s%s%s", hostPort.c_str(), tok.empty() ? "" : " +token",
-          name.empty() ? "" : (" name " + name).c_str());
+  LOG_INF("WEB", "helper stored: %s %s%s", h.address.c_str(), h.type.empty() ? "/v1" : h.type.c_str(),
+          h.token.empty() ? "" : " +token");
+  if (i >= 0) {
+    WebFormCodec::secureClear(g_helpers[i].token);
+    g_helpers[i] = std::move(h);
+  } else {
+    g_helpers.push_back(std::move(h));
+    i = static_cast<int>(g_helpers.size()) - 1;
+  }
+  g_selected = i;
+  g_checked = false;
   return true;
 }
 
-void forget() { setAddress(""); }
+void forget() { forgetHelper(selected()); }
 
-std::string pairedName() {
-  load();
-  return g_name;
-}
+std::string pairedName() { return current().name; }
 
-std::string pairedType() {
-  load();
-  return g_type;
-}
+std::string pairedType() { return current().type; }
 
-bool isLite() {
-  load();
-  return !g_address.empty() && !g_name.empty() && !g_liteOff;
-}
+bool isLite() { return !current().name.empty(); }
 
-bool setLiteEnabled(const bool on) {
-  load();
-  if (g_address.empty() || g_name.empty()) return false;
-  return setPairing(g_address, g_token, g_name, g_type, !on);
-}
-
-std::string baseUrl() {
-  load();
-  return g_address.empty() ? std::string() : "http://" + g_address;
-}
+std::string baseUrl() { return current().address.empty() ? std::string() : "http://" + current().address; }
 
 bool available() {
   if (!configured()) return false;
-  if (!g_name.empty()) return false;  // paired (new protocol) proxies do not speak /v1: ProxyClient handles them
+  if (isLite()) return false;  // paired (new protocol) proxies do not speak /v1: ProxyClient handles them
   if (WiFi.status() != WL_CONNECTED) return false;
   const uint32_t now = millis();
   if (g_checked && now - g_checkedAt < g_ttlMs) return g_healthy;

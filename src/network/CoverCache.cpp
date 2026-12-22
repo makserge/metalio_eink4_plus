@@ -943,6 +943,17 @@ void end() {
   }
 }
 
+bool release(const char* dir, uint32_t waitMs) {
+  if (!ensureMutex()) return false;
+  if (strcmp(curDir(), dir) != 0) return true;  // another folder is served, or none yet
+  if (g.active.load() || !reapZombie(waitMs)) return false;
+  Lock lock;
+  g.count = 0;
+  g.totalBytes = 0;
+  g.dirty = 0;
+  return true;
+}
+
 bool running() { return g.task.load() != nullptr; }
 
 bool ready() { return g.active.load(); }

@@ -6,13 +6,14 @@
 #include <WiFi.h>
 #include <esp_heap_caps.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 
+#include "WebProxy.h"
 #include "activities/ActivityManager.h"
-#include "network/HttpDownloader.h"
 
 // Queue file (text, one entry per line, fields separated by TAB):
 //   WRLQ1
@@ -526,10 +527,34 @@ bool wifiUp() { return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddr
 bool allowed() { return wifiUp() && !activityManager.isReaderActivity(); }
 
 namespace {
-// A failure worth another try: the network gave no (usable) answer or the server had a hiccup.
-bool retriable(const WebPageStats& s) {
-  if (s.error.rfind("fetch failed", 0) != 0) return false;  // too big, out of memory, parse failed, ...
-  return s.httpStatus == 0 || s.httpStatus >= 500 || s.httpStatus == 408 || s.httpStatus == 429;
+// Reason kept with a failed entry, in plain words (at most MAX_ERROR_BYTES).
+const char* reasonText(const WebError kind) {
+  switch (kind) {
+    case WebError::Network:
+      return "No answer";
+    case WebError::NotFound:
+      return "Page not found";
+    case WebError::TooBig:
+    case WebError::Memory:  // too heavy to hold or to parse
+      return "Page too big";
+    case WebError::HelperAuth:
+      return "Connect the helper again";
+    case WebError::RobotCheck:
+      return "The site asks for a check";
+    case WebError::NoText:
+      return "No text on this page";
+    default:
+      return "Page not readable";
+  }
+}
+
+// Site of an address, for the log.
+std::string siteOf(const std::string& url) {
+  const size_t scheme = url.find("://");
+  const size_t start = scheme == std::string::npos ? 0 : scheme + 3;
+  std::string host = url.substr(start, url.find_first_of("/?#", start) - start);
+  const size_t at = host.rfind('@');
+  return at == std::string::npos ? host : host.substr(at + 1);
 }
 }  // namespace
 
@@ -538,17 +563,12 @@ Result fetchEntry(Queue& queue, size_t index, const Options& options) {
   const std::string url = queue.at(index).url;
   const uint32_t id = queue.at(index).id;
   if (!wifiUp()) return Result::NoNetwork;
-  if (url.rfind("https://", 0) == 0 && (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < HttpDownloader::MIN_TLS_FREE_HEAP ||
-                                        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) <
-                                            HttpDownloader::MIN_TLS_MAX_ALLOC)) {
-    LOG_ERR("WRL", "heap too low for https: free=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-    return Result::LowMemory;
-  }
-
   const auto aborted = [&] { return options.shouldAbort && options.shouldAbort(); };
   WebPageStats stats;
   std::string readable;
   const uint32_t t0 = millis();
+  const uint32_t window =
+      WebProxy::configured() ? std::min<uint32_t>(options.retryWindowMs, 20000) : options.retryWindowMs;
   bool ok = false;
   for (int attempt = 0;; attempt++) {
     readable.clear();
@@ -556,9 +576,10 @@ Result fetchEntry(Queue& queue, size_t index, const Options& options) {
     if (ok) break;
     if (aborted()) return Result::Cancelled;
     LOG_INF("WRL", "fetch try %d failed: %s (status %d)", attempt + 1, stats.error.c_str(), stats.httpStatus);
-    if (!retriable(stats)) break;
-    if (millis() - t0 >= options.retryWindowMs || attempt >= 9) {
-      queue.markFailed(index, "no answer");
+    if (stats.errorKind != WebError::Network) break;
+    // A site that answered with an error (5xx, 429) is asked only twice more.
+    if (millis() - t0 >= window || attempt >= (stats.httpStatus ? 2 : 9)) {
+      queue.markFailed(index, reasonText(WebError::Network));
       return Result::NetworkFailed;
     }
     for (int i = 0; i < 20; i++) {  // one second between tries, still abortable
@@ -569,12 +590,12 @@ Result fetchEntry(Queue& queue, size_t index, const Options& options) {
   }
 
   if (!ok) {
-    std::string why = stats.error.empty() ? "failed" : stats.error;
-    queue.markFailed(index, why.c_str());
+    if (stats.errorKind == WebError::Memory && stats.lowTlsHeap) return Result::LowMemory;
+    queue.markFailed(index, reasonText(stats.errorKind));
     return Result::Failed;
   }
   if (readable.empty()) {
-    queue.markFailed(index, "no readable text");
+    queue.markFailed(index, reasonText(WebError::NoText));
     return Result::Failed;
   }
   Entry& e = queue.at(index);
@@ -591,7 +612,8 @@ Result fetchEntry(Queue& queue, size_t index, const Options& options) {
     return Result::Failed;
   }
   if (!queue.markFetched(index, bytes)) return Result::Failed;
-  LOG_INF("WRL", "fetched %s: %u B file, %lu ms", url.c_str(), (unsigned)bytes, (unsigned long)(millis() - t0));
+  LOG_INF("WRL", "fetched a page of %s: %u B file, %lu ms", siteOf(url).c_str(), (unsigned)bytes,
+          (unsigned long)(millis() - t0));
   return Result::Done;
 }
 

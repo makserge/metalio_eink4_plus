@@ -104,9 +104,9 @@ enum class Result : uint8_t {
   Done,        // page saved, entry is Fetched
   Failed,      // permanent failure, entry is Failed (reason in the entry)
   Cancelled,   // aborted by the user, entry stays Queued
-  NetworkFailed,  // no answer within the retry window, entry is Failed ("no answer")
+  NetworkFailed,  // no answer within the retry window, entry is Failed
   NoNetwork,   // Wi-Fi is not connected, entry stays Queued
-  LowMemory,   // not enough internal RAM for https, entry stays Queued
+  LowMemory,   // not enough memory for the download, entry stays Queued
 };
 
 struct Options {
@@ -114,6 +114,7 @@ struct Options {
   std::function<void(uint32_t waitedMs)> onWait;  // called about once per second while retrying
   // Network errors (no answer, TLS failed) are retried for this long. The eCharge network passes no
   // data for about 45 s after a Wi-Fi join, so the first page of a batch gets the long window.
+  // At most 20 s when a helper is stored: each try then already asks it and the site.
   uint32_t retryWindowMs = 75000;
 };
 

@@ -218,7 +218,7 @@ void HalGPIO::update() {
   inputMgr.update();
 #ifdef CROSSPOINT_SERIAL_TEST_HOOKS
   tapPressEdge = false;
-  if (tapPhase == 2) {
+  if (tapPhase == 2 || (tapPhase == 1 && tapLongFired)) {
     tapPhase = 0;
   } else if (tapPhase == 1 && millis() - tapDownMs >= tapHoldMs) {
     tapPhase = 2;
@@ -338,7 +338,17 @@ bool HalGPIO::isTouchHeldAt(float& nx, float& ny) const {
   return inputMgr.isTouchHeldAt(nx, ny);
 }
 
-bool HalGPIO::wasTouchLongPress(float& nx, float& ny) const { return inputMgr.wasTouchLongPress(nx, ny); }
+bool HalGPIO::wasTouchLongPress(float& nx, float& ny) const {
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+  if (tapPhase == 1 && !tapLongFired && tapHoldMs >= 800 && millis() - tapDownMs >= 800) {
+    nx = tapNx;
+    ny = tapNy;
+    tapLongFired = true;
+    return true;
+  }
+#endif
+  return inputMgr.wasTouchLongPress(nx, ny);
+}
 
 void HalGPIO::suppressTouchContact() { inputMgr.suppressTouchContact(); }
 

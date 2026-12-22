@@ -1,7 +1,9 @@
 #pragma once
 // inkbrowser fork: images in web pages.
 //
-//   fetch  -> download the original (max 400 KB, http/https) to SD  /.crosspoint/webimg/<hash>.raw
+//   fetch  -> through a helper (ProxyClient::fetchImage: a PNG that fits) when one is available and the address is
+//             public; else, or when that fails, the original (max 400 KB, http/https).
+//             To SD  /.crosspoint/webimg/<hash>.raw
 //   decode -> JPEG/PNG/GIF converter -> 1-bit Atkinson-dithered BMP scaled to fit a box, on SD as
 //             /.crosspoint/webimg/<hash>_<w>x<h>.bmp  (the second view is a plain file read)
 //   draw   -> Bitmap + GfxRenderer::drawBitmap, the same calls the cover / BmpViewer code uses

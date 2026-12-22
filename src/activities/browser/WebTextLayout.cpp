@@ -8,6 +8,9 @@ namespace {
 
 constexpr size_t WORD_CAP = 160;   // longest source span of one word (longer words are split)
 constexpr size_t LINE_SRC_CAP = 180;  // longest source span of one line (keeps decode buffers small)
+// Hrefs count in Line::len (uint16_t) but not in the visible lengths above, so the raw spans have caps of their own.
+constexpr size_t WORD_SPAN_CAP = 30000;
+constexpr size_t LINE_SPAN_CAP = 60000;
 const char BULLET[] = "\xE2\x80\xA2 ";
 
 // End of the unit (UTF-8 sequence or XML entity) that starts at p; always > p when p < end.
@@ -301,14 +304,15 @@ bool layoutPage(const char* t, const size_t size, const Pos& start, const Metric
       if (p >= ce) break;
       size_t we = p;
       size_t wv = 0;  // visible bytes of the word
-      while (we < ce && t[we] != ' ' && wv < WORD_CAP) {
+      while (we < ce && t[we] != ' ' && wv < WORD_CAP && we - p < WORD_SPAN_CAP) {
         const size_t u = unitEnd(t, we, ce);
         if (!(t[we] == '<' && isInlineTag(t, we, ce))) wv += u - we;
         we = u;
       }
       int w = spanWidth(m, face, t, p, we);
       if (haveLine) {
-        if (lineW + sp + w <= avail() && lineVis + 1 + wv <= LINE_SRC_CAP) {
+        if (lineW + sp + w <= avail() && lineVis + 1 + wv <= LINE_SRC_CAP &&
+            we - lineStart <= LINE_SPAN_CAP) {
           lineEnd = we;
           lineVis += 1 + wv;
           lineW += sp + w;

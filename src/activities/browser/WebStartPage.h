@@ -12,4 +12,5 @@ constexpr const char* kStartFile = "/start.html";
 std::string setting();                   // what the user chose: an address, "last", or kDefault
 bool save(const std::string& value);     // empty = back to the default (file removed)
 std::string resolve();                   // the address to open now ("last" resolved from the history)
+std::string local();                     // kDefault; its file is created when it is missing
 }  // namespace WebStartPage

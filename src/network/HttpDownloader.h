@@ -85,6 +85,8 @@ class HttpDownloader {
     // Extra headers (per-server custom headers), sent to the starting origin only.
     std::vector<Header> headers;
     int* statusOut = nullptr;
+    // inkbrowser fork: false when the connection broke before the whole body arrived (fetchUrl still returns true then).
+    bool* completeOut = nullptr;
     std::string* wwwAuthenticateOut = nullptr;
     bool captureErrorBody = false;
     // inkbrowser fork: polled while connecting and waiting; return true to cancel the request.
@@ -100,6 +102,9 @@ class HttpDownloader {
     // Every Set-Cookie header value of every answer (redirect answers included); `url` is the request address.
     std::function<void(const std::string& url, const std::string& setCookie)> onSetCookie;
     std::string* finalUrlOut = nullptr;  // address that gave the final answer (after redirects)
+    // One response header of the final answer ("" when absent), e.g. responseHeaderName = "X-Lite".
+    const char* responseHeaderName = nullptr;
+    std::string* responseHeaderOut = nullptr;
     // inkbrowser fork: 0 = the default (60 s). Shorter for requests that are retried anyway (OPDS feeds), so a request
     // that gets no answer right after a Wi-Fi join is repeated after 15 s instead of 60 s.
     uint32_t timeoutMs = 0;

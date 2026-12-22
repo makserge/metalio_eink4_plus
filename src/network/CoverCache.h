@@ -98,6 +98,10 @@ std::string activeDir();
 void setAuth(const Auth& auth);
 void clearAuth();
 
+// Before the files of `dir` are deleted from outside: waits (up to waitMs) for a worker that end() left
+// finishing there and empties the in-memory index. False when the folder is still in use.
+bool release(const char* dir, uint32_t waitMs);
+
 // Path of a cached cover for (url, w, h), or false. Instant: in-memory index,
 // no SD access. Counts as a use for the LRU.
 bool lookup(const std::string& url, uint16_t w, uint16_t h, std::string& pathOut);

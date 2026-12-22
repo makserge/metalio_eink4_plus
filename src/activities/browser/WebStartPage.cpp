@@ -1,10 +1,12 @@
 #include "WebStartPage.h"
 
 #include <HalStorage.h>
+#include <Logging.h>
 
 #include <cstring>
 
 #include "WebBookmarks.h"
+#include "network/RssCommon.h"
 
 namespace {
 std::string trim(const std::string& s) {
@@ -38,29 +40,40 @@ bool save(const std::string& value) {
   return Storage.writeFile(PATH, String((v + "\n").c_str()));
 }
 
-// The local start page: a search box and a few links. Created once; the user may edit or replace it
-// (any HTML; links are tapped directly). Written only when the file is missing.
+// True for the start page that older versions wrote (614 bytes): it is replaced. Any other content belongs to the user.
+static bool isOldDefault() {
+  std::string text;
+  if (!Storage.readFileToString("WSP", kStartFile, 1024, text) || text.size() != 614) return false;
+  return rss::fnv1a32(text.data(), text.size()) == 0x3607748eu;
+}
+
+// The local start page: one search form and one link. Written when the file is missing or still the old default; the
+// user may edit or replace it (any HTML).
 static void ensureStartFile() {
-  if (Storage.exists(kStartFile)) return;
+  if (Storage.exists(kStartFile) && !isOldDefault()) return;
   static const char kHtml[] =
       "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Start</title></head><body>\n"
-      "<h1>Start</h1>\n"
       "<form action=\"https://www.google.com/search\" method=\"get\">\n"
-      "<p>Search: <input type=\"text\" name=\"q\"> <input type=\"submit\" value=\"Go\"></p>\n"
+      "<input type=\"text\" name=\"q\" placeholder=\"Search Google\"> <input type=\"submit\" value=\"Search\">\n"
       "</form>\n"
-      "<h2>Links</h2>\n"
       "<p><a href=\"https://www.google.com\">Google</a></p>\n"
-      "<p><a href=\"https://en.wikipedia.org\">Wikipedia</a></p>\n"
-      "<p><a href=\"https://www.bbc.com/news\">BBC News</a></p>\n"
-      "<p><a href=\"https://duckduckgo.com/html\">DuckDuckGo</a></p>\n"
-      "<p>Edit this page: the file /start.html on the SD card. Change the start page in Settings, Network, Web start page.</p>\n"
       "</body></html>\n";
-  Storage.writeFile(kStartFile, String(kHtml));
+  static const char kTmp[] = "/start.html.tmp";
+  // Temp file first: a power cut leaves the old page or none (then it is written again), never half a page.
+  if (!Storage.writeFile(kTmp, String(kHtml)) || !Storage.replaceFile(kTmp, kStartFile)) {
+    LOG_ERR("WSP", "cannot write the start page");
+    Storage.remove(kTmp);
+  }
+}
+
+std::string local() {
+  ensureStartFile();
+  return kDefault;
 }
 
 std::string resolve() {
   const std::string chosen = setting();
-  if (chosen == kDefault) ensureStartFile();
+  if (chosen == kDefault) return local();
   if (chosen != "last") return chosen;
   WebEntryList history;
   if (WebBookmarks::loadHistory(history)) {
@@ -68,7 +81,7 @@ std::string resolve() {
       if (e.url[0] != '\0' && std::strncmp(e.url, "sd:", 3) != 0) return e.url;  // offline copies are not start pages
     }
   }
-  return kDefault;
+  return local();
 }
 
 }  // namespace WebStartPage
