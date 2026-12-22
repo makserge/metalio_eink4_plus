@@ -160,7 +160,14 @@ void ProxyPairActivity::pickFound(const int index) {
 void ProxyPairActivity::pairWith(const std::string& hostPort) {
   ProxyClient::Info info;
   std::string err;
-  if (!ProxyClient::fetchInfo(hostPort, info, err)) {
+  ProxyClient::setProgressHandler([this](const std::string& msg) {  // retries of a lost first request
+    message_ = msg;
+    rebuildRows();
+    requestUpdate(true);
+  });
+  const bool gotInfo = ProxyClient::fetchInfo(hostPort, info, err);
+  ProxyClient::setProgressHandler(nullptr);
+  if (!gotInfo) {
     message_ = err;
     rebuildRows();
     requestUpdate();

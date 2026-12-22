@@ -35,7 +35,10 @@ enum class Status : uint8_t {
 
 // TCP connect test with the short connect timeout ("host" is an IP or a name, hostPort is "host:port").
 bool tcpReachable(const std::string& hostPort);
-// Unauthenticated GET /info of hostPort. error is filled when false.
+// Called with a short text before each retry of /info ("Proxy: no answer, retry 2 of 3"), so the screen can show it.
+// Pass nullptr to remove. The handler runs on the calling task while the request blocks.
+void setProgressHandler(std::function<void(const std::string&)> handler);
+// Unauthenticated GET /info of hostPort (3 attempts when there is no answer at all). error is filled when false.
 bool fetchInfo(const std::string& hostPort, Info& out, std::string& error);
 // Checks a token against the proxy (no page is fetched). 401/403 -> false + error; any other answer -> true.
 bool checkToken(const std::string& hostPort, const std::string& token, std::string& error);

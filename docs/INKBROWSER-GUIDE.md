@@ -74,7 +74,7 @@ go back to the page. Stream also shows the Home Assistant dashboard. Stream need
 
 How it works: the proxy sends the page as a 684x1216 PNG (first a fast 1-bit frame, then a 16-level frame when
 the page is still). Tap = click. The Next and Previous keys and a swipe scroll the page (about 80 percent of the
-screen). Hold the screen (or press Confirm) to open the keyboard and type text into the page; Confirm held for 0.8 s forces a full refresh. Back leaves Stream. The proxy renders with a zoom (add-on option
+screen). Hold the screen (or press Confirm) to open the keyboard and type text into the page; Confirm held for 0.8 s forces a full refresh. Back leaves Stream; on a touch-only reader tap the top-left corner to leave (the top-right corner still forces a full refresh). The page's own top-left corner is not clickable. The proxy renders with a zoom (add-on option
 `stream_zoom`, default 2.0), so the page is laid out at 342 CSS px and the text is large.
 
 ### The menu
@@ -104,6 +104,8 @@ The reader finds proxies by itself with mDNS (service `_einkproxy._tcp`, TXT `ty
 - **Forget proxy**: remove the pairing.
 - **Stream: Home Assistant**: open the Home Assistant dashboard in Stream mode.
 - **Stream: open address**: open any address in Stream mode.
+
+If the proxy does not answer the first request, the reader tries 3 times (0.5 s and 1 s pause) and shows "Proxy: no answer, attempt N of 3" while it does; the final error is "No answer after 3 attempts". Search forms of a page (for example the Google search box) appear as "Form N" rows in the Links menu (add-on 0.2.5 and later keeps small search forms in Lite pages).
 
 Home network mode is the default. In it a proxy needs no token for pages, images and Stream, and pairing is one
 tap. An optional token mode (`require_token` in the proxy) needs a token that you type yourself. The Home

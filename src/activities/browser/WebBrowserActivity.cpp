@@ -197,6 +197,14 @@ void WebBrowserActivity::startBrowse() {
   beginLoading();
   statusMessage = std::string(tr(STR_LOADING)) + " (Back = cancel)";
   requestUpdate(true);
+  // Proxy retries (no answer to /info) are shown in the loading status; removed when this load ends.
+  struct ProxyProgressScope {
+    explicit ProxyProgressScope(std::function<void(const std::string&)> fn) { ProxyClient::setProgressHandler(std::move(fn)); }
+    ~ProxyProgressScope() { ProxyClient::setProgressHandler(nullptr); }
+  } proxyProgressScope([this](const std::string& msg) {
+    statusMessage = msg + " (Back = cancel)";
+    requestUpdate(true);
+  });
 
   LOG_INF("WEB", "start load, page depth %d: free=%u max block=%u", openWebPages,
           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

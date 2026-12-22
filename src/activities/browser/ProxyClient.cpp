@@ -124,6 +124,12 @@ bool tcpReachable(const std::string& hostPort) {
   return false;
 }
 
+namespace {
+std::function<void(const std::string&)> g_progress;
+}  // namespace
+
+void setProgressHandler(std::function<void(const std::string&)> handler) { g_progress = std::move(handler); }
+
 bool fetchInfo(const std::string& hostPort, Info& out, std::string& error) {
   std::string body;
   int status = 0;
@@ -133,6 +139,7 @@ bool fetchInfo(const std::string& hostPort, Info& out, std::string& error) {
   for (int attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) {
       LOG_INF("PXC", "no answer to /info, retry %d of 2", attempt);
+      if (g_progress) g_progress("Proxy: no answer, attempt " + std::to_string(attempt + 1) + " of 3");
       delay(500u << (attempt - 1));
     }
     body.clear();
@@ -153,7 +160,7 @@ bool fetchInfo(const std::string& hostPort, Info& out, std::string& error) {
     if (status != 0) break;  // the proxy answered (200 or an error): do not retry
   }
   if (!ok || status != 200) {
-    error = status ? errorText(body, status) : "No answer from the proxy (GET /info)";
+    error = status ? errorText(body, status) : "No answer after 3 attempts";
     return false;
   }
   JsonDocument doc;

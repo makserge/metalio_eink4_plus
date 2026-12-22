@@ -337,8 +337,8 @@ bool StreamBrowserActivity::allocFrame() {
   return true;
 }
 
+// Only called from onExit(), where the ActivityManager already holds the RenderLock (taking it again deadlocks).
 void StreamBrowserActivity::freeFrame() {
-  RenderLock lock;
   frameBuf.reset();
   haveFrame = false;
   frameFresh = false;
@@ -730,6 +730,9 @@ void StreamBrowserActivity::loop() {
   if (mappedInput.wasScreenTapped(x, y)) {
     if (x >= sw - kCornerZone && y < kCornerZone) {
       requestFullRefresh();
+    } else if (x < kCornerZone && y < kCornerZone) {  // top-left corner = leave (touch-only exit, same as Back)
+      closeSession();
+      finish();
     } else {
       char buf[48];
       // Touch coordinates are logical (UI-scaled) units; the page is in panel pixels.
