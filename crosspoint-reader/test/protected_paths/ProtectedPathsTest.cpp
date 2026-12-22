@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "network/ProtectedPaths.h"
+#include "network/RequestGuard.h"
 
 using protectedpaths::isPluginPath;
 using protectedpaths::isSensitivePath;
@@ -51,4 +52,69 @@ TEST(ProtectedPaths, PluginPathRules) {
   EXPECT_FALSE(isPluginPath("/"));
   EXPECT_TRUE(isPluginPath("/.crosspoint/month-wallpaper.json"));
   EXPECT_TRUE(isPluginPath("/Books/new.epub"));
+}
+
+TEST(ProtectedPaths, BrowserDataAndPageCacheAreSensitive) {
+  for (const char* path : {"/.crosspoint/web-history.txt", "/.crosspoint/web-bookmarks.txt",
+                           "/.crosspoint/web-readlater.txt", "/.crosspoint/web-offline/p1.wrl",
+                           "/.crosspoint/webimg/a.raw", "/.crosspoint/web-start.txt", "/.crosspoint/rss_server.json",
+                           "/.crosspoint/lite-page.tmp", "/.crosspoint/stream-frame.png", "/.crosspoint/WEB-HI~1.TXT",
+                           "/cache/nav", "/CACHE/Nav/web/x.bin", "/cache/./nav/rss/feeds.json", "cache//nav./opds"}) {
+    EXPECT_TRUE(isSensitivePath(path)) << path;
+  }
+  EXPECT_FALSE(isSensitivePath("/cache"));
+  EXPECT_FALSE(isSensitivePath("/cache/navigation.epub"));
+}
+
+TEST(ProtectedPaths, FoldersHoldingProtectedFiles) {
+  EXPECT_TRUE(protectedpaths::holdsSensitivePath("/cache"));
+  EXPECT_TRUE(protectedpaths::holdsSensitivePath("/.crosspoint"));
+  EXPECT_FALSE(protectedpaths::holdsSensitivePath("/cac"));
+  EXPECT_FALSE(protectedpaths::holdsSensitivePath("/Books"));
+}
+
+TEST(RequestGuard, Host) {
+  using requestguard::isAllowedHost;
+  for (const char* host : {"", "192.168.1.20", "192.168.4.1:80", "[fe80::1]:80", "crosspoint.local", "Reader-AB", "crosspoint",
+                           "CrossPoint:80"}) {
+    EXPECT_TRUE(isAllowedHost(host, "reader-ab")) << host;
+  }
+  for (const char* host : {"evil.example", "192.168.1.20.evil.example", "local", "reader-ab.evil.example", "12345", "reader.lan",
+                           "crosspoint.lan", "crosspoint.evil.example"}) {
+    EXPECT_FALSE(isAllowedHost(host, "reader-ab")) << host;
+  }
+}
+
+TEST(RequestGuard, Origin) {
+  using requestguard::isSameOrigin;
+  EXPECT_TRUE(isSameOrigin("", "192.168.1.20"));
+  EXPECT_TRUE(isSameOrigin("http://192.168.1.20", "192.168.1.20:80"));
+  EXPECT_TRUE(isSameOrigin("http://CrossPoint.local", "crosspoint.local"));
+  EXPECT_FALSE(isSameOrigin("null", "192.168.1.20"));
+  EXPECT_FALSE(isSameOrigin("http://evil.example", "192.168.1.20"));
+  EXPECT_FALSE(isSameOrigin("https://192.168.1.20", "192.168.1.20"));
+  EXPECT_FALSE(isSameOrigin("http://192.168.1.20:8080", "192.168.1.20"));
+}
+
+TEST(RequestGuard, WebSocketOrigin) {
+  const auto ok = [](const char* origin) {
+    return requestguard::isReaderOrigin(origin, "192.168.1.20", "0.0.0.0", "reader-ab");
+  };
+  EXPECT_TRUE(ok("http://192.168.1.20"));
+  EXPECT_TRUE(ok("http://192.168.1.20:81"));
+  EXPECT_TRUE(ok("http://crosspoint.local"));
+  EXPECT_TRUE(ok("http://reader-ab"));
+  EXPECT_TRUE(ok("file://"));
+  EXPECT_FALSE(ok("null"));
+  EXPECT_FALSE(ok("http://192.168.1.21"));
+  EXPECT_FALSE(ok("http://evil.local"));
+  EXPECT_FALSE(ok("http://evil.example"));
+}
+
+TEST(RequestGuard, ContentType) {
+  EXPECT_TRUE(requestguard::isJsonContentType("application/json"));
+  EXPECT_TRUE(requestguard::isJsonContentType("Application/JSON; charset=utf-8"));
+  EXPECT_FALSE(requestguard::isJsonContentType(""));
+  EXPECT_FALSE(requestguard::isJsonContentType("text/plain"));
+  EXPECT_FALSE(requestguard::isJsonContentType("application/jsonp"));
 }

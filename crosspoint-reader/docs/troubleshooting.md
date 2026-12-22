@@ -22,6 +22,8 @@ This document shows common issues and possible solutions while using the device 
    - Make sure you typed it correctly
    - Include `http://` at the beginning
    - Try the displayed IP address if `http://crosspoint.local/` does not resolve
+   - If you see "403 Forbidden", you used another name (for example a router's `reader.lan`): use the IP address
+     or `http://crosspoint.local/`
 3. Try disabling VPN if you're using one
 4. Some networks have "client isolation" enabled - use Create Hotspot mode or check with your network administrator
 

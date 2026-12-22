@@ -131,12 +131,23 @@ std::string WebCookieJar::defaultPath(const std::string& requestPath) {
 
 bool WebCookieJar::isPublicSuffix(const std::string& domain) {
   if (domain.find('.') == std::string::npos) return true;  // "com", "localhost"
-  static const char* const kSuffixes[] = {"co.uk",  "org.uk", "ac.uk",  "gov.uk", "me.uk",  "com.au", "net.au",
-                                          "org.au", "co.jp",  "ne.jp",  "or.jp",  "co.nz",  "com.br", "co.in",
-                                          "co.za",  "com.cn", "com.mx", "com.tr", "co.kr",  "com.ar", "com.tw",
-                                          "com.hk", "com.sg", "co.il",  "com.ua", "com.pl"};
-  for (const char* s : kSuffixes)
+  static const char* const kSuffixes[] = {
+      "co.uk",  "org.uk", "ac.uk",  "gov.uk", "me.uk",  "com.au", "net.au", "org.au", "co.jp",
+      "ne.jp",  "or.jp",  "co.nz",  "com.br", "co.in",  "co.za",  "com.cn", "com.mx", "com.tr",
+      "co.kr",  "com.ar", "com.tw", "com.hk", "com.sg", "co.il",  "com.ua", "com.pl",
+      // shared hosting: every subdomain belongs to a different owner
+      "github.io", "githubusercontent.com", "gitlab.io", "pages.dev", "workers.dev", "r2.dev",
+      "vercel.app", "netlify.app", "herokuapp.com", "web.app", "firebaseapp.com", "appspot.com",
+      "run.app", "blogspot.com", "cloudfront.net", "s3.amazonaws.com", "azurewebsites.net",
+      "azurestaticapps.net", "onrender.com", "fly.dev", "up.railway.app", "glitch.me", "repl.co",
+      "replit.dev", "surge.sh", "neocities.org", "ngrok.io", "ngrok-free.app", "trycloudflare.com",
+      "duckdns.org", "wixsite.com", "weebly.com", "translate.goog"};
+  for (const char* s : kSuffixes) {
+    // Also the parent of a listed suffix ("amazonaws.com", "railway.app"): a cookie for it would reach the suffix.
+    const size_t len = std::strlen(s);
     if (domain == s) return true;
+    if (len > domain.size() && s[len - domain.size() - 1] == '.' && domain == s + len - domain.size()) return true;
+  }
   return false;
 }
 
@@ -423,6 +434,8 @@ static bool parsePersistedLine(const std::string& line, WebCookie& c) {
   c.expires = atoll(f[5].c_str());
   c.name = f[6];
   c.value = f[7];
+  // A domain cookie for a public suffix may be left over from a shorter list.
+  if (!c.hostOnly && WebCookieJar::isPublicSuffix(c.domain)) return false;
   return c.expires != 0;
 }
 

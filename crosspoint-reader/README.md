@@ -83,7 +83,7 @@ This fork adds a web browser, a news reader and many speed and Wi-Fi changes for
 - **Speed work**: idle next-page pre-load, hardware JPEG decode with software fallback, SD read cache, chapter inflate on the second core, early panel power-up.
 - **Wi-Fi and TLS**: Wi-Fi stays on for 10 minutes after you leave a network screen (no reboot on Back). TLS curves are limited to X25519 and P-256 (handshake CPU time on Wikipedia: 1.4 s to 0.18 s).
 - **Reading progress**: recovery and debounce.
-- **Reader network API** (port 80, no authentication): `GET /api/v1/status`, `GET /api/v1/bookmarks`, `GET /api/v1/readlater`, `POST /api/v1/readlater`. It is served only while the Web browser or File Transfer screen is open.
+- **Reader network API** (port 80, no authentication): `GET /api/v1/status`, `GET /api/v1/bookmarks`, `GET /api/v1/readlater`, `POST /api/v1/readlater`. It is served only while the Web browser or File Transfer screen is open. Open the reader by IP address, `.local` name, its own network name or `crosspoint` (hotspot mode); requests from other web sites are refused (no CORS), and the `POST` needs `Content-Type: application/json`.
 
 ### Companion projects (outside this repo)
 

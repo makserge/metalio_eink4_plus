@@ -43,6 +43,9 @@ struct Entry {
 enum class AddResult : uint8_t { Added, Exists, Full, Error };
 
 // The queue file, loaded. Every change is written back at once (tmp file + replace).
+// Other Queue objects (companion API, browser) may write the file while this one is alive, so
+// remove/requeue/mark* read it again before the change: indices may differ afterwards. All users run on
+// the Arduino loop task, hence no lock.
 class Queue {
  public:
   Queue() = default;
@@ -66,11 +69,13 @@ class Queue {
   bool requeue(size_t index);  // Fetched/Failed -> Queued (a fetched page file is deleted)
   // After a successful savePage(): marks the entry Fetched, then removes the oldest fetched entries
   // beyond MAX_PAGES (their page files too). Returns false when the file could not be written.
-  bool markFetched(size_t index, uint32_t bytes);
+  // `title` (optional) is stored when the entry has none.
+  bool markFetched(size_t index, uint32_t bytes, const char* title = nullptr);
   bool markFailed(size_t index, const char* error);
-  bool save() const;
 
  private:
+  bool save() const;
+  bool reloadAt(size_t& index);  // reads the file again and finds the same entry; false when it is gone
   Entry* items = nullptr;  // PSRAM, MAX_ENTRIES slots
   size_t count = 0;
   uint32_t nextId = 1;

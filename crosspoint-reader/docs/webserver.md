@@ -156,6 +156,12 @@ Endpoint details are documented in [webserver-endpoints.md](./webserver-endpoint
 - The HTTP server runs on port 80.
 - The WebSocket upload server runs on port 81.
 - There is no authentication.
+- Open the reader by its IP address, a `.local` name, its own network name, or
+  `crosspoint` in hotspot mode. Other names (for example a router's `reader.lan`) get `403`.
+- Requests from other web sites are refused, and no CORS headers are sent.
+- Saved logins, the web browser's data and `/cache/nav` cannot be seen, read or
+  changed over the network; use USB drive mode or the SD card. See
+  [Protected paths](./webserver-endpoints.md#protected-paths).
 - Anyone on the same network can access the web interface while it is running.
 - The server stops when you exit File Transfer or Calibre Wireless mode.
 - Hotspot mode creates an open network for connectivity fallback; disconnect when done.

@@ -43,6 +43,11 @@ class WebReadLaterActivity final : public UiListActivity {
   bool goHomeAfter = false;                     // stopped by the home gesture
   int current = -1;                             // queue index being fetched
   int fetchTotal = 0, fetchDone = 0, fetchFailed = 0, netFailures = 0;
+  // Ids already tried in this batch. An entry whose new state could not be saved (SD card full) is still
+  // Queued on disk and must not be fetched again.
+  uint32_t tried[WebReadLater::MAX_ENTRIES] = {};
+  size_t triedCount = 0;
+  bool wasTried(uint32_t id) const;
   std::string status1, status2, status3;        // text of the download screen
 
   int listCount() const override { return static_cast<int>(rows.size()); }

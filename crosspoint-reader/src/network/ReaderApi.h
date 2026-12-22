@@ -1,7 +1,8 @@
 #pragma once
 // inkbrowser fork: minimal JSON API for companion apps (phone, Home Assistant), served by the file-transfer web
 // server (CrossPointWebServer). Read: status, bookmarks, read-later queue. Write: add one URL to the read-later queue.
-// No authentication: the server is reachable on the local network only while the user has it open.
+// No authentication: the server is reachable on the local network only while the user has it open. Requests from
+// other web sites are refused (RequestGuard.h), and POST needs "Content-Type: application/json".
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -14,6 +15,10 @@ constexpr const char* PATH_STATUS = "/api/v1/status";
 constexpr const char* PATH_BOOKMARKS = "/api/v1/bookmarks";
 constexpr const char* PATH_READLATER = "/api/v1/readlater";
 constexpr size_t MAX_BODY_BYTES = 1024;  // POST body limit
+
+// False for a request made by another web site or under a foreign Host name. The server must collect the Origin
+// and Host headers.
+bool requestAllowed(WebServer& server);
 
 void handleStatus(WebServer& server);         // GET  /api/v1/status
 void handleBookmarks(WebServer& server);      // GET  /api/v1/bookmarks

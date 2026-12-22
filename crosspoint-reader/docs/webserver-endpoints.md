@@ -11,6 +11,32 @@ available while CrossPoint Reader is in File Transfer or Calibre Wireless mode.
 Examples use `crosspoint.local`. If mDNS does not resolve on your network, use
 the IP address shown on the device screen.
 
+## Access rules
+
+There is no authentication, but other web sites are kept out:
+
+- The `Host` header must be an IP address, a `.local` name or the reader's own
+  network name (`CrossPoint-Reader-<MAC>`), or `crosspoint` in hotspot mode. Other names, such as a router's
+  `reader.lan`, get `403`. A request without `Host` is accepted.
+- A request with an `Origin` header is accepted only if it comes from a page the
+  reader itself served; otherwise `403`. Apps and scripts that send no `Origin`
+  are not affected. No CORS headers are sent.
+- The WebSocket server (port 81) refuses a handshake whose `Origin` is not the
+  reader's address or name.
+
+### Protected paths
+
+No request (file manager, listing, WebDAV, WebSocket upload or plugin endpoint)
+can see, read, write, rename, move or delete these, however the path is spelled.
+Use USB drive mode or take the SD card out.
+
+- `/.crosspoint/wifi.json`, `opds.json`, `koreader.json`, `opds_tokens.json`,
+  `rss_server.json`
+- everything in `/.crosspoint` whose name starts with `web` (helpers, cookies,
+  bookmarks, history, start page, read-later list, saved pages and images)
+- `/.crosspoint/lite-page.tmp` and `stream-frame.png`
+- `/cache/nav` with everything in it
+
 ## HTTP Pages
 
 | Method | Path | Purpose |
@@ -101,9 +127,7 @@ Response:
 Hidden dotfiles are omitted unless the device setting `showHiddenFiles` is
 enabled. `System Volume Information` and `XTCache` are always hidden/protected.
 
-The saved-credential stores (`/.crosspoint/wifi.json`, `opds.json`,
-`koreader.json`) can never be downloaded, uploaded, renamed, moved, deleted or
-written by a plugin over the network, however the path is spelled.
+[Protected paths](#protected-paths) are not listed.
 
 ### `GET /download`
 
@@ -119,8 +143,8 @@ Query parameters:
 |-----------|----------|-------------|
 | `path` | Yes | File path to download |
 
-Protected dotfiles, `System Volume Information`, `XTCache`, and the credential
-stores cannot be downloaded. EPUB files are served as `application/epub+zip`; other files use
+Protected dotfiles, `System Volume Information`, `XTCache`, and
+[protected paths](#protected-paths) cannot be downloaded. EPUB files are served as `application/epub+zip`; other files use
 `application/octet-stream`.
 
 ### `POST /upload`
@@ -227,8 +251,8 @@ Form parameters:
 | `path` | Yes, unless `paths` is provided | Single path to delete |
 | `paths` | Yes, unless `path` is provided | JSON array of paths to delete |
 
-`System Volume Information`, `XTCache` and the saved-credential stores cannot be
-deleted. Hidden items (names that start with `.`) can be deleted. Non-empty
+`System Volume Information`, `XTCache` and [protected paths](#protected-paths)
+cannot be deleted. Hidden items (names that start with `.`) can be deleted. Non-empty
 folders are rejected. EPUB cache data for deleted files is cleared.
 
 ## Settings API
@@ -533,7 +557,9 @@ OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, COPY, LOCK, UNLOCK
 Notes:
 
 - `PUT` writes to a temporary `.davtmp` file first, then renames it into place.
-- Protected paths are rejected.
+- [Protected paths](#protected-paths) are rejected and not listed.
+- `MOVE` of a folder that contains protected files (such as `/cache`) is
+  rejected with `403`.
 - `LOCK` and `UNLOCK` are accepted for client compatibility only. The server
   does not implement full WebDAV Class 2 locking semantics such as persistent
   locks or lock discovery.
@@ -712,8 +738,8 @@ plus optional `"method"` (`GET`, `POST`, `PUT`, `PATCH`, or `DELETE`; default
 Writes one small file to SD. The content is sent as a multipart file part
 (`api.writeFile()` builds it), so binary data, including NUL bytes, arrives
 intact. It streams to `<path>.tmp` and replaces `path` only after a complete,
-non-empty body. `path` must be absolute, without `..`, and not a credential
-store. A plugin keeps its own files in its install folder (`api.dir`). As with
+non-empty body. `path` must be absolute, without `..`, and not a
+[protected path](#protected-paths). A plugin keeps its own files in its install folder (`api.dir`). As with
 `/api/fetch`, writing a book file marks the Library index stale.
 
 - **Success:** `200 {"ok":true,"bytes":N}`.

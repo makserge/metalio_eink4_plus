@@ -225,6 +225,7 @@ Home Assistant helper is connected.
 - The reader looks for the main article and hides menus and comments. On some sites it picks the wrong part. Then use
   **Show full page**.
 - Tables and page layout are shown as simple text.
+- A very long page is cut off after about 256 KB of text.
 
 ## 3. News (RSS and Atom)
 ### First start
@@ -392,7 +393,9 @@ From the first **web page** you open in the Web browser, the reader runs a small
 start page from the SD card alone does not start it):
 `GET /api/v1/status` (name, firmware, battery, Wi-Fi signal, read-later counts), `GET /api/v1/bookmarks`,
 `GET /api/v1/readlater`, and `POST /api/v1/readlater` (adds one address; JSON with `url` and optional
-`title`). It has no password, so use it only on a network you trust. It stops when you leave the last browser
+`title`; the header `Content-Type: application/json` is required, else 415). It has no password, so use it only on a
+network you trust. Address the reader by its IP address, a `.local` name, its own network name or `crosspoint` in
+hotspot mode; other names such as `reader.lan`, and requests from other web sites, get 403. It stops when you leave the last browser
 page, and when Wi-Fi switches off. The File Transfer web server offers the same routes while it runs. The
 reader sleeps most of the time, so the apps often find it offline. Open a web page on the reader first.
 
@@ -495,8 +498,10 @@ The app does not show the Home Assistant dashboard. Only the add-on does.
 - /.crosspoint/web-start.txt: the Web start page: an address, the word `last` (last visited page), or no file
   (the local /start.html on the SD card).
 - /.crosspoint/lite-page.tmp and stream-frame.png: temporary files.
-- web-proxy.txt, web-proxy-2.txt, web-cookies.txt and opds_tokens.json (saved OPDS logins) are protected: the file-transfer
-  web server and WebDAV do not give them out.
+- Over Wi-Fi (file manager, listing, WebDAV, WebSocket, plugins) you cannot see, download or change the saved logins
+  (wifi.json, opds.json, koreader.json, opds_tokens.json, rss_server.json), anything in /.crosspoint whose name starts
+  with `web`, lite-page.tmp, stream-frame.png and /cache/nav. Use USB drive mode or the SD card. WebDAV also cannot
+  move a folder that contains these files.
 
 ### Clear a cache
 1. Choose **File Transfer** and use USB drive mode (or take the SD card out).

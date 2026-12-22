@@ -257,6 +257,7 @@ void WebReadLaterActivity::startFetch() {
   }
   fetchTotal = static_cast<int>(waiting);
   fetchDone = fetchFailed = netFailures = 0;
+  triedCount = 0;
   cancelled = goHomeAfter = false;
   phase = Phase::Announce;
   current = -1;
@@ -291,6 +292,10 @@ void WebReadLaterActivity::finishFetch(const char* problem) {
   requestUpdate(true);
 }
 
+bool WebReadLaterActivity::wasTried(const uint32_t id) const {
+  return std::find(tried, tried + triedCount, id) != tried + triedCount;
+}
+
 // One page per call. The first call of a page only draws "Downloading k of n" (the screen is rendered by
 // another task while this loop is busy); the next call does the blocking download.
 void WebReadLaterActivity::runFetchStep() {
@@ -302,19 +307,26 @@ void WebReadLaterActivity::runFetchStep() {
 
   if (phase == Phase::Announce) {
     current = -1;
-    for (size_t i = 0; i < queue.size(); i++) {
-      if (queue.at(i).state == RL::State::Queued) {
-        current = static_cast<int>(i);
-        break;
-      }
+    // Pick up links added meanwhile (companion API); they join this batch and the list.
+    if (!queue.load()) {
+      finishFetch(LOW_MEMORY);
+      return;
     }
-    if (current < 0) {
+    size_t untried = 0;
+    for (size_t i = 0; i < queue.size(); i++) {
+      if (queue.at(i).state != RL::State::Queued || wasTried(queue.at(i).id)) continue;
+      if (current < 0) current = static_cast<int>(i);
+      untried++;
+    }
+    if (current < 0 || triedCount >= RL::MAX_ENTRIES) {  // a batch tries at most one queue's worth of pages
       finishFetch(nullptr);
       return;
     }
     const RL::Entry& e = queue.at(static_cast<size_t>(current));
-    const bool first = fetchDone + fetchFailed == 0;
-    setStatus("Downloading " + std::to_string(fetchDone + fetchFailed + 1) + " of " + std::to_string(fetchTotal),
+    const bool first = triedCount == 0;
+    fetchTotal = static_cast<int>(std::min(triedCount + untried, RL::MAX_ENTRIES));
+    tried[triedCount++] = e.id;
+    setStatus("Downloading " + std::to_string(triedCount) + " of " + std::to_string(fetchTotal),
               BrowserUi::titleOrSite(e.title, e.url), first ? "This can take a minute." : "");
     phase = Phase::Run;
     requestUpdate(true);

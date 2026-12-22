@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "RequestGuard.h"
 #include "activities/browser/WebBookmarks.h"
 #include "activities/browser/WebReadLater.h"
 
@@ -120,6 +121,12 @@ class Stream {
 
 }  // namespace
 
+bool requestAllowed(WebServer& server) {
+  const String host = server.header("Host");
+  return requestguard::isAllowedHost(host.c_str(), WiFi.getHostname()) &&
+         requestguard::isSameOrigin(server.header("Origin").c_str(), host.c_str());
+}
+
 void handleStatus(WebServer& server) {
   JsonDocument doc;
   doc["name"] = BoardConfig::ACTIVE.name;
@@ -195,6 +202,10 @@ void handleReadLaterList(WebServer& server) {
 }
 
 void handleReadLaterAdd(WebServer& server) {
+  if (!requestguard::isJsonContentType(server.header("Content-Type").c_str())) {
+    sendError(server, 415, "content type must be application/json");
+    return;
+  }
   if (!server.hasArg("plain")) {
     sendError(server, 400, "bad request");
     return;
@@ -254,6 +265,13 @@ bool MiniServer::begin() {
   srv.reset(new (std::nothrow) WebServer(80));
   if (!srv) return false;
   WebServer* s = srv.get();
+  const char* headers[] = {"Origin", "Host", "Content-Type"};
+  s->collectHeaders(headers, 3);
+  s->addMiddleware([](WebServer& server, Middleware::Callback next) {
+    if (requestAllowed(server)) return next();
+    sendError(server, 403, "forbidden");
+    return true;
+  });
   s->on(PATH_STATUS, HTTP_GET, [s] { handleStatus(*s); });
   s->on(PATH_BOOKMARKS, HTTP_GET, [s] { handleBookmarks(*s); });
   s->on(PATH_READLATER, HTTP_GET, [s] { handleReadLaterList(*s); });

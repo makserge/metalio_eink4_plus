@@ -113,18 +113,34 @@ bool isHiddenOrChrome(lxb_dom_element_t* el) {
   return false;
 }
 
+// Elements nested deeper than this are not visited. Tree walks must not recurse: the loop task stack is small.
+constexpr int MAX_DOM_DEPTH = 120;
+
+// The node after `n` in document order, for a walk over a sibling list and its subtrees that starts at depth 0.
+// `descend`: visit the children of `n` next. nullptr at the end of the walk.
+lxb_dom_node_t* nextNode(lxb_dom_node_t* n, int& depth, const bool descend) {
+  if (descend && lxb_dom_node_first_child(n)) {
+    depth++;
+    return lxb_dom_node_first_child(n);
+  }
+  while (!lxb_dom_node_next(n)) {
+    if (depth == 0) return nullptr;
+    depth--;
+    n = n->parent;
+  }
+  return lxb_dom_node_next(n);
+}
+
 // First element with this tag name, depth first (nullptr if none).
-lxb_dom_node_t* findTag(lxb_dom_node_t* n, const char* tag, int depth) {
-  for (; n; n = lxb_dom_node_next(n)) {
-    if (n->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+lxb_dom_node_t* findTag(lxb_dom_node_t* n, const char* tag) {
+  for (int depth = 0; n;) {
+    const bool element = n->type == LXB_DOM_NODE_TYPE_ELEMENT;
+    if (element) {
       size_t len = 0;
       const lxb_char_t* name = lxb_dom_element_local_name(lxb_dom_interface_element(n), &len);
       if (nameIs(name, len, tag)) return n;
-      if (depth < 120) {
-        lxb_dom_node_t* r = findTag(lxb_dom_node_first_child(n), tag, depth + 1);
-        if (r) return r;
-      }
     }
+    n = nextNode(n, depth, element && depth < MAX_DOM_DEPTH);
   }
   return nullptr;
 }
@@ -163,7 +179,7 @@ struct Extract {
     size_t a = 0, b = para.size();
     while (a < b && para[a] == ' ') a++;
     while (b > a && para[b - 1] == ' ') b--;
-    if (b > a && out.size() < WebPageProbe::MAX_READABLE_BYTES) {
+    if (b > a && out.size() < WebPageProbe::MAX_READABLE_BYTES) {  // addText() keeps para within the limit
       const bool li = strcmp(tag, "li") == 0;
       const char* t = li ? "p" : tag;
       out += '<';
@@ -179,8 +195,11 @@ struct Extract {
     spacePending = false;
   }
 
+  // The open paragraph counts too: a page separated only by <br> is one paragraph.
+  bool full() const { return out.size() + para.size() >= WebPageProbe::MAX_READABLE_BYTES; }
+
   void addText(const char* d, size_t n) {
-    for (size_t i = 0; i < n;) {
+    for (size_t i = 0; i < n && !full();) {
       const unsigned char c = static_cast<unsigned char>(d[i]);
       uint32_t cp = c;
       size_t cl = 1;
@@ -233,17 +252,29 @@ struct Extract {
   }
 };
 
-// "a &amp; b" back to "a & b" for the link list (the text was escaped for XHTML).
+// "a &amp; b" back to "a & b" for the link list (the text was escaped for XHTML). One pass, in place.
 std::string unescapeXml(std::string t) {
-  const char* const from[] = {"&amp;", "&lt;", "&gt;"};
-  const char to[] = {'&', '<', '>'};
-  for (int k = 0; k < 3; k++) {
-    size_t pos = 0;
-    while ((pos = t.find(from[k], pos)) != std::string::npos) {
-      t.replace(pos, strlen(from[k]), 1, to[k]);
-      pos++;
+  static constexpr struct {
+    const char* from;
+    size_t len;
+    char to;
+  } kEntities[] = {{"&amp;", 5, '&'}, {"&lt;", 4, '<'}, {"&gt;", 4, '>'}};
+  size_t w = 0;
+  for (size_t r = 0; r < t.size(); w++) {
+    char c = t[r];
+    size_t used = 1;
+    if (c == '&') {
+      for (const auto& e : kEntities) {
+        if (t.compare(r, e.len, e.from) != 0) continue;
+        c = e.to;
+        used = e.len;
+        break;
+      }
     }
+    t[w] = c;
+    r += used;
   }
+  t.resize(w);
   return t;
 }
 
@@ -404,11 +435,61 @@ std::string textOf(lxb_dom_node_t* firstChild, size_t maxBytes = 160);
 // browser offers it separately (WebPageStats::forms).
 constexpr size_t MIN_WRAPPER_FORM_TEXT = 500;
 
+// An element whose children walk() is visiting, and what is left to do after them.
+struct OpenElement {
+  enum class Scope : uint8_t { Inline, Link, InlineBlock, Block };
+  lxb_dom_node_t* node;
+  const char* prevTag;  // Block only
+  Scope scope;
+};
+
 // single: walk only `n` itself (a root chosen by WebReadability), not the siblings that follow it.
-void walk(lxb_dom_node_t* n, Extract& ex, int depth, bool single = false) {
+void walk(lxb_dom_node_t* n, Extract& ex, bool single = false) {
   WebPageStats& s = *ex.stats;
-  for (; n; n = single ? nullptr : lxb_dom_node_next(n)) {
-    s.nodes++;
+  std::vector<OpenElement> open;  // ancestors of `n`, at most MAX_DOM_DEPTH
+  open.reserve(MAX_DOM_DEPTH);
+  std::string href;  // of the open link; links do not nest
+  size_t linkStart = 0;
+
+  const auto close = [&](const OpenElement& e) {
+    switch (e.scope) {
+      case OpenElement::Scope::Inline:
+        break;
+      case OpenElement::Scope::InlineBlock:
+        ex.spacePending = true;
+        break;
+      case OpenElement::Scope::Block:
+        ex.flush();
+        ex.tag = e.prevTag;
+        break;
+      case OpenElement::Scope::Link: {
+        ex.linkDepth--;
+        const bool listed = ex.list->size() < WebPageProbe::MAX_LINKS && href.size() < 300;
+        // Only the first 48 bytes are kept: no need to copy a long link text.
+        std::string text = listed ? ex.para.substr(linkStart, 512) : std::string();
+        if (wrapLink(ex, linkStart, href) && listed) {
+          size_t a = 0;
+          while (a < text.size() && text[a] == ' ') a++;
+          text.erase(0, a);
+          while (!text.empty() && text.back() == ' ') text.pop_back();
+          text = unescapeXml(std::move(text));
+          if (text.size() > 48) {  // cut at a UTF-8 boundary
+            size_t cut = 48;
+            while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) cut--;
+            text.resize(cut);
+            text += "...";
+          }
+          ex.list->push_back({href, text});
+          if (WebReadability::linkSuffix()) ex.para += " [" + std::to_string(ex.list->size()) + "]";
+        }
+        break;
+      }
+    }
+  };
+
+  while (n) {
+    bool enter = false;  // the element takes its children; `e` says what follows them
+    OpenElement e{n, nullptr, OpenElement::Scope::Inline};
     if (n->type == LXB_DOM_NODE_TYPE_ELEMENT) {
       s.elems++;
       auto* el = lxb_dom_interface_element(n);
@@ -422,68 +503,61 @@ void walk(lxb_dom_node_t* n, Extract& ex, int depth, bool single = false) {
         hrefAttr = lxb_dom_element_get_attribute(el, (const lxb_char_t*)"href", 4, &alen);
         if (hrefAttr) s.links++;
       }
-      if (isSkipped(name, len) || isHiddenOrChrome(el)) continue;
-      if (ex.reader && depth > 0 && WebReadability::isClutter(el)) continue;  // never on the fallback path
-      if (nameIs(name, len, "br")) {
+      if (isSkipped(name, len) || isHiddenOrChrome(el)) {
+        // nothing
+      } else if (ex.reader && !open.empty() && WebReadability::isClutter(el)) {  // never on the fallback path
+      } else if (nameIs(name, len, "br")) {
         ex.spacePending = true;
-        continue;
-      }
-      if (nameIs(name, len, "img")) {
+      } else if (nameIs(name, len, "img")) {
         if (ex.images) addImage(el, ex);
-        continue;
-      }
-      if (nameIs(name, len, "form") &&
-          textOf(lxb_dom_node_first_child(n), MIN_WRAPPER_FORM_TEXT + 1).size() < MIN_WRAPPER_FORM_TEXT)
-        continue;
-      std::string href;
-      if (hrefAttr && ex.list && ex.linkDepth == 0)
-        href = linkTarget(ex, std::string(reinterpret_cast<const char*>(hrefAttr), alen));
-      if (!href.empty()) {
-        if (endsWithLink(ex.para)) ex.spacePending = true;  // links that only CSS keeps apart
-        const size_t start = ex.para.size();
-        ex.linkDepth++;  // blocks inside do not end the paragraph, so the link stays in one piece
-        if (depth < 120) walk(lxb_dom_node_first_child(n), ex, depth + 1);
-        ex.linkDepth--;
-        const bool listed = ex.list->size() < WebPageProbe::MAX_LINKS && href.size() < 300;
-        std::string text = listed ? ex.para.substr(start) : std::string();
-        if (wrapLink(ex, start, href) && listed) {
-          size_t a = 0;
-          while (a < text.size() && text[a] == ' ') a++;
-          text.erase(0, a);
-          while (!text.empty() && text.back() == ' ') text.pop_back();
-          text = unescapeXml(text);
-          if (text.size() > 48) {  // cut at a UTF-8 boundary
-            size_t cut = 48;
-            while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) cut--;
-            text.resize(cut);
-            text += "...";
-          }
-          ex.list->push_back({href, text});
-          if (WebReadability::linkSuffix()) ex.para += " [" + std::to_string(ex.list->size()) + "]";
+      } else if (!nameIs(name, len, "form") ||
+                 textOf(lxb_dom_node_first_child(n), MIN_WRAPPER_FORM_TEXT + 1).size() >= MIN_WRAPPER_FORM_TEXT) {
+        enter = true;
+        std::string target;
+        if (hrefAttr && ex.list && ex.linkDepth == 0)
+          target = linkTarget(ex, std::string(reinterpret_cast<const char*>(hrefAttr), alen));
+        const char* bt = blockTag(name, len);
+        if (!target.empty()) {
+          if (endsWithLink(ex.para)) ex.spacePending = true;  // links that only CSS keeps apart
+          href = std::move(target);
+          linkStart = ex.para.size();
+          ex.linkDepth++;  // blocks inside do not end the paragraph, so the link stays in one piece
+          e.scope = OpenElement::Scope::Link;
+        } else if (bt[0] && ex.linkDepth > 0) {
+          ex.spacePending = true;
+          e.scope = OpenElement::Scope::InlineBlock;
+        } else if (bt[0]) {
+          ex.flush();
+          e.prevTag = ex.tag;
+          ex.tag = bt;
+          e.scope = OpenElement::Scope::Block;
         }
-        continue;
-      }
-      const char* bt = blockTag(name, len);
-      if (bt[0] && ex.linkDepth > 0) {
-        ex.spacePending = true;
-        if (depth < 120) walk(lxb_dom_node_first_child(n), ex, depth + 1);
-        ex.spacePending = true;
-      } else if (bt[0]) {
-        ex.flush();
-        const char* prev = ex.tag;
-        ex.tag = bt;
-        if (depth < 120) walk(lxb_dom_node_first_child(n), ex, depth + 1);
-        ex.flush();
-        ex.tag = prev;
-      } else if (depth < 120) {
-        walk(lxb_dom_node_first_child(n), ex, depth + 1);
       }
     } else if (n->type == LXB_DOM_NODE_TYPE_TEXT) {
       auto* cd = lxb_dom_interface_character_data(n);
       s.textBytes += cd->data.length;
       ex.addText(reinterpret_cast<const char*>(cd->data.data), cd->data.length);
     }
-    if (ex.out.size() >= WebPageProbe::MAX_READABLE_BYTES) return;
+    s.nodes++;
+
+    if (enter) {
+      lxb_dom_node_t* child = lxb_dom_node_first_child(n);
+      if (child && open.size() < MAX_DOM_DEPTH) {
+        open.push_back(e);
+        n = child;
+        continue;
+      }
+      close(e);
+    }
+    // Next sibling, closing the elements that end here. Past the size limit only the open ones are closed.
+    for (;;) {
+      const bool done = ex.out.size() >= WebPageProbe::MAX_READABLE_BYTES || (open.empty() && single);
+      n = done ? nullptr : lxb_dom_node_next(n);
+      if (n || open.empty()) break;
+      n = open.back().node;
+      close(open.back());
+      open.pop_back();
+    }
   }
 }
 // ---- forms (inkbrowser fork): collected after the readable text; see WebForm.h --------------------------------
@@ -513,8 +587,9 @@ std::string tagName(lxb_dom_node_t* n) {
 }
 
 // Text of a subtree, blanks collapsed, at most maxBytes. Controls inside (select, textarea, button) are not text.
-void formText(lxb_dom_node_t* n, std::string& out, size_t maxBytes, int depth) {
-  for (; n && out.size() < maxBytes; n = lxb_dom_node_next(n)) {
+void formText(lxb_dom_node_t* n, std::string& out, size_t maxBytes) {
+  for (int depth = 0; n && out.size() < maxBytes;) {
+    bool descend = false;
     if (n->type == LXB_DOM_NODE_TYPE_TEXT) {
       auto* cd = lxb_dom_interface_character_data(n);
       const char* d = reinterpret_cast<const char*>(cd->data.data);
@@ -528,15 +603,15 @@ void formText(lxb_dom_node_t* n, std::string& out, size_t maxBytes, int depth) {
       }
     } else if (n->type == LXB_DOM_NODE_TYPE_ELEMENT && depth < 40) {
       const std::string t = tagName(n);
-      if (t == "script" || t == "style" || t == "select" || t == "textarea" || t == "button") continue;
-      formText(lxb_dom_node_first_child(n), out, maxBytes, depth + 1);
+      descend = t != "script" && t != "style" && t != "select" && t != "textarea" && t != "button";
     }
+    n = nextNode(n, depth, descend);
   }
 }
 
 std::string textOf(lxb_dom_node_t* firstChild, size_t maxBytes) {
   std::string s;
-  formText(firstChild, s, maxBytes, 0);
+  formText(firstChild, s, maxBytes);
   if (s.size() >= maxBytes)  // may end inside a UTF-8 character: drop the multi-byte tail
     while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0x80)) s.pop_back();
   while (!s.empty() && s.back() == ' ') s.pop_back();
@@ -549,14 +624,14 @@ struct FormBuild {
   std::vector<std::pair<std::string, std::string>> labelFor;  // id -> label text, from <label for=id>
 };
 
-void collectLabelFor(lxb_dom_node_t* n, FormBuild& fb, int depth) {
-  for (; n; n = lxb_dom_node_next(n)) {
-    if (n->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-    if (tagName(n) == "label" && fb.labelFor.size() < 2 * WebForm::MAX_FIELDS) {
+void collectLabelFor(lxb_dom_node_t* n, FormBuild& fb) {
+  for (int depth = 0; n;) {
+    const bool element = n->type == LXB_DOM_NODE_TYPE_ELEMENT;
+    if (element && tagName(n) == "label" && fb.labelFor.size() < 2 * WebForm::MAX_FIELDS) {
       const std::string id = attrOf(lxb_dom_interface_element(n), "for");
       if (!id.empty()) fb.labelFor.emplace_back(id, textOf(lxb_dom_node_first_child(n)));
     }
-    if (depth < 60) collectLabelFor(lxb_dom_node_first_child(n), fb, depth + 1);
+    n = nextNode(n, depth, element && depth < 60);
   }
 }
 
@@ -660,11 +735,15 @@ void addTextarea(lxb_dom_node_t* n, WebForm& form, const FormBuild& fb, const st
   f.name = attrOf(el, "name");
   if (f.name.empty()) return;
   f.label = fieldLabel(el, fb, wrap);
-  for (lxb_dom_node_t* c = lxb_dom_node_first_child(n); c && f.value.size() < WebForm::MAX_TEXTAREA_BYTES;
+  // Two bytes over the cap (one may be the leading newline dropped below): cleanText() sees that the text is
+  // too long and cuts it between characters.
+  constexpr size_t readBytes = WebForm::MAX_TEXTAREA_BYTES + 2;
+  for (lxb_dom_node_t* c = lxb_dom_node_first_child(n); c && f.value.size() < readBytes;
        c = lxb_dom_node_next(c)) {
     if (c->type != LXB_DOM_NODE_TYPE_TEXT) continue;
     auto* cd = lxb_dom_interface_character_data(c);
-    f.value.append(reinterpret_cast<const char*>(cd->data.data), cd->data.length);
+    f.value.append(reinterpret_cast<const char*>(cd->data.data),
+                   std::min(cd->data.length, readBytes - f.value.size()));
   }
   if (!f.value.empty() && f.value[0] == '\n') f.value.erase(0, 1);
   form.fields.push_back(std::move(f));
@@ -684,28 +763,33 @@ void addButton(lxb_dom_node_t* n, WebForm& form) {
   form.fields.push_back(std::move(f));
 }
 
-void collectControls(lxb_dom_node_t* n, WebForm& form, const FormBuild& fb, const std::string& wrap, int depth) {
-  for (; n; n = lxb_dom_node_next(n)) {
-    if (n->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-    if (form.fields.size() >= WebForm::MAX_FIELDS) return;
-    const std::string t = tagName(n);
-    auto* el = lxb_dom_interface_element(n);
-    if (t == "label") {
-      const std::string w = textOf(lxb_dom_node_first_child(n));
-      if (depth < 60) collectControls(lxb_dom_node_first_child(n), form, fb, w, depth + 1);
-    } else if (t == "input") {
-      addInput(el, form, fb, wrap);
-    } else if (t == "select") {
-      addSelect(n, form, fb, wrap);
-    } else if (t == "textarea") {
-      addTextarea(n, form, fb, wrap);
-    } else if (t == "button") {
-      addButton(n, form);
-    } else if (t == "script" || t == "style" || t == "template" || t == "noscript" || t == "form") {
-      continue;
-    } else if (depth < 60) {
-      collectControls(lxb_dom_node_first_child(n), form, fb, wrap, depth + 1);
+void collectControls(lxb_dom_node_t* n, WebForm& form, const FormBuild& fb) {
+  std::vector<std::pair<int, std::string>> wraps;  // open <label>s: depth and text
+  static const std::string kNoWrap;
+  for (int depth = 0; n;) {
+    while (!wraps.empty() && wraps.back().first >= depth) wraps.pop_back();
+    bool descend = false;
+    if (n->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+      if (form.fields.size() >= WebForm::MAX_FIELDS) return;
+      const std::string& wrap = wraps.empty() ? kNoWrap : wraps.back().second;
+      const std::string t = tagName(n);
+      auto* el = lxb_dom_interface_element(n);
+      if (t == "label") {
+        descend = depth < 60;
+        if (descend) wraps.emplace_back(depth, textOf(lxb_dom_node_first_child(n)));
+      } else if (t == "input") {
+        addInput(el, form, fb, wrap);
+      } else if (t == "select") {
+        addSelect(n, form, fb, wrap);
+      } else if (t == "textarea") {
+        addTextarea(n, form, fb, wrap);
+      } else if (t == "button") {
+        addButton(n, form);
+      } else if (t != "script" && t != "style" && t != "template" && t != "noscript" && t != "form") {
+        descend = depth < 60;
+      }
     }
+    n = nextNode(n, depth, descend);
   }
 }
 
@@ -716,10 +800,13 @@ std::string titleFromAction(const std::string& action) {
   return slash == std::string::npos ? a : a.substr(slash + 1);
 }
 
-void collectForms(lxb_dom_node_t* n, const std::string& base, std::vector<WebForm>& forms, int depth) {
-  for (; n; n = lxb_dom_node_next(n)) {
+void collectForms(lxb_dom_node_t* n, const std::string& base, std::vector<WebForm>& forms) {
+  for (int depth = 0; n;) {
     if (forms.size() >= WebForm::MAX_FORMS) return;
-    if (n->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+    if (n->type != LXB_DOM_NODE_TYPE_ELEMENT) {
+      n = nextNode(n, depth, false);
+      continue;
+    }
     const std::string t = tagName(n);
     auto* el = lxb_dom_interface_element(n);
     if (t == "form") {  // forms do not nest: the subtree is not searched for more forms
@@ -741,18 +828,19 @@ void collectForms(lxb_dom_node_t* n, const std::string& base, std::vector<WebFor
       if (ok) {
         form.post = lowerOf(attrOf(el, "method")) == "post";
         FormBuild fb;
-        collectLabelFor(lxb_dom_node_first_child(n), fb, 0);
-        collectControls(lxb_dom_node_first_child(n), form, fb, "", 0);
+        collectLabelFor(lxb_dom_node_first_child(n), fb);
+        collectControls(lxb_dom_node_first_child(n), form, fb);
         form.title = attrOf(el, "aria-label");
         if (form.title.empty()) form.title = attrOf(el, "name");
         if (form.title.empty()) form.title = attrOf(el, "id");
         if (form.title.empty()) form.title = titleFromAction(form.action);
         if (!form.fields.empty()) forms.push_back(std::move(form));
       }
+      n = nextNode(n, depth, false);
       continue;
     }
-    if (t == "script" || t == "style" || t == "template") continue;
-    if (depth < 120) collectForms(lxb_dom_node_first_child(n), base, forms, depth + 1);
+    const bool skip = t == "script" || t == "style" || t == "template";
+    n = nextNode(n, depth, !skip && depth < MAX_DOM_DEPTH);
   }
 }
 
@@ -1361,25 +1449,25 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
       ex.reader = true;
       for (uint8_t i = 0; i < rd.rootCount && ex.out.size() < MAX_READABLE_BYTES; i++) {
         ex.tag = "p";
-        walk(rd.roots[i], ex, 0, /*single=*/true);  // the root element itself, not its siblings
+        walk(rd.roots[i], ex, /*single=*/true);  // the root element itself, not its siblings
         ex.flush();
       }
     } else {
       out.readerInfo = std::string("whole page (") + WebReadability::reasonName(rd.reason) + ")";
-      lxb_dom_node_t* root = findTag(top, "main", 0);
-      if (!root) root = findTag(top, "article", 0);
+      lxb_dom_node_t* root = findTag(top, "main");
+      if (!root) root = findTag(top, "article");
       if (root) {
         ex.tag = "p";
-        walk(lxb_dom_node_first_child(root), ex, 0);  // only the main content area
+        walk(lxb_dom_node_first_child(root), ex);  // only the main content area
       } else {
-        walk(top, ex, 0);
+        walk(top, ex);
       }
     }
     ex.flush();
     bool canFillIn = false;
     {
       std::vector<WebForm> forms;
-      collectForms(top, ex.base, forms, 0);
+      collectForms(top, ex.base, forms);
       canFillIn = hasVisibleField(forms);
       out.forms = WebFormSet::pack(forms);  // one PSRAM block; the WebForm strings go away here
     }

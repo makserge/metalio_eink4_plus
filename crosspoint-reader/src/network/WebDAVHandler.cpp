@@ -8,6 +8,7 @@
 
 #include "ClippingStore.h"
 #include "ProtectedPaths.h"
+#include "ReaderApi.h"
 #include "util/BookCacheUtils.h"
 #include "util/TaskWatchdog.h"
 
@@ -50,7 +51,8 @@ void WebDAVHandler::raw(WebServer& server, const String& uri, HTTPRaw& raw) {
   (void)uri;
   if (raw.status == RAW_START) {
     _putPath = getRequestPath(server);
-    if (isProtectedPath(_putPath)) {
+    // The body is written before the server's middleware runs.
+    if (isProtectedPath(_putPath) || !ReaderApi::requestAllowed(server)) {
       _putOk = false;
       return;
     }
@@ -238,11 +240,12 @@ void WebDAVHandler::handlePropfind(WebServer& s) {
         }
       }
 
-      if (!shouldHide) {
-        String childPath = path;
-        if (!childPath.endsWith("/")) childPath += "/";
-        childPath += fileName;
+      String childPath = path;
+      if (!childPath.endsWith("/")) childPath += "/";
+      childPath += fileName;
+      if (!shouldHide) shouldHide = protectedpaths::isSensitivePath(childPath.c_str());
 
+      if (!shouldHide) {
         if (file.isDirectory()) {
           sendPropEntry(s, childPath, true, 0, FIXED_DATE);
         } else {
@@ -516,7 +519,9 @@ void WebDAVHandler::handleMove(WebServer& s) {
     return;
   }
 
-  if (isProtectedPath(srcPath) || isProtectedPath(dstPath)) {
+  // A folder move must not carry protected files to an open path.
+  if (isProtectedPath(srcPath) || isProtectedPath(dstPath) || protectedpaths::holdsSensitivePath(srcPath.c_str()) ||
+      protectedpaths::holdsSensitivePath(dstPath.c_str())) {
     s.send(403, "text/plain", "Forbidden");
     return;
   }

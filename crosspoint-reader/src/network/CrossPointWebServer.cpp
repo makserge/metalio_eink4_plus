@@ -42,8 +42,9 @@
 #include "CrossPointSettings.h"
 #include "FontInstaller.h"
 #include "OpdsServerStore.h"
-#include "ReaderApi.h"
 #include "ProtectedPaths.h"
+#include "ReaderApi.h"
+#include "RequestGuard.h"
 #include "SdCardFontSystem.h"
 #include "SettingsList.h"
 #include "WebDAVHandler.h"
@@ -169,6 +170,15 @@ void closeIdleWsClients(WebSocketsServer& ws) {
   }
 }
 
+// Browsers let any page open a WebSocket to the reader; they always send Origin.
+void rejectForeignWsOrigins(WebSocketsServer& ws) {
+  ws.onValidateHttpHeader([](String name, String value) {
+    if (!name.equalsIgnoreCase("Origin")) return true;
+    return requestguard::isReaderOrigin(value.c_str(), WiFi.localIP().toString().c_str(),
+                                        WiFi.softAPIP().toString().c_str(), WiFi.getHostname());
+  }, nullptr, 0);
+}
+
 String normalizeWebPath(const String& inputPath) {
   if (inputPath.isEmpty() || inputPath == "/") {
     return "/";
@@ -270,9 +280,11 @@ class CrossPointWebServer::RouteHandler final : public RequestHandler {
   bool canHandle(WebServer&, const HTTPMethod method, const String& uri) override {
     return find(method, uri) != nullptr;
   }
-  bool canUpload(WebServer&, const String& uri) override {
+  // Upload callbacks run while the body is parsed, before the middleware, so
+  // they need their own check.
+  bool canUpload(WebServer& server, const String& uri) override {
     const Route* route = find(HTTP_POST, uri);
-    return route && route->upload;
+    return route && route->upload && ReaderApi::requestAllowed(server);
   }
   bool handle(WebServer&, const HTTPMethod method, const String& uri) override {
     const Route* route = find(method, uri);
@@ -428,11 +440,6 @@ void CrossPointWebServer::begin(GfxRenderer& renderer) {
     return;
   }
 
-  // Add Access-Control-Allow-* headers to every response so web-based clients
-  // and PWAs on other origins can use the HTTP API. Preflight OPTIONS requests
-  // are answered in handleNotFound().
-  server->enableCORS(true);
-
   // Redirect captive-portal checks to the home page so the OS opens it (see
   // https://en.wikipedia.org/wiki/Captive_portal#Detection). This runs before
   // the handlers because WebDAV claims every GET. Checks are GET or HEAD; other
@@ -448,6 +455,14 @@ void CrossPointWebServer::begin(GfxRenderer& renderer) {
     });
   }
 
+  // No CORS headers, and requests from other web sites are refused. Upstream
+  // enables CORS here; this fork removes it on purpose.
+  server->addMiddleware([](WebServer& s, Middleware::Callback next) {
+    if (ReaderApi::requestAllowed(s)) return next();
+    s.send(403, "text/plain", "Forbidden: open the reader by its IP address or .local name");
+    return true;
+  });
+
   // Setup routes
   LOG_DBG("WEB", "Setting up routes...");
   server->addHandler(new RouteHandler(*this));  // Deleted with the WebServer (stop() resets it)
@@ -456,10 +471,10 @@ void CrossPointWebServer::begin(GfxRenderer& renderer) {
 
   // Collect WebDAV headers and register handler
   // If-None-Match is collected so static pages and plugin files can answer conditional GETs with 304,
-  // and Host for the captive-portal check
-  const char* collectedHeaders[] = {"Depth",      "Destination", "Overwrite",     "If",
-                                    "Lock-Token", "Timeout",     "If-None-Match", "Host"};
-  server->collectHeaders(collectedHeaders, 8);
+  // Host and Origin for the captive-portal and cross-site checks, Content-Type for the companion API
+  const char* collectedHeaders[] = {"Depth",   "Destination",   "Overwrite", "If",     "Lock-Token",
+                                    "Timeout", "If-None-Match", "Host",      "Origin", "Content-Type"};
+  server->collectHeaders(collectedHeaders, 10);
   server->addHandler(new WebDAVHandler());  // Note: WebDAVHandler will be deleted by WebServer when server is stopped
   LOG_DBG("WEB", "WebDAV handler initialized");
 
@@ -470,6 +485,7 @@ void CrossPointWebServer::begin(GfxRenderer& renderer) {
   wsServer.reset(new WebSocketsServer(wsPort));
   std::fill(std::begin(wsLastActivity), std::end(wsLastActivity), 0);
   wsInstance = const_cast<CrossPointWebServer*>(this);
+  rejectForeignWsOrigins(*wsServer);
   wsServer->begin();
   wsServer->onEvent(wsEventCallback);
   LOG_DBG("WEB", "WebSocket server started");
@@ -511,6 +527,7 @@ void CrossPointWebServer::resumeTransferServices() {
     if (ws) {
       wsServer.reset(ws);
       std::fill(std::begin(wsLastActivity), std::end(wsLastActivity), 0);
+      rejectForeignWsOrigins(*wsServer);
       wsServer->begin();
       wsServer->onEvent(wsEventCallback);
     } else {
@@ -718,8 +735,7 @@ void CrossPointWebServer::handleJszip() const {
 }
 
 void CrossPointWebServer::handleNotFound() const {
-  // CORS preflight: routes are registered per-method, so OPTIONS requests land
-  // here. The Access-Control-Allow-* headers are added by enableCORS().
+  // Routes are registered per-method, so OPTIONS requests may land here.
   if (server->method() == HTTP_OPTIONS) {
     server->send(204, "text/plain", "");
     return;
@@ -1226,6 +1242,11 @@ void CrossPointWebServer::handleCreateFolder() const {
   folderPath += folderName;
 
   LOG_DBG("WEB", "Creating folder: %s", folderPath.c_str());
+
+  if (protectedpaths::isSensitivePath(folderPath.c_str())) {
+    server->send(403, "text/plain", "Cannot create protected item");
+    return;
+  }
 
   // Check if already exists
   if (Storage.exists(folderPath.c_str())) {

@@ -237,6 +237,16 @@ AddResult Queue::add(const std::string& title, const std::string& url) {
   return AddResult::Added;
 }
 
+bool Queue::reloadAt(size_t& index) {
+  if (index >= count) return false;
+  const uint32_t id = items[index].id;
+  if (!load()) return false;
+  const int found = indexOfId(id);
+  if (found < 0) return false;
+  index = static_cast<size_t>(found);
+  return true;
+}
+
 void Queue::removeAt(size_t index) {
   removePage(items[index].id);
   if (index + 1 < count) std::memmove(static_cast<void*>(&items[index]), &items[index + 1], (count - index - 1) * sizeof(Entry));
@@ -244,18 +254,29 @@ void Queue::removeAt(size_t index) {
 }
 
 bool Queue::remove(size_t index) {
-  if (index >= count) return false;
+  if (!reloadAt(index)) return false;
   removeAt(index);
   return save();
 }
 
 bool Queue::removeAll() {
-  while (count > 0) removeAt(count - 1);
-  return save();
+  // Only the entries this object holds (the ones the user saw): links added meanwhile stay.
+  uint32_t ids[MAX_ENTRIES];
+  const size_t n = count;
+  for (size_t i = 0; i < n; i++) ids[i] = items[i].id;
+  if (!load()) return false;
+  bool removed = false;
+  for (size_t i = 0; i < n; i++) {
+    const int found = indexOfId(ids[i]);
+    if (found < 0) continue;
+    removeAt(static_cast<size_t>(found));
+    removed = true;
+  }
+  return !removed || save();  // nothing found (maybe an unreadable file): do not touch it
 }
 
 bool Queue::requeue(size_t index) {
-  if (index >= count) return false;
+  if (!reloadAt(index)) return false;
   Entry& e = items[index];
   if (e.state == State::Fetched) removePage(e.id);
   e.state = State::Queued;
@@ -266,9 +287,10 @@ bool Queue::requeue(size_t index) {
   return save();
 }
 
-bool Queue::markFetched(size_t index, uint32_t bytes) {
-  if (index >= count) return false;
+bool Queue::markFetched(size_t index, uint32_t bytes, const char* title) {
+  if (!reloadAt(index)) return false;
   Entry& e = items[index];
+  if (title && !e.title[0]) copyText(e.title, MAX_TITLE_BYTES, title);
   e.state = State::Fetched;
   e.seq = nextSeq++;
   e.bytes = bytes;
@@ -290,7 +312,7 @@ bool Queue::markFetched(size_t index, uint32_t bytes) {
 }
 
 bool Queue::markFailed(size_t index, const char* error) {
-  if (index >= count) return false;
+  if (!reloadAt(index)) return false;
   Entry& e = items[index];
   e.state = State::Failed;
   e.seq = 0;
@@ -598,12 +620,11 @@ Result fetchEntry(Queue& queue, size_t index, const Options& options) {
     queue.markFailed(index, reasonText(WebError::NoText));
     return Result::Failed;
   }
-  Entry& e = queue.at(index);
-  std::string title = e.title;
+  std::string title = queue.at(index).title;
   if (title.empty()) {  // links saved without a title take the page's own
-    title = stats.title;
-    copyText(e.title, MAX_TITLE_BYTES, title.c_str());
-    title = e.title;
+    char cut[MAX_TITLE_BYTES + 1];
+    copyText(cut, MAX_TITLE_BYTES, stats.title.c_str());
+    title = cut;
   }
   std::string err;
   uint32_t bytes = 0;
@@ -611,7 +632,7 @@ Result fetchEntry(Queue& queue, size_t index, const Options& options) {
     queue.markFailed(index, err.c_str());
     return Result::Failed;
   }
-  if (!queue.markFetched(index, bytes)) return Result::Failed;
+  if (!queue.markFetched(index, bytes, title.c_str())) return Result::Failed;
   LOG_INF("WRL", "fetched a page of %s: %u B file, %lu ms", siteOf(url).c_str(), (unsigned)bytes,
           (unsigned long)(millis() - t0));
   return Result::Done;
