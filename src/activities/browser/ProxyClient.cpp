@@ -73,7 +73,18 @@ Status ensureVerified(const std::string& hostPort, std::string& error) {
   const uint32_t now = millis();
   if (g_verified && now - g_verifiedAt < kVerifyTtlMs) return Status::Ok;
   Info info;
-  if (!fetchInfo(hostPort, info, error)) {
+  // The first request after joining Wi-Fi or after idle is often lost: up to 3 attempts with backoff
+  // (0.5 s, then 1 s), only when the proxy gave no answer at all (a real HTTP error is not retried).
+  bool got = false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      LOG_INF("PXC", "no answer to /info, retry %d of 2", attempt);
+      delay(500u << (attempt - 1));
+    }
+    got = fetchInfo(hostPort, info, error);
+    if (got || error.rfind("No answer", 0) != 0) break;
+  }
+  if (!got) {
     g_verified = false;
     return Status::Failed;
   }
