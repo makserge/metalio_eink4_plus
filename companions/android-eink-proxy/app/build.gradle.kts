@@ -11,8 +11,8 @@ android {
         applicationId = "com.einkproxy"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.3.1"
+        versionCode = 7
+        versionName = "0.3.4"
     }
 
     buildTypes {

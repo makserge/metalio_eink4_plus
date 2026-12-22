@@ -89,12 +89,14 @@ object Lite {
         private fun load(b: Browser, url: String) {
             b.start(url, left())
             val limit = now() + maxOf(1000, left() - 7000, left() / 2)  // a request that had to wait still gets a fair part
+            // While nothing is there yet (a chain of redirects on a slow line) wait longer, leaving time to read the page.
+            val openLimit = maxOf(limit, deadline - 3000)
             var opened = false      // the new document has replaced the empty one
             var partsUntil = 0L     // text is there: wait only a little for the rest
             var emptySince = 0L
             while (true) {
                 b.failure?.let { throw IOException("load failed: $it") }
-                val state = state(b, minOf(2000, maxOf(200, limit - now())))
+                val state = state(b, minOf(2000, maxOf(200, (if (opened) limit else openLimit) - now())))
                 val t = now()
                 if (state != null && isWeb(state.substringAfter(' '))) {
                     opened = true
@@ -105,7 +107,8 @@ object Lite {
                     // Cancelled: a download, or an address that is not for a browser.
                     if (emptySince == 0L) emptySince = t else if (t - emptySince >= 300) throw IOException("page load failed")
                 }
-                if (t >= limit) { if (opened) break else throw SlowException("page took too long") }
+                if (opened && t >= limit) break
+                if (!opened && t >= openLimit) throw SlowException("page took too long")
                 Thread.sleep(100)
             }
             Thread.sleep(700)

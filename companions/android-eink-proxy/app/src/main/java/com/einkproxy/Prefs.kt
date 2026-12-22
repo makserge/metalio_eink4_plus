@@ -7,7 +7,7 @@ import androidx.security.crypto.MasterKey
 import java.security.SecureRandom
 import java.util.Base64
 
-const val APP_VERSION = "0.3.1"
+const val APP_VERSION = "0.3.4"
 const val PROTO_VERSION = "1"
 
 /** Settings store. Values (token) are never logged. */
