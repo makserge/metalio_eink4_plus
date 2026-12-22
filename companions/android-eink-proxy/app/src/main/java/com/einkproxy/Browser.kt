@@ -14,14 +14,22 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 
 const val VIEW_W = 684
 const val VIEW_H = 1216
+
+/** The installed WebView cannot be made to use the guard proxy, so it is not used at all. */
+class NoProxyException : Exception("update Android System WebView")
 
 /** Lite layout size in CSS px: a normal phone screen. */
 private const val LITE_W = 412
@@ -122,6 +130,10 @@ class Browser private constructor(
             }
         }
         web.setDownloadListener { _, _, _, _, _ -> ended = true }
+        // WebRTC and WebTransport send packets that do not go through the proxy. Best effort: WebView has no setting.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(web, NO_DIRECT_JS, setOf("*"))
+        }
         web.onResume()
     }
 
@@ -188,8 +200,36 @@ class Browser private constructor(
     }
 
     companion object {
+        private const val NO_DIRECT_JS = "['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','WebTransport']" +
+            ".forEach(function(n){try{Object.defineProperty(window,n,{value:undefined,writable:false,configurable:false})}catch(e){}})"
+
+        private var proxied = false  // guarded by this
+
+        fun proxySupported() = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+
+        /** Send all WebView traffic of this app through [Egress]. No page is loaded unless this worked. */
+        @Synchronized
+        private fun useEgress() {
+            if (proxied) return
+            if (!proxySupported()) throw NoProxyException()
+            val port = Egress.port()
+            val done = CountDownLatch(1)
+            val config = ProxyConfig.Builder()
+                .addProxyRule("127.0.0.1:$port")
+                .removeImplicitRules()  // localhost and link-local addresses must go through the guard too
+                .build()
+            Main.call { ProxyController.getInstance().setProxyOverride(config, { it.run() }, { done.countDown() }) }
+            if (!done.await(10, TimeUnit.SECONDS)) throw IOException("cannot set the WebView proxy")
+            proxied = true
+        }
+
+        /** Not on the main thread. */
         fun create(ctx: Context, blockImages: Boolean, streamMode: Boolean, zoom: Float = 1.0f, outH: Int = VIEW_H,
-                   timeoutMs: Long = 20_000): Browser =
-            Main.call(timeoutMs, late = { it.destroy() }) { Browser(ctx.applicationContext, blockImages, streamMode, zoom, outH) }
+                   timeoutMs: Long = 20_000): Browser {
+            useEgress()
+            return Main.call(timeoutMs, late = { it.destroy() }) {
+                Browser(ctx.applicationContext, blockImages, streamMode, zoom, outH)
+            }
+        }
     }
 }

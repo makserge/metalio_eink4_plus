@@ -2,6 +2,7 @@ package com.einkproxy
 
 import java.net.IDN
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 
 class GuardException(msg: String) : Exception(msg)
@@ -10,8 +11,8 @@ class GuardException(msg: String) : Exception(msg)
 class Target(val url: String, val host: String)
 
 /**
- * SSRF guard: only http/https, and the host must resolve exclusively to public addresses.
- * Known limit: DNS rebinding between this check and the real connection is not fully closed.
+ * SSRF guard: only http/https, and the host must resolve exclusively to public addresses. These checks give early and
+ * clear refusals; [Egress] repeats them on the address it really connects to.
  */
 object Guard {
     private val SCHEME = Regex("^https?:", RegexOption.IGNORE_CASE)
@@ -91,6 +92,16 @@ object Guard {
 
     fun hostAllowed(hostRaw: String): Boolean = verdict(hostRaw) == 1
 
+    /** Resolve now, without the cache: the caller connects to one of exactly these addresses. */
+    fun resolvePublic(hostRaw: String): List<InetAddress> {
+        val host = hostRaw.lowercase().trim('[', ']').trimEnd('.')
+        if (host.isEmpty()) throw GuardException("invalid host")
+        val addrs = InetAddress.getAllByName(host)  // UnknownHostException is an IOException
+        if (addrs.isEmpty()) throw java.io.IOException("cannot resolve host")
+        if (!addrs.all { isPublic(it) }) throw GuardException("target not allowed")
+        return addrs.toList()
+    }
+
     /** 1 = allowed, 0 = blocked (non-public address), -1 = DNS failure (never cached). */
     private fun verdict(hostRaw: String): Int {
         val host = hostRaw.lowercase().trim('[', ']').trimEnd('.')
@@ -114,7 +125,29 @@ object Guard {
         return if (ok) 1 else 0
     }
 
-    private fun isPublic(a: InetAddress): Boolean {
+    fun isPublic(a: InetAddress): Boolean = isGlobal(a) && !onOwnLink(a)
+
+    /** In a network of one of this device's own interfaces (for example the public IPv6 prefix of the home Wi-Fi). */
+    private fun onOwnLink(a: InetAddress): Boolean {
+        val b = a.address
+        try {
+            for (ni in NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()) {
+                for (ia in ni.interfaceAddresses) {
+                    val own = ia?.address?.address ?: continue
+                    if (own.size != b.size) continue
+                    var bits = ia.networkPrefixLength.toInt()
+                    // A very short or unknown prefix (some tunnels) would block large parts of the internet.
+                    if (bits < (if (b.size == 4) 8 else 16) || bits > b.size * 8) bits = b.size * 8
+                    if ((0 until bits).all { (own[it / 8].toInt() xor b[it / 8].toInt()) and (0x80 ushr (it % 8)) == 0 }) return true
+                }
+            }
+        } catch (_: java.net.SocketException) {
+            // the interface list is not readable: the fixed ranges still apply
+        }
+        return false
+    }
+
+    private fun isGlobal(a: InetAddress): Boolean {
         if (a.isAnyLocalAddress || a.isLoopbackAddress || a.isLinkLocalAddress ||
             a.isSiteLocalAddress || a.isMulticastAddress
         ) return false
@@ -128,10 +161,15 @@ object Guard {
             if (o0 == 192 && o1 == 0 && b[2].toInt() == 0) return false
         } else if (b.size == 16) {
             if ((b[0].toInt() and 0xfe) == 0xfc) return false
+            if (b[0].toInt() == 0x20 && b[1].toInt() == 0x02) return false  // 6to4 (2002::/16) wraps any IPv4 address
+            if ((0..11).all { b[it].toInt() == 0 }) return false  // ::/96, IPv4-compatible
             // NAT64 64:ff9b::/96 embeds an IPv4 address: judge the embedded address
             val nat64 = b[0].toInt() == 0 && b[1].toInt() == 0x64 && (b[2].toInt() and 255) == 0xff && (b[3].toInt() and 255) == 0x9b &&
                 (4..11).all { b[it].toInt() == 0 }
-            if (nat64) return isPublic(InetAddress.getByAddress(b.copyOfRange(12, 16)))
+            // 64:ff9b:1::/48 (local NAT64): judged by the last 32 bits, the /96 layout; other layouts end in zeros
+            val localNat64 = b[0].toInt() == 0 && b[1].toInt() == 0x64 && (b[2].toInt() and 255) == 0xff && (b[3].toInt() and 255) == 0x9b &&
+                b[4].toInt() == 0 && b[5].toInt() == 1
+            if (nat64 || localNat64) return isGlobal(InetAddress.getByAddress(b.copyOfRange(12, 16)))
         }
         return true
     }

@@ -7,12 +7,33 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 object ImageProxy {
     private const val MAX_BYTES = 10 * 1024 * 1024
     private const val CACHE_LIMIT = 60L * 1024 * 1024
+    private const val MAX_SOURCE_PIXELS = 40_000_000L
+    private const val MAX_OUT_PIXELS = 4_000_000L
+    private const val TOTAL_MS = 20_000L  // download, decode and waiting for a free worker
+
+    // Two images are fetched and decoded at a time, a few more wait; this bounds the memory.
+    private val workers = ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(16))
+        .apply { allowCoreThreadTimeOut(true) }
+    private val watchdog = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
+
+    private fun now() = System.nanoTime() / 1_000_000
 
     fun fetch(ctx: Context, url: String, w: Int, bits: Int): ByteArray {
         val u = Guard.check(url)  // throws GuardException
@@ -21,16 +42,39 @@ object ImageProxy {
         val f = File(dir, "$key.png")
         if (f.exists()) { f.setLastModified(System.currentTimeMillis()); return f.readBytes() }
 
-        val raw = download(u.url)
+        val deadline = now() + TOTAL_MS
+        val task = try {
+            workers.submit(Callable { render(u.url, w, bits, deadline, dir, f) })
+        } catch (_: RejectedExecutionException) {
+            throw SlowException("proxy is busy")
+        }
+        try {
+            return task.get(TOTAL_MS, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            task.cancel(false)
+            workers.purge()
+            throw SlowException("image took too long")
+        } catch (e: ExecutionException) {
+            if (e.cause is OutOfMemoryError) throw IOException("image too large")
+            throw e.cause ?: e
+        }
+    }
+
+    private fun render(url: String, w: Int, bits: Int, deadline: Long, dir: File, f: File): ByteArray {
+        val raw = download(url, deadline)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw IOException("cannot decode image")
+        val sw = bounds.outWidth.toLong()
+        val sh = bounds.outHeight.toLong()
+        if (sw * sh > MAX_SOURCE_PIXELS) throw IOException("image too large")
         var sample = 1
-        while (bounds.outWidth / (sample * 2) >= w) sample *= 2
+        // Down to the wanted width, and further for very tall pictures.
+        while (sw / (sample * 2) >= w || (sw / sample) * (sh / sample) > MAX_OUT_PIXELS) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         var bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: throw IOException("cannot decode image")
         if (bmp.width > w) {
-            val th = maxOf(1, bmp.height * w / bmp.width)
+            val th = maxOf(1L, bmp.height.toLong() * w / bmp.width).toInt()
             val s = Bitmap.createScaledBitmap(bmp, w, th, true)
             if (s !== bmp) bmp.recycle()
             bmp = s
@@ -46,15 +90,21 @@ object ImageProxy {
         return png
     }
 
-    private fun download(start: String): ByteArray {
+    private fun download(start: String, deadline: Long): ByteArray {
+        // The connection goes to the address that the guard proxy has checked, not to a second name lookup.
+        val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), Egress.port()))
         var cur = start
         repeat(6) {
             val target = Guard.check(cur)
-            val c = URL(target.url).openConnection() as HttpURLConnection
+            val left = deadline - now()
+            if (left <= 0) throw IOException("image took too long")
+            val c = URL(target.url).openConnection(proxy) as HttpURLConnection
+            // A server that sends one byte at a time never hits the read timeout.
+            val kill = watchdog.schedule({ c.disconnect() }, left, TimeUnit.MILLISECONDS)
             try {
                 c.instanceFollowRedirects = false
-                c.connectTimeout = 8000
-                c.readTimeout = 15000
+                c.connectTimeout = minOf(8000L, left).toInt()
+                c.readTimeout = minOf(10_000L, left).toInt()
                 c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) EinkProxy/$APP_VERSION")
                 c.setRequestProperty("Accept", "image/*")
                 val code = c.responseCode
@@ -72,10 +122,12 @@ object ImageProxy {
                         if (n < 0) break
                         out.write(buf, 0, n)
                         if (out.size() > MAX_BYTES) throw IOException("image too large")
+                        if (now() > deadline) throw IOException("image took too long")
                     }
                 }
                 return out.toByteArray()
             } finally {
+                kill.cancel(false)
                 c.disconnect()
             }
         }

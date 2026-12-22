@@ -128,6 +128,7 @@ class ProxyService : Service() {
         server?.stop(); server = null
         Sessions.closeAll()
         Lite.stop()
+        Egress.closeConnections()
         try { if (wake?.isHeld == true) wake?.release() } catch (_: Exception) { }
         try { if (wifi?.isHeld == true) wifi?.release() } catch (_: Exception) { }
         ProxyState.running.value = false

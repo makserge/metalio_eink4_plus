@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -42,6 +43,7 @@ class MainActivity : AppCompatActivity() {
         b.btnRegen.setOnClickListener { Prefs.regenerateToken(); render(); restartIfRunning() }
         b.btnCopyToken.setOnClickListener { copy("token", Prefs.token) }
         b.btnCopyConfig.setOnClickListener { copy("config", configLine()) }
+        b.btnClearData.setOnClickListener { confirmClear() }
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -96,6 +98,22 @@ class MainActivity : AppCompatActivity() {
         if (ProxyState.running.value) { stopProxy(); startProxy() }
     }
 
+    private fun confirmClear() {
+        AlertDialog.Builder(this)
+            .setTitle("Clear cookies and site data?")
+            .setMessage("All logins on websites opened by this proxy are lost. Open Stream pages are closed.")
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("Clear") { _, _ ->
+                try {
+                    SiteData.clear(this)
+                    Toast.makeText(this, "Cleared", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Cleared partly: restart the app to finish", Toast.LENGTH_LONG).show()
+                }
+            }
+            .show()
+    }
+
     private fun configLine(): String {
         val ip = NetUtil.bestIp() ?: "<no-network>"
         return "$ip:${Prefs.port} ${Prefs.token}"
@@ -112,6 +130,7 @@ class MainActivity : AppCompatActivity() {
         b.editPort.isEnabled = !running
         val error = ProxyState.error.value
         b.textStatus.text = when {
+            !Browser.proxySupported() -> "Pages cannot be opened: update Android System WebView."
             running && ip != null -> "On: $ip:${Prefs.port}\nThe reader must use the same Wi-Fi or this phone's hotspot."
             running -> "On, but there is no network. Turn on Wi-Fi or the hotspot."
             error != null -> "Off. $error\nTap the switch to start."

@@ -7,7 +7,7 @@ import androidx.security.crypto.MasterKey
 import java.security.SecureRandom
 import java.util.Base64
 
-const val APP_VERSION = "0.3.0"
+const val APP_VERSION = "0.3.1"
 const val PROTO_VERSION = "1"
 
 /** Settings store. Values (token) are never logged. */
@@ -19,6 +19,7 @@ object Prefs {
         synchronized(this) {
             if (sp != null) return
             val app = ctx.applicationContext
+            SiteData.finishClearing(app)  // first: no WebView exists yet in this process
             sp = try {
                 val key = MasterKey.Builder(app).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
                 EncryptedSharedPreferences.create(

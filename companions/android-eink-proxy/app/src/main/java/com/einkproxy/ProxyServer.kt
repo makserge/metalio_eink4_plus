@@ -6,8 +6,28 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+private const val MAX_BODY = 64 * 1024  // the largest real body is typed text
+private const val MAX_CONNECTIONS = 24
+
+private class TooLargeException : Exception()
 
 class ProxyServer(private val ctx: Context, port: Int) : NanoHTTPD(port) {
+
+    /** NanoHTTPD starts a thread for every connection without a limit. */
+    private class Limited(private val max: Int) : AsyncRunner {
+        private val running = ConcurrentHashMap.newKeySet<ClientHandler>()
+        override fun exec(h: ClientHandler) {
+            if (running.size >= max) { h.close(); return }
+            running.add(h)
+            Thread(h, "http").apply { isDaemon = true }.start()
+        }
+        override fun closed(h: ClientHandler) { running.remove(h) }
+        override fun closeAll() { running.toList().forEach { it.close() } }
+    }
+
+    init { setAsyncRunner(Limited(MAX_CONNECTIONS)) }
 
     private class St(val code: Int, val text: String) : Response.IStatus {
         override fun getRequestStatus() = code
@@ -34,8 +54,18 @@ class ProxyServer(private val ctx: Context, port: Int) : NanoHTTPD(port) {
     }
 
     override fun serve(session: IHTTPSession): Response {
+        val r = route(session)
+        // A refused POST body is still in the socket and would be read as the next request.
+        if (session.method != Method.GET && r.status.requestStatus >= 400) r.closeConnection(true)
+        return r
+    }
+
+    private fun route(session: IHTTPSession): Response {
         return try {
             val path = session.uri
+            val host = session.headers["host"]
+            if (host == null || !LocalAccess.hostAllowed(host)) return err(403, "host not allowed")
+            if (!LocalAccess.originAllowed(session.headers["origin"], host)) return err(403, "origin not allowed")
             if (session.method == Method.GET && path == "/info") return info()
             if (!authorized(session, path)) return err(401, "unauthorized")
             when {
@@ -53,6 +83,10 @@ class ProxyServer(private val ctx: Context, port: Int) : NanoHTTPD(port) {
             err(404, "unknown session")
         } catch (e: SlowException) {
             err(504, e.message ?: "too slow")
+        } catch (e: NoProxyException) {
+            err(503, e.message ?: "WebView too old")
+        } catch (e: TooLargeException) {
+            err(413, "body too large")
         } catch (e: java.util.concurrent.TimeoutException) {
             err(504, "phone is busy")
         } catch (e: IllegalArgumentException) {
@@ -84,6 +118,10 @@ class ProxyServer(private val ctx: Context, port: Int) : NanoHTTPD(port) {
         r.addHeader("X-Title", LiteHtml.enc(page.title.take(200)))
         r.addHeader("X-Lite", "chars=${page.chars};forms=${page.forms};challenge=${if (page.challenge) 1 else 0}")
         r.addHeader("Cache-Control", "no-store")
+        // The text comes from the visited page: a browser that shows it must not run anything or tell where it was.
+        r.addHeader("Content-Security-Policy", "script-src 'none'; object-src 'none'; base-uri 'none'; sandbox")
+        r.addHeader("Referrer-Policy", "no-referrer")
+        r.addHeader("X-Content-Type-Options", "nosniff")
         return r
     }
 
@@ -104,6 +142,11 @@ class ProxyServer(private val ctx: Context, port: Int) : NanoHTTPD(port) {
 
     private fun body(s: IHTTPSession): JSONObject {
         val files = HashMap<String, String>()
+        // Checked before anything is read; NanoHTTPD takes the length from this header only when it is there.
+        if (s.headers.containsKey("transfer-encoding")) throw IllegalArgumentException("bad body")
+        val length = s.headers["content-length"]?.trim()?.toLongOrNull() ?: throw IllegalArgumentException("missing content-length")
+        if (length < 0) throw IllegalArgumentException("bad body")
+        if (length > MAX_BODY) throw TooLargeException()
         // NanoHTTPD reads a body without a charset as US-ASCII, which destroys umlauts. JSON is always UTF-8.
         val type = s.headers["content-type"].orEmpty()
         if (!type.contains("charset", ignoreCase = true)) s.headers["content-type"] = type.ifEmpty { "application/json" } + "; charset=utf-8"

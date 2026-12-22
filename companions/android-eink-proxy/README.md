@@ -53,21 +53,39 @@ Frame modes: `fast` = whole frame (684 x `h`) as a 1-bit dithered black/white PN
 `since == X-Frame - 1`; otherwise it is the full frame. A `settle` request is answered once per frame
 even if `since` is current. Stream dithering is ordered (Bayer) so diffs stay local.
 
-Errors are JSON `{"error": "..."}` (401, 403 blocked target, 404, 422, 502, 504 too slow or busy).
+Errors are JSON `{"error": "..."}` (401, 403 blocked target, host or origin, 404, 413, 422, 502, 503 WebView too old, 504 too slow or busy).
 A Stream session whose page crashed is removed and gives 404.
 Session cap 3, idle expiry 5 min.
 
 ## Security notes
 
-- SSRF guard: http/https only; hosts must resolve only to public addresses. Applied to /lite, /img (each redirect), stream open, WebView sub-resources
-  (`shouldInterceptRequest` returns 403 empty) and the address of the document that a lite text came from.
-  DNS rebinding between check and connect is not fully closed.
+- SSRF guard: http/https only; hosts must resolve only to public addresses. Refused are private, loopback, link-local,
+  CGNAT and other special ranges, 6to4 (`2002::/16`), NAT64 with a private IPv4 inside and the networks of the phone's
+  own interfaces. All WebView and `/img` traffic goes through a forward proxy on `127.0.0.1` (`Egress.kt`) that checks
+  the resolved address and connects to exactly that one, so redirects, sub-resources, WebSockets, service workers and
+  DNS rebinding are covered. A WebView without proxy override support loads nothing (503). A system HTTP proxy of the
+  phone is not used for pages. WebRTC and WebTransport objects are removed by a script at document start; this is best
+  effort (WebView has no setting), not a guarantee.
+- Requests are answered only when `Host` is an IP address, `localhost` or `*.local`, and `Origin` is absent or the
+  server's own; otherwise 403. A router name such as `phone.lan` does not work.
+- Limits: 24 connections, POST body 64 KB (413), image 10 MB and 40 megapixels, 2 images at a time (16 waiting), 20 s
+  per image (504).
+- `/lite` HTML is reduced to the tags and attributes that `cleaner.js` writes, and is sent with a sandbox
+  Content-Security-Policy (a desktop browser does not submit its forms) and `Referrer-Policy: no-referrer`.
+- Cookies and site data are shared by all clients. The button "Clear cookies and site data" removes them; a part
+  (service workers, IndexedDB) is removed when the app process starts the next time.
 - Cleartext: `res/xml/network_security_config.xml` permits http because arbitrary http sites are
   needed; it is documented there and can be tightened per domain.
 - The proxy is plain HTTP on your LAN/hotspot; the token travels in clear. Use trusted networks.
 
+## Changes
+
+0.3.1 (versionCode 4): security fixes, see "Security notes": guard proxy for all page and image traffic, Host/Origin
+check, size and concurrency limits, `/lite` sanitizing and headers, more blocked ranges, button to clear site data.
+
 ## Not verified
 
-Version 0.3.0 has not been run on a phone yet: Lite at the new layout width, the new WebView per
+Version 0.3.1 has not been run on a phone: the WebView proxy override, pages over it (http, https, WebSocket), `/img`
+through it, the WebRTC script and clearing of site data need a test on the device. Also still open from 0.3.0: Lite at the new layout width, the new WebView per
 request, the stop during a load, a renderer crash, the retry, `/stream/close` and the
 closing of the oldest session need a test on the device.
