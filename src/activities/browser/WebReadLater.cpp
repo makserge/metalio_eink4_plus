@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include "activities/ActivityManager.h"
 #include "network/HttpDownloader.h"
@@ -131,8 +132,9 @@ bool Queue::load() {
     std::string line = text.substr(pos, end - pos);  // small copy: fields are split in place
     pos = end + 1;
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    char* f[7];
-    if (splitTabs(&line[0], f, 7) != 7) continue;
+    char* f[8];
+    const int nf = splitTabs(&line[0], f, 8);
+    if (nf != 7 && nf != 8) continue;  // 8th field (fetch time) is optional: old queue files still load
     if (f[3][0] != 'Q' && f[3][0] != 'F' && f[3][0] != 'X') continue;
     Entry& e = items[count];
     std::memset(static_cast<void*>(&e), 0, sizeof(Entry));
@@ -140,6 +142,7 @@ bool Queue::load() {
     e.seq = static_cast<uint32_t>(std::strtoul(f[1], nullptr, 10));
     e.bytes = static_cast<uint32_t>(std::strtoul(f[2], nullptr, 10));
     e.state = static_cast<State>(f[3][0]);
+    e.saved = nf == 8 ? static_cast<uint32_t>(std::strtoul(f[7], nullptr, 10)) : 0;
     copyText(e.error, MAX_ERROR_BYTES, f[4]);
     copyText(e.title, MAX_TITLE_BYTES, f[5]);
     if (!cleanUrl(f[6], e.url) || e.id == 0) continue;
@@ -178,6 +181,8 @@ bool Queue::save() const {
     line += e.title;
     line += '\t';
     line += e.url;
+    line += '\t';
+    line += std::to_string(e.saved);
     line += '\n';
     ok = file.write(line.data(), line.size()) == line.size();
   }
@@ -255,6 +260,7 @@ bool Queue::requeue(size_t index) {
   e.state = State::Queued;
   e.seq = 0;
   e.bytes = 0;
+  e.saved = 0;
   e.error[0] = '\0';
   return save();
 }
@@ -266,6 +272,8 @@ bool Queue::markFetched(size_t index, uint32_t bytes) {
   e.seq = nextSeq++;
   e.bytes = bytes;
   e.error[0] = '\0';
+  const time_t now = time(nullptr);
+  e.saved = now >= 1704067200 ? static_cast<uint32_t>(now) : 0;  // only a clock that was really set
   // Keep at most MAX_PAGES fetched pages: the oldest fetch goes first.
   while (countState(State::Fetched) > MAX_PAGES) {
     size_t oldest = count;

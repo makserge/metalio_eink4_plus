@@ -33,6 +33,7 @@ struct Entry {
   uint32_t id = 0;     // names the page file; never reused while the entry exists
   uint32_t seq = 0;    // fetch order (0 = not fetched); the smallest seq is evicted first
   uint32_t bytes = 0;  // size of the page file (fetched entries)
+  uint32_t saved = 0;  // unix time of the fetch (0 = clock not set)
   State state = State::Queued;
   char title[MAX_TITLE_BYTES + 1] = {};
   char url[MAX_URL_BYTES + 1] = {};

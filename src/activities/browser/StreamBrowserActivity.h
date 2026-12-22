@@ -14,6 +14,7 @@
 // While the page changes, 1-bit frames (mode=fast) are polled every ~400 ms; when the proxy reports the page idle
 // (X-Settle: 1) one 16-gray frame (mode=settle) is fetched and shown with the 16-level display path.
 #include <HalMemory.h>
+#include <SecureHttpClient.h>
 
 #include <cstdint>
 #include <string>
@@ -85,6 +86,7 @@ class StreamBrowserActivity final : public Activity {
   unsigned long nextPollAt = 0;
   unsigned long lastChangeAt = 0;
   int failedPolls = 0;
+  freeink::SecureHttpClient httpClient;  // plain http to the proxy, connection kept between polls
 
   // frame store: 4 bpp logical pixels, 0 = white .. 15 = black, left pixel in the high nibble
   HalMemory::PsramBuffer frameBuf;

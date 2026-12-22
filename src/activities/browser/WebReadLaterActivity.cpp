@@ -7,6 +7,7 @@
 #include <WiFi.h>
 
 #include <cstring>
+#include <ctime>
 
 #include "MappedInputManager.h"
 #include "SilentRestart.h"
@@ -102,6 +103,12 @@ void WebReadLaterActivity::buildListRows() {
           break;
         case RL::State::Fetched:
           info = "Fetched, " + std::to_string((e.bytes + 1023) / 1024) + " KB";
+          if (e.saved != 0) {
+            const time_t t = static_cast<time_t>(e.saved);
+            struct tm tmv;
+            char d[16];
+            if (localtime_r(&t, &tmv) && std::strftime(d, sizeof(d), "%Y-%m-%d", &tmv) > 0) info += std::string(", ") + d;
+          }
           break;
         case RL::State::Failed:
           info = std::string("Failed: ") + (e.error[0] ? e.error : "error") + " (tap to retry)";

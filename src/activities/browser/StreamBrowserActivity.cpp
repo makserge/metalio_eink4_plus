@@ -195,6 +195,11 @@ inline int rawIndexAt(const uint8_t* p, int idx, int bpp) {
   return (p[idx / perByte] >> (8 - bpp - (idx % perByte) * bpp)) & ((1 << bpp) - 1);
 }
 
+inline int paletteGray(const uint8_t* pal, int idx) {
+  const uint8_t* rgb = pal + idx * 3;
+  return (rgb[0] * 77 + rgb[1] * 150 + rgb[2] * 29) >> 8;
+}
+
 // Converts one PNG row to 4-bit ink levels (0 white .. 15 black) in the frame store.
 int streamDrawCb(PNGDRAW* d) {
   auto* c = static_cast<DecodeCtx*>(d->pUser);
@@ -204,42 +209,45 @@ int streamDrawCb(PNGDRAW* d) {
   const uint8_t* p = d->pPixels;
   uint8_t* row = c->buf + static_cast<size_t>(d->y) * c->stride;
   const int step = bpp == 16 ? 2 : 1;
-  for (int x = 0; x < w; x++) {
-    int g = 255;
-    switch (d->iPixelType) {
-      case PNG_PIXEL_GRAYSCALE:
-        g = sampleAt(p, x, bpp);
-        break;
-      case PNG_PIXEL_INDEXED: {
-        const int idx = rawIndexAt(p, x, bpp);
-        if (d->pPalette) {
-          const uint8_t* rgb = d->pPalette + idx * 3;
-          g = (rgb[0] * 77 + rgb[1] * 150 + rgb[2] * 29) >> 8;
-        } else {
-          g = idx * 255 / ((1 << (bpp > 8 ? 8 : bpp)) - 1);
-        }
-        break;
-      }
-      case PNG_PIXEL_TRUECOLOR: {
-        const uint8_t* rgb = p + x * 3 * step;
-        g = (rgb[0] * 77 + rgb[step] * 150 + rgb[2 * step] * 29) >> 8;
-        break;
-      }
-      case PNG_PIXEL_TRUECOLOR_ALPHA: {
-        const uint8_t* rgb = p + x * 4 * step;
-        g = (rgb[0] * 77 + rgb[step] * 150 + rgb[2 * step] * 29) >> 8;
-        break;
-      }
-      case PNG_PIXEL_GRAY_ALPHA:
-        g = p[x * 2 * step];
-        break;
-      default:
-        break;
-    }
-    const int lvl = c->settle ? ((255 - g) * 15 + 127) / 255 : (g < 128 ? 15 : 0);
-    uint8_t& b = row[x >> 1];
-    b = (x & 1) ? static_cast<uint8_t>((b & 0xF0) | lvl) : static_cast<uint8_t>((b & 0x0F) | (lvl << 4));
+  const bool settle = c->settle;
+  const int type = d->iPixelType;
+  const bool anyType = type == PNG_PIXEL_GRAYSCALE || type == PNG_PIXEL_INDEXED || type == PNG_PIXEL_TRUECOLOR ||
+                       type == PNG_PIXEL_TRUECOLOR_ALPHA || type == PNG_PIXEL_GRAY_ALPHA;
+  // The pixel type is fixed for the whole row: one loop per type, the gray value of pixel x comes from GRAY_AT.
+#define STREAM_STORE(g_expr)                                                                                  \
+  for (int x = 0; x < w; x++) {                                                                               \
+    const int g = (g_expr);                                                                                   \
+    const int lvl = settle ? ((255 - g) * 15 + 127) / 255 : (g < 128 ? 15 : 0);                               \
+    uint8_t& b = row[x >> 1];                                                                                 \
+    b = (x & 1) ? static_cast<uint8_t>((b & 0xF0) | lvl) : static_cast<uint8_t>((b & 0x0F) | (lvl << 4));    \
   }
+  switch (anyType ? type : -1) {
+    case PNG_PIXEL_GRAYSCALE:
+      STREAM_STORE(sampleAt(p, x, bpp))
+      break;
+    case PNG_PIXEL_INDEXED:
+      if (d->pPalette) {
+        const uint8_t* pal = d->pPalette;
+        STREAM_STORE(paletteGray(pal, rawIndexAt(p, x, bpp)))
+      } else {
+        const int maxIdx = (1 << (bpp > 8 ? 8 : bpp)) - 1;
+        STREAM_STORE(rawIndexAt(p, x, bpp) * 255 / maxIdx)
+      }
+      break;
+    case PNG_PIXEL_TRUECOLOR:
+      STREAM_STORE((p[x * 3 * step] * 77 + p[x * 3 * step + step] * 150 + p[x * 3 * step + 2 * step] * 29) >> 8)
+      break;
+    case PNG_PIXEL_TRUECOLOR_ALPHA:
+      STREAM_STORE((p[x * 4 * step] * 77 + p[x * 4 * step + step] * 150 + p[x * 4 * step + 2 * step] * 29) >> 8)
+      break;
+    case PNG_PIXEL_GRAY_ALPHA:
+      STREAM_STORE(p[x * 2 * step])
+      break;
+    default:
+      STREAM_STORE(255)
+      break;
+  }
+#undef STREAM_STORE
   return 1;
 }
 
@@ -373,43 +381,51 @@ bool StreamBrowserActivity::pollAbort() {
 // reply.body. Returns true when the proxy answered (reply.status > 0).
 bool StreamBrowserActivity::http(const char* method, const std::string& path, const std::string* json, const bool toFile,
                                  Reply& reply, const uint32_t timeoutMs) {
-  reply = Reply();
-  freeink::SecureHttpClient client;
-  if (!client.begin("http://" + host + path)) return false;
-  client.setTimeout(timeoutMs);
-  client.setReuse(false);
-  if (!token.empty()) client.addHeader("X-Token", token);
-  if (json) client.addHeader("Content-Type", "application/json");
-
-  HalFile file;
-  bool fileOpen = false;
-  if (toFile) {
-    Storage.mkdir("/.crosspoint");
-    Storage.remove(kFramePath);
-    if (!Storage.openFileForWrite("STR", kFramePath, file)) {
-      LOG_ERR("STR", "cannot open temp frame file");
-      return false;
-    }
-    fileOpen = true;
-  }
+  const uint32_t t0 = millis();
+  freeink::SecureHttpClient& client = httpClient;  // kept across polls: the proxy connection is reused
   bool writeFailed = false;
-  const uint8_t* payload = json ? reinterpret_cast<const uint8_t*>(json->data()) : nullptr;
-  const size_t payloadLen = json ? json->size() : 0;
-  const int st = client.sendRequest(
-      method, payload, payloadLen,
-      [&](const uint8_t* data, size_t len) {
-        if (toFile && client.getStatus() == 200) {
-          if (file.write(data, len) != len) {
-            writeFailed = true;
-            return false;
+  int st = 0;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    reply = Reply();
+    writeFailed = false;
+    if (!client.begin("http://" + host + path)) return false;
+    client.setTimeout(timeoutMs);
+    client.setReuse(true);
+    if (!token.empty()) client.addHeader("X-Token", token);
+    if (json) client.addHeader("Content-Type", "application/json");
+
+    HalFile file;
+    bool fileOpen = false;
+    if (toFile) {
+      Storage.mkdir("/.crosspoint");
+      Storage.remove(kFramePath);
+      if (!Storage.openFileForWrite("STR", kFramePath, file)) {
+        LOG_ERR("STR", "cannot open temp frame file");
+        return false;
+      }
+      fileOpen = true;
+    }
+    const uint8_t* payload = json ? reinterpret_cast<const uint8_t*>(json->data()) : nullptr;
+    const size_t payloadLen = json ? json->size() : 0;
+    st = client.sendRequest(
+        method, payload, payloadLen,
+        [&](const uint8_t* data, size_t len) {
+          if (toFile && client.getStatus() == 200) {
+            if (file.write(data, len) != len) {
+              writeFailed = true;
+              return false;
+            }
+            return true;
           }
+          if (reply.body.size() + len <= 4096) reply.body.append(reinterpret_cast<const char*>(data), len);
           return true;
-        }
-        if (reply.body.size() + len <= 4096) reply.body.append(reinterpret_cast<const char*>(data), len);
-        return true;
-      },
-      [this]() { return pollAbort(); });
-  if (fileOpen) file.close();
+        },
+        [this]() { return pollAbort(); });
+    if (fileOpen) file.close();
+    if (st > 0 || cancelled || writeFailed) break;
+    client.end();  // stale socket or no answer: retry once on a fresh connection
+  }
+  LOG_INF("STR", "http %lu ms", static_cast<unsigned long>(millis() - t0));
   reply.status = st > 0 ? st : 0;
   if (reply.status > 0) {
     reply.frame = client.getHeader("x-frame");
@@ -564,7 +580,9 @@ void StreamBrowserActivity::pollFrame(const bool settle) {
     return;
   }
 
+  const uint32_t decodeT0 = millis();
   const bool decoded = decodeFrameFile(settle);
+  LOG_INF("STR", "decode %lu ms", static_cast<unsigned long>(millis() - decodeT0));
   if (!decoded) {
     if (settle) settledFrame = sinceFrame;
     if (++failedPolls >= 4) fail("Could not decode frames from the proxy");
@@ -791,6 +809,7 @@ void StreamBrowserActivity::renderFrame() {
     x1 = std::min(x1, dirtyX + dirtyW);
     y1 = std::min(y1, dirtyY + dirtyH);
   }
+  const uint32_t renderT0 = millis();
   const uint8_t* buf = frameBuf.get();
   for (int y = y0; y < y1; y++) {
     const uint8_t* row = buf + static_cast<size_t>(y) * frameStride;
@@ -800,6 +819,7 @@ void StreamBrowserActivity::renderFrame() {
       renderer.drawPixel(x, y, lvl >= 8);  // true = black ink
     }
   }
+  LOG_INF("STR", "render %lu ms", static_cast<unsigned long>(millis() - renderT0));
   fbValid = true;
   frameFresh = false;
   renderer.displayBuffer(fullRefreshNext ? HalDisplay::FULL_REFRESH : HalDisplay::FAST_REFRESH);
