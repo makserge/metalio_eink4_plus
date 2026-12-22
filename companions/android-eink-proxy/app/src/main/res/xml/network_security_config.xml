@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext (http://) is permitted because the proxy must open plain-http web pages, whose
+  host names are only known at run time and cannot be listed here. This does NOT affect the
+  proxy's own listening socket. To tighten, set base-config cleartextTrafficPermitted="false"
+  (then http-only sites will fail to load).
+  The SSRF guard still blocks private/loopback targets.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
