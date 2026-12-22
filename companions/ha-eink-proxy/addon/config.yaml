@@ -1,0 +1,34 @@
+name: "E-Ink Browser Proxy"
+version: "0.3.1"
+slug: ha_eink_proxy
+description: "Headless Chromium proxy (lite pages, streamed frames, HA dashboard) for a 684x1216 e-ink reader"
+url: "https://example.invalid/ha-eink-proxy"
+arch:
+  - amd64
+  - aarch64
+startup: services
+boot: auto
+init: false
+# host network is required so mDNS (_einkproxy._tcp) reaches the LAN
+host_network: true
+homeassistant_api: true
+ports:
+  8099/tcp: 8099
+ports_description:
+  8099/tcp: "E-ink proxy HTTP API (ignored with host network, kept for reference)"
+options:
+  require_token: false
+  stream_zoom: 2.0
+  access_token: ""
+  ha_url: "http://127.0.0.1"
+  ha_trusted_login: true
+  ha_long_lived_token: ""
+  ha_dashboard_path: "/lovelace/0"
+schema:
+  require_token: "bool?"
+  stream_zoom: "float?"
+  access_token: "password?"
+  ha_url: "str"
+  ha_trusted_login: "bool?"
+  ha_long_lived_token: "password?"
+  ha_dashboard_path: "str"
