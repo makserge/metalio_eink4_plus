@@ -73,18 +73,7 @@ Status ensureVerified(const std::string& hostPort, std::string& error) {
   const uint32_t now = millis();
   if (g_verified && now - g_verifiedAt < kVerifyTtlMs) return Status::Ok;
   Info info;
-  // The first request after joining Wi-Fi or after idle is often lost: up to 3 attempts with backoff
-  // (0.5 s, then 1 s), only when the proxy gave no answer at all (a real HTTP error is not retried).
-  bool got = false;
-  for (int attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) {
-      LOG_INF("PXC", "no answer to /info, retry %d of 2", attempt);
-      delay(500u << (attempt - 1));
-    }
-    got = fetchInfo(hostPort, info, error);
-    if (got || error.rfind("No answer", 0) != 0) break;
-  }
-  if (!got) {
+  if (!fetchInfo(hostPort, info, error)) {  // fetchInfo retries a lost first request itself
     g_verified = false;
     return Status::Failed;
   }
@@ -138,19 +127,31 @@ bool tcpReachable(const std::string& hostPort) {
 bool fetchInfo(const std::string& hostPort, Info& out, std::string& error) {
   std::string body;
   int status = 0;
-  HttpDownloader::FetchOptions opt;  // no token header on purpose
-  opt.statusOut = &status;
-  opt.timeoutMs = 6000;
-  opt.maxRedirects = 0;
-  opt.deliverErrorBodies = true;
-  const bool ok = HttpDownloader::fetchUrl(
-      "http://" + hostPort + "/info",
-      [&](const uint8_t* d, size_t n) {
-        if (body.size() + n > kMaxJson) return false;
-        body.append(reinterpret_cast<const char*>(d), n);
-        return true;
-      },
-      opt);
+  bool ok = false;
+  // The first request after joining Wi-Fi or after idle is often lost: up to 3 attempts with backoff
+  // (0.5 s, then 1 s), only when the proxy gave no answer at all (a real HTTP error is not retried).
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      LOG_INF("PXC", "no answer to /info, retry %d of 2", attempt);
+      delay(500u << (attempt - 1));
+    }
+    body.clear();
+    status = 0;
+    HttpDownloader::FetchOptions opt;  // no token header on purpose
+    opt.statusOut = &status;
+    opt.timeoutMs = 6000;
+    opt.maxRedirects = 0;
+    opt.deliverErrorBodies = true;
+    ok = HttpDownloader::fetchUrl(
+        "http://" + hostPort + "/info",
+        [&](const uint8_t* d, size_t n) {
+          if (body.size() + n > kMaxJson) return false;
+          body.append(reinterpret_cast<const char*>(d), n);
+          return true;
+        },
+        opt);
+    if (status != 0) break;  // the proxy answered (200 or an error): do not retry
+  }
   if (!ok || status != 200) {
     error = status ? errorText(body, status) : "No answer from the proxy (GET /info)";
     return false;
