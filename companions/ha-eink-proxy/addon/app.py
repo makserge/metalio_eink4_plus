@@ -12,6 +12,7 @@ import ipaddress
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import socket
@@ -19,7 +20,8 @@ import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
-from urllib.parse import quote, urljoin, urlparse, urlsplit
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
@@ -31,7 +33,7 @@ from playwright.async_api import async_playwright
 log = logging.getLogger("einkproxy")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 # Wikimedia and similar sites block browser-like User-Agents from non-browser clients; say who we are.
 IMG_UA = os.environ.get("IMG_USER_AGENT", "einkproxy/0.1 (e-ink reader image proxy; +https://github.com/crosspoint-reader/crosspoint-reader) httpx")
 PORT = int(os.environ.get("PORT", "8099"))
@@ -43,6 +45,13 @@ NAV_TIMEOUT_MS = 25000
 STREAM_NAV_MS = 20000     # page load part of /stream/open and /ha-dashboard (the reader gives up at 30 s)
 IMG_MAX_BYTES = 8 * 1024 * 1024
 IMG_CACHE_MAX_BYTES = 200 * 1024 * 1024
+IMG_MAX_PIXELS = 40_000_000
+IMG_CONCURRENCY = 4       # downloads and conversions at the same time
+IMG_WAIT_S = 20
+IMG_TOTAL_S = 30          # one download, however slowly it trickles
+OPEN_CONCURRENCY = 2      # /stream/open and /ha-dashboard at the same time
+OPEN_WAIT_S = 10
+BODY_MAX_BYTES = 64 * 1024
 LITE_MAX_HTML = 1_500_000
 MAX_SESSIONS = 3
 SESSION_IDLE_S = 300
@@ -144,6 +153,39 @@ ensure_access_token()
 
 # ---------------------------------------------------------------- SSRF guard
 _dns_cache = {}
+_local_nets = (0.0, ())
+
+
+def read_local_networks(addresses="/proc/net/if_inet6", routes="/proc/net/ipv6_route"):
+    """IPv6 networks of this machine and its links. Their addresses are global, but they are the home network."""
+    nets = set()
+    try:
+        with open(addresses, encoding="ascii") as f:
+            for line in f:
+                part = line.split()
+                ip = ipaddress.IPv6Address(int(part[0], 16))
+                if ip.is_global:   # the whole /64, also when the address itself is a /128 from DHCPv6
+                    nets.add(ipaddress.ip_network((ip, min(int(part[2], 16), 64)), strict=False))
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with open(routes, encoding="ascii") as f:
+            for line in f:
+                part = line.split()
+                ip, size = ipaddress.IPv6Address(int(part[0], 16)), int(part[1], 16)
+                # no gateway = on the link; very wide routes (a tunnel taking everything) are not a home network
+                if not int(part[4], 16) and size >= 32 and ip.is_global:
+                    nets.add(ipaddress.ip_network((ip, size), strict=False))
+    except (OSError, ValueError, IndexError):
+        pass
+    return tuple(nets)
+
+
+def local_networks():
+    global _local_nets
+    if _local_nets[0] <= time.time():
+        _local_nets = (time.time() + 30, read_local_networks())
+    return _local_nets[1]
 
 
 def is_public_ip(text):
@@ -151,6 +193,8 @@ def is_public_ip(text):
     if ip.version == 6 and ip in ipaddress.ip_network("64:ff9b::/96"):   # NAT64: look at the IPv4 address inside
         ip = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
     ip = getattr(ip, "ipv4_mapped", None) or ip   # older Python versions misjudge some ::ffff:a.b.c.d addresses
+    if ip.version == 6 and any(ip in net for net in local_networks()):
+        return False
     return ip.is_global and not ip.is_multicast
 
 
@@ -205,18 +249,50 @@ async def dial(ip, port):
     return await asyncio.open_connection(ip, port, limit=GuardProxy.LIMIT)
 
 
+def sensitive_path(path):
+    """True for the parts of Home Assistant that do things: /api and /auth, however they are spelled."""
+    for _ in range(3):
+        path = unquote(path)
+    path = posixpath.normpath("/" + path.replace("\\", "/").lstrip("/")).lower()
+    return path.lstrip("/").split("/")[0] in ("api", "auth")
+
+
+def ticket_key(method, url):
+    p = urlsplit(url)
+    return method, (p.path or "/") + ("?" + p.query if p.query else "")
+
+
 class GuardProxy:
     """Local HTTP proxy that all browser traffic goes through.
 
     Playwright's route handler does not see the later steps of a redirect or WebSockets. Here every connection is
     checked, and it goes to the address that was checked, so a changing DNS answer does not help either.
-    One request per connection: a browser connection is never reused for another host."""
+    One request per connection: a browser connection is never reused for another host.
+
+    Redirects do not pass the route handler. So a plain-http request to /api or /auth of Home Assistant, or any request
+    there other than GET, is forwarded only when the route handler announced it (allow), or when Home Assistant itself
+    redirected an announced request. Inside an https tunnel this cannot be seen."""
     LIMIT = 256 * 1024
     HOP = (b"connection", b"keep-alive", b"proxy-connection", b"proxy-authorization")
+    TICKET_S = 30
 
     def __init__(self, ha):
         self.ha = ha          # True only for the proxy used by /ha-dashboard sessions
         self.server = None
+        self.tickets = {}     # (method, path?query) -> times until which one such request may pass
+
+    def allow(self, method, url):
+        now = time.time()
+        if len(self.tickets) > 500:
+            self.tickets = {k: v for k, v in self.tickets.items() if v[-1] > now}
+        self.tickets.setdefault(ticket_key(method, url), []).append(now + self.TICKET_S)
+
+    def redeem(self, method, url):
+        key = ticket_key(method, url)
+        left = [t for t in self.tickets.pop(key, []) if t > time.time()]
+        if len(left) > 1:
+            self.tickets[key] = left[1:]
+        return bool(left)
 
     async def start(self):
         if self.server is None:
@@ -268,8 +344,10 @@ class GuardProxy:
             writer.write(data)
             await writer.drain()
 
-    async def answer(self, up, writer):
-        """Pass one response on, marked so that the browser does not use this connection again."""
+    async def answer(self, up, writer, sent=None):
+        """Pass one response on, marked so that the browser does not use this connection again.
+
+        sent = (method, url) of an announced Home Assistant request: a redirect of it may go on."""
         while True:
             first, lines = await self.head(up)
             status = first.split()[1] if first.startswith(b"HTTP/") else b""
@@ -277,11 +355,19 @@ class GuardProxy:
                 raise ValueError("bad response")
             if status[:1] != b"1":   # skip 100 and 103
                 break
+        if sent and status[:1] == b"3":
+            for line in lines:
+                name, _, value = line.partition(b":")
+                if name.strip().lower() == b"location":
+                    url = urljoin(sent[1], value.strip().decode("latin-1"))
+                    if origin_of(url) == HA_ORIGIN:
+                        self.allow(sent[0] if status in (b"307", b"308") else "GET", url)
         writer.write(b"\r\n".join([first, b"Connection: close"] + lines + [b"", b""]))
         await self.pipe(up, writer)
 
     async def handle(self, reader, writer):
         up = None
+        sent, refused = None, False
         try:
             first, lines = await asyncio.wait_for(self.head(reader), 30)
             method, target, _ = first.decode("ascii").split(" ")
@@ -292,9 +378,17 @@ class GuardProxy:
                 p = urlsplit(target)
                 if p.scheme != "http" or not p.hostname:
                     raise ValueError("bad target")
-                conn = await self.connect(p.hostname, p.port or 80, "http")
+                if self.ha and p.hostname.lower().rstrip(".") == HA_HOST:
+                    if self.redeem(method, target):
+                        sent = (method, target)
+                    else:
+                        refused = method not in ("GET", "HEAD") or sensitive_path(p.path)
+                if refused:
+                    log.info("refused a redirected or unannounced request to Home Assistant: %s", p.path[:80])
+                conn = None if refused else await self.connect(p.hostname, p.port or 80, "http")
             if conn is None:
-                log.info("blocked a browser connection to a private address")
+                if not refused:
+                    log.info("blocked a browser connection to a private address")
                 writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nblocked")
                 return
             up_reader, up = conn
@@ -315,7 +409,7 @@ class GuardProxy:
                     todo -= len(data)
                     up.write(data)
                     await up.drain()
-                jobs = [reader.read(1), self.answer(up_reader, writer)]   # read(1): the browser gave up
+                jobs = [reader.read(1), self.answer(up_reader, writer, sent)]   # read(1): the browser gave up
             tasks = [asyncio.ensure_future(j) for j in jobs]
             try:
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -386,25 +480,57 @@ def is_ha_url(url):
     return bool(HA_HOST) and host_of(url) == HA_HOST
 
 
-def ha_request(req, first):
+def own_authorize(query):
+    """True for the login page as the HA frontend itself asks for it: the login code goes back to Home Assistant."""
+    q = parse_qs(query, keep_blank_values=True)
+    for name in ("client_id", "redirect_uri"):
+        values = q.get(name) or []
+        # compared as text: the browser and urlparse do not read every odd address the same way
+        if len(values) != 1 or not values[0].startswith(HA_ORIGIN + "/") or "\\" in values[0]:
+            return False
+    return True
+
+
+def ha_request(req, first, boot=None):
     """A request to the HA origin inside a dashboard session: "login" (add the token), "plain" or "" (refuse).
 
-    The dashboard can link to or embed other sites. Their pages may lead back to HA, but may not call it."""
+    The dashboard can link to or embed other sites. Their pages may lead back to HA, but may not call it.
+    For a navigation, req.frame is the frame that is being navigated, not the one that asks for it, so it never earns
+    the token or a non-GET request. boot: the frame of the first load, until another navigation."""
     nav = req.is_navigation_request()
     try:
         frame = req.frame
     except Exception:
         frame = None      # a new window that has no frame yet
+    if first and nav:
+        return "login"
+    sender = req.headers.get("origin")   # set by the browser: who sends this
+    top = frame is None or not frame.parent_frame
+    if nav:
+        if req.method != "GET":
+            return "plain" if top and sender == HA_ORIGIN else ""
+        u = urlsplit(req.url)
+        if u.path == "/auth/authorize":
+            return "plain" if top and own_authorize(u.query) else ""
+        if top:
+            return "" if sensitive_path(u.path) else "plain"
+        # a frame inside the dashboard (add-on panels live under /api): every page around it must be HA
+        f = frame.parent_frame
+        while f.parent_frame and (f.url or "about:").startswith("about:"):
+            f = f.parent_frame
+        inside = origin_of(f.url) == HA_ORIGIN and (
+            (frame.url or "about:").startswith("about:") or origin_of(frame.url) == HA_ORIGIN)
+        return "plain" if inside and not u.path.startswith("/auth/") else ""
     src = frame
     while src is not None and (src.url or "about:").startswith("about:") and src.parent_frame:
         src = src.parent_frame   # an empty frame belongs to the page around it
-    if (first and nav) or (src is not None and origin_of(src.url) == HA_ORIGIN):
-        return "login"
-    # The first files of a page can be asked for before the frame reports its new address. The browser sets Referer
-    # itself, and a page can only name its own origin there.
-    if not nav and origin_of(req.headers.get("referer") or "") == HA_ORIGIN:
-        return "login"
-    return "plain" if nav and req.method == "GET" and (frame is None or not frame.parent_frame) else ""
+    if src is None:
+        return ""
+    # The first files of the first page can be asked for before the frame reports its address.
+    own = origin_of(src.url) == HA_ORIGIN or (src is boot and src.url in ("", "about:blank"))
+    if not own or (req.method not in ("GET", "HEAD") and sender not in (None, HA_ORIGIN)):
+        return ""
+    return "login"
 
 
 async def answer_cookies(ctx):
@@ -453,7 +579,8 @@ class Browser:
                 await self.ha_proxy.start()
                 self.browser = await self.pw.chromium.launch(
                     proxy=self.proxy.settings(),   # the strict proxy is the default for every context
-                    args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--mute-audio"])
+                    args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--mute-audio",
+                          "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
             return self.browser
 
     async def new_context(self, w, h, lite=False, zoom=1.0, ha=False):
@@ -469,9 +596,10 @@ class Browser:
             await ctx.add_init_script(script)
         bearer = ha_browser_bearer() if ha else ""
         first = True
+        boot = None
 
         async def guard(route):
-            nonlocal first
+            nonlocal first, boot
             req = route.request
             try:
                 u = urlparse(req.url)
@@ -482,11 +610,17 @@ class Browser:
                 was_first, first = first, False
                 if not await url_allowed(req.url, ha):
                     return await route.abort()
+                nav = req.is_navigation_request()
+                if nav and not was_first:
+                    boot = None
                 if is_ha_url(req.url):
-                    kind = ha_request(req, was_first)
+                    kind = ha_request(req, was_first, boot)
+                    if nav and was_first:
+                        boot = req.frame
                     if not kind:
                         log.info("refused a request to Home Assistant from another page: %s", u.path[:80])
                         return await route.abort()
+                    self.ha_proxy.allow(req.method, req.url)
                     if kind == "login" and bearer:
                         headers = dict(req.headers)
                         headers["authorization"] = "Bearer " + bearer
@@ -528,16 +662,118 @@ async def close_context(ctx):
 
 BROWSER = Browser()
 LITE_SEM = asyncio.Semaphore(LITE_CONCURRENCY)
+IMG_SEM = asyncio.Semaphore(IMG_CONCURRENCY)
+OPEN_SEM = asyncio.Semaphore(OPEN_CONCURRENCY)
 
 # ---------------------------------------------------------------- /lite
 # Runs inside the page and returns {title, html, chars, forms, challenge}. Same file as the Android app's cleaner.js.
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lite.js"), encoding="utf-8") as _f:
     LITE_JS = _f.read()
 
+LITE_CSP = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
 LITE_CSS = ("body{background:#fff;color:#000;font-family:serif;font-size:100%;line-height:1.45;margin:0.5em}"
             "a{color:#000;text-decoration:underline}img{max-width:100%;height:auto}"
             "table{border-collapse:collapse}td,th{border:1px solid #000;padding:2px 4px}"
             "pre,code{font-family:monospace;white-space:pre-wrap}blockquote{border-left:3px solid #000;margin-left:0;padding-left:.6em}")
+
+
+# The only markup /lite hands out: tag -> attributes, in the order lite.js writes them.
+LITE_TAGS = {
+    "h1": (), "h2": (), "h3": (), "h4": (), "h5": (), "h6": (), "p": (), "li": (),
+    "a": ("href",), "img": ("src", "alt"),
+    "form": ("method", "action", "aria-label"),
+    "input": ("type", "name", "aria-label", "maxlength", "value", "checked"),
+    "button": ("type", "name", "value"), "textarea": ("name", "aria-label"),
+    "select": ("name", "aria-label"), "option": ("value", "selected"),
+}
+LITE_VOID = ("img", "input")
+LITE_URLS = ("href", "src", "action")
+LITE_INPUTS = frozenset(("hidden", "text", "search", "email", "url", "number", "tel", "date", "time", "month", "week",
+                         "datetime-local", "checkbox", "radio"))
+
+
+def escape_html(s):
+    """The same escaping as in lite.js (the reader knows these four)."""
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+class LiteSanitizer(HTMLParser):
+    """Writes the markup again from an allowlist. Everything else, comments included, is dropped."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out = []
+        self.skip = None    # inside <script> or <style>
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.skip = tag
+        if self.skip or tag not in LITE_TAGS:
+            return
+        given = dict(reversed(attrs))   # like a browser: the first of repeated attributes counts
+        kept = {}
+        for name in LITE_TAGS[tag]:
+            if name not in given:
+                continue
+            value = given[name] or ""
+            if name in LITE_URLS and not re.match(r"https?://", value, re.I):
+                continue
+            kept[name] = value
+        if (tag == "img" and "src" not in kept) or (tag == "form" and "action" not in kept):
+            return
+        if tag == "input" and kept.get("type") not in LITE_INPUTS:
+            return
+        if tag == "button":
+            kept["type"] = "submit"
+        if tag == "form" and kept.get("method") != "post":
+            kept["method"] = "get"
+        self.out.append("<%s%s>" % (tag, "".join(
+            " " + n if n in ("checked", "selected") else ' %s="%s"' % (n, escape_html(kept[n]))
+            for n in LITE_TAGS[tag] if n in kept)))
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag == self.skip:
+                self.skip = None
+        elif tag in LITE_TAGS and tag not in LITE_VOID:
+            self.out.append("</%s>" % tag)
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(escape_html(data))
+
+
+def sanitize_lite(body):
+    p = LiteSanitizer()
+    try:
+        p.feed(body)
+        p.close()
+    except Exception:
+        raise ApiError(502, "could not render page")
+    out = "".join(p.out)
+    if len(out) > LITE_MAX_HTML:
+        out = out[:LITE_MAX_HTML]
+        out = out[:out.rfind(">") + 1]
+    return out
+
+
+async def run_cleaner(page):
+    """Run lite.js in an isolated world: it sees the page's DOM, but none of the page's scripts can change what it
+    calls or what it returns."""
+    cdp = await page.context.new_cdp_session(page)
+    try:
+        frame = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+        world = await cdp.send("Page.createIsolatedWorld", {"frameId": frame, "worldName": "einkproxy"})
+        res = await cdp.send("Runtime.evaluate", {"expression": "(%s\n)()" % LITE_JS,
+                             "contextId": world["executionContextId"], "returnByValue": True})
+        if "exceptionDetails" in res:
+            raise RuntimeError("cleaner failed")
+        return res["result"]["value"]
+    finally:
+        try:
+            await asyncio.wait_for(cdp.detach(), 2)
+        except Exception:
+            pass
 
 
 def rewrite_images(body, w):
@@ -620,7 +856,7 @@ class LiteJob:
     async def clean(self, page):
         """Run lite.js; a failed or worse run never replaces an earlier result."""
         try:
-            r = await asyncio.wait_for(page.evaluate(LITE_JS), max(0.5, min(10, self.left() - 0.5)))
+            r = await asyncio.wait_for(run_cleaner(page), max(0.5, min(10, self.left() - 0.5)))
             new = {"title": well_formed(r.get("title")), "html": well_formed(r.get("html")), "chars": int(r.get("chars") or 0),
                    "forms": int(r.get("forms") or 0), "challenge": bool(r.get("challenge"))}
         except Exception as e:
@@ -679,7 +915,7 @@ async def render_lite(url, w, request):
     res = job.best
     if res is None:
         raise job.error or ApiError(504, "page took too long")
-    body = rewrite_images(res["html"][:LITE_MAX_HTML], w)
+    body = rewrite_images(await asyncio.to_thread(sanitize_lite, res["html"][:2 * LITE_MAX_HTML]), w)
     title = res["title"] or job.host
     doc = ('<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
            "<title>%s</title><style>%s</style></head><body>%s</body></html>"
@@ -690,6 +926,8 @@ async def render_lite(url, w, request):
 # ---------------------------------------------------------------- /img
 def dither16(raw, max_w):
     im = Image.open(io.BytesIO(raw))
+    if im.width * im.height > IMG_MAX_PIXELS:   # known from the header, before anything is decoded
+        raise ApiError(413, "image too large")
     im.load()
     if im.mode in ("RGBA", "LA", "P"):
         im = im.convert("RGBA")
@@ -723,7 +961,11 @@ def prune_cache():
 
 async def fetch_image(url):
     cur = url
-    async with httpx.AsyncClient(timeout=15, follow_redirects=False, headers={"User-Agent": IMG_UA}) as c:
+    # Through the strict proxy: it connects to the address it has checked, so a changing DNS answer does not help.
+    async with BROWSER.lock:
+        await BROWSER.proxy.start()
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False,
+                                 proxy=BROWSER.proxy.settings()["server"], headers={"User-Agent": IMG_UA}) as c:
         for _ in range(4):
             await check_url(cur)
             async with c.stream("GET", cur) as r:
@@ -754,16 +996,25 @@ async def get_img(u, w):
         with open(path, "rb") as f:
             return f.read()
     try:
-        raw = await fetch_image(u)
-    except ApiError:
-        raise
-    except Exception as e:
-        log.warning("image download failed (%s)", type(e).__name__)
-        raise ApiError(502, "image download failed")
+        await asyncio.wait_for(IMG_SEM.acquire(), IMG_WAIT_S)
+    except asyncio.TimeoutError:
+        raise ApiError(503, "proxy is busy")
     try:
-        png = await asyncio.to_thread(dither16, raw, w)
-    except Exception:
-        raise ApiError(415, "unsupported or broken image")
+        try:
+            raw = await asyncio.wait_for(fetch_image(u), IMG_TOTAL_S)
+        except ApiError:
+            raise
+        except Exception as e:
+            log.warning("image download failed (%s)", type(e).__name__)
+            raise ApiError(502, "image download failed")
+        try:
+            png = await asyncio.to_thread(dither16, raw, w)
+        except ApiError:
+            raise
+        except Exception:
+            raise ApiError(415, "unsupported or broken image")
+    finally:
+        IMG_SEM.release()
     with open(path, "wb") as f:
         f.write(png)
     _cache_writes += 1
@@ -904,6 +1155,17 @@ async def refresh_frame(s):
 
 async def open_session(url, w, h, ip, ha=False):
     """ha=True only from /ha-dashboard."""
+    try:
+        await asyncio.wait_for(OPEN_SEM.acquire(), OPEN_WAIT_S)
+    except asyncio.TimeoutError:
+        raise ApiError(503, "proxy is busy")
+    try:
+        return await _open_session(url, w, h, ip, ha)
+    finally:
+        OPEN_SEM.release()
+
+
+async def _open_session(url, w, h, ip, ha):
     await check_url(url, ha)
     w, h = max(200, min(w, 1400)), max(200, min(h, 2400))
     await evict_sessions(MAX_SESSIONS - 1)   # free the memory first
@@ -944,10 +1206,12 @@ async def open_session(url, w, h, ip, ha=False):
     return s
 
 
-def get_session(sid):
+def get_session(sid, request):
     s = SESSIONS.get(sid or "")
     if not s:
         raise ApiError(404, "unknown or expired session")
+    if s.ha and TOKEN and not request.state.token_ok:
+        raise ApiError(401, "missing or wrong token")
     s.last_used = time.time()
     return s
 
@@ -1043,6 +1307,43 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 _hits = {}
 
 
+OWN_NAMES = frozenset(n for n in (
+    "localhost", "homeassistant", HA_HOST, socket.gethostname().lower().rstrip("."),
+    socket.gethostname().lower().split(".")[0]) if n)
+
+
+def host_header_ok(value):
+    """A request is for us only under a name that a foreign web page cannot point here (DNS rebinding)."""
+    m = re.fullmatch(r"(\[[^\]]+\]|[^\[\]:/@]+)(:\d{1,5})?", value or "")
+    if not m:
+        return False
+    host = m.group(1).lower().rstrip(".")
+    if host in OWN_NAMES or host.endswith(".local"):
+        return True
+    try:
+        ipaddress.ip_address(host.strip("[]").split("%")[0])
+        return True
+    except ValueError:
+        return False
+
+
+def request_refusal(method, scheme, headers):
+    """(status, message) for a request that may come from a foreign web page or is too large, else None."""
+    host = headers.get("host") or ""
+    if not host_header_ok(host):
+        return 403, "unknown host name: use the IP address or the .local name"
+    origin = headers.get("origin")
+    if origin is not None and origin.lower() != ("%s://%s" % (scheme, host)).lower():
+        return 403, "cross-origin request"
+    if method == "POST":
+        if (headers.get("content-type") or "").split(";")[0].strip().lower() != "application/json":
+            return 415, "content type must be application/json"
+        size = headers.get("content-length") or "0"
+        if not size.isdigit() or int(size) > BODY_MAX_BYTES:
+            return 413, "request body too large"
+    return None
+
+
 def err(status, msg):
     return JSONResponse({"error": msg}, status_code=status)
 
@@ -1076,10 +1377,15 @@ async def guard_requests(request: Request, call_next):
     if len(_hits) > 500:
         for k in [k for k, v in _hits.items() if not v or v[-1] < now - RATE_WINDOW_S]:
             _hits.pop(k, None)
-    path = request.url.path
+    refusal = request_refusal(request.method, request.scope.get("scheme", "http"), request.headers)
+    if refusal:
+        return err(*refusal)
+    path = request.scope["path"]   # not request.url.path, which is built with the Host header
+    request.state.token_ok = False
     if path != "/info":
         given = request.headers.get("x-token") or request.query_params.get("t") or ""
         token_ok = bool(TOKEN) and hmac.compare_digest(given.encode(), TOKEN.encode())
+        request.state.token_ok = token_ok
         if path == "/ha-dashboard":
             if TOKEN and not token_ok:
                 return err(401, "missing or wrong token")
@@ -1105,7 +1411,9 @@ async def info():
 async def lite(request: Request, url: str, w: int = 660):
     w = max(200, min(w, 1400))
     doc, title, stats = await render_lite(url, w, request)
-    return Response(doc, media_type="text/html; charset=utf-8", headers={"X-Title": quote(title[:200]), "X-Lite": stats})
+    return Response(doc, media_type="text/html; charset=utf-8", headers={
+        "X-Title": quote(title[:200]), "X-Lite": stats, "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": LITE_CSP})
 
 
 @app.get("/img")
@@ -1145,10 +1453,10 @@ async def ha_dashboard(request: Request, h: int = SCREEN_H):  # h: the reader's 
 
 
 @app.get("/stream/frame")
-async def stream_frame(session: str, since: int = -1, mode: str = "fast"):
+async def stream_frame(request: Request, session: str, since: int = -1, mode: str = "fast"):
     if mode not in ("fast", "settle"):
         raise ApiError(400, "mode must be fast or settle")
-    s = get_session(session)
+    s = get_session(session, request)
     if not s.png:
         await refresh_frame(s)
     elif since == s.frame:
@@ -1186,8 +1494,13 @@ async def _fast_png(s):
 
 
 async def _json(request):
+    raw = bytearray()
+    async for chunk in request.stream():   # a body without Content-Length is limited here
+        raw += chunk
+        if len(raw) > BODY_MAX_BYTES:
+            raise ApiError(413, "request body too large")
     try:
-        data = await request.json()
+        data = json.loads(bytes(raw))
     except Exception:
         raise ApiError(400, "body must be JSON")
     if not isinstance(data, dict):
@@ -1198,7 +1511,7 @@ async def _json(request):
 @app.post("/input")
 async def stream_input(request: Request):
     body = await _json(request)
-    s = get_session(str(body.get("session") or ""))
+    s = get_session(str(body.get("session") or ""), request)
     kind = body.get("type")
     page = s.page
     before = s.frame

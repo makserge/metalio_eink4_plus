@@ -1,6 +1,6 @@
 # E-Ink Browser Proxy (Home Assistant add-on)
 
-Headless Chromium proxy for a 684x1216, 16-gray e-ink reader (version 0.3.1). Modes: `lite` (cleaned
+Headless Chromium proxy for a 684x1216, 16-gray e-ink reader (version 0.3.2). Modes: `lite` (cleaned
 page, images as 16-level PNG), `stream` (frames + touch input), plus the Home Assistant dashboard.
 Announces itself via mDNS as `_einkproxy._tcp` (TXT `type=ha`, `ha_ready`, `v=1`).
 
@@ -35,12 +35,21 @@ Tested with local Chrome and an imitation of Playwright; not yet tested with rea
 
 Home Assistant itself is reachable only through `/ha-dashboard` and the session it opens. `/lite`, `/img` and `/stream/open` answer 403
 for the `ha_url` host, and its login is never used outside dashboard sessions. Inside a dashboard session, a page of another site
-may lead back to Home Assistant with an ordinary link (a GET of the whole page, sent without the add-on's token), but it cannot call it
-in the background, send forms to it or show it in a frame. Each refusal is written to the add-on log
-("refused a request to Home Assistant from another page").
+may lead back to Home Assistant with an ordinary link (a GET of the whole page, without the add-on's token, not to `/api` or `/auth`,
+except the login page as Home Assistant itself asks for it), but it cannot call it in the background, send forms to it, show it in a
+frame or redirect into `/api` or `/auth`. Each refusal is written to the add-on log. With an `https` `ha_url` redirects cannot be
+checked (the connection is encrypted end to end); the default `http` address is checked.
 
-Requests whose `Referer` is Home Assistant are accepted too (since 0.3.1): the first files of a page can be asked for before the
-browser reports the new address.
+## Changes in 0.3.2 (security)
+- Requests are accepted only under an IP address, `localhost`, `homeassistant`, a `*.local` name, the machine's host name or the
+  host of `ha_url`; any other `Host` (for example a router name like `ha.lan`) gets 403. A foreign `Origin` gets 403.
+- `POST` needs `Content-Type: application/json` (415 otherwise) and at most 64 KB (413).
+- Dashboard sessions: `/stream/frame` and `/input` need the token when `access_token` is set.
+- `/lite`: the cleaner runs isolated from the page's scripts, its result is filtered by an allowlist, and the answer carries a
+  `Content-Security-Policy` (forms do not submit in a desktop browser) and `Referrer-Policy: no-referrer`.
+- IPv6 addresses of the home network count as private. Images are downloaded through the checking proxy. WebRTC may not bypass it.
+- Limits: images up to 40 megapixels, 4 images and 2 page openings at the same time (503 when busy).
+- Home Assistant in a dashboard session: stricter rules (above); the `Referer` exception of 0.3.1 is removed.
 
 Cookies: every page starts without cookies. Exception: when you answer a consent page or pass a robot check yourself in Stream, the cookies
 `GOOGLE_ABUSE_EXEMPTION`, `SOCS` and `CONSENT` are reused by later Lite and Stream pages. Only these names, only in memory (gone after a restart), never logins, never from the dashboard.
