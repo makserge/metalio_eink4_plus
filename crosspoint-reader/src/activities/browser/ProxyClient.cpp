@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "ProxyDiscovery.h"
 #include "WebProxy.h"
 #include "network/HttpDownloader.h"
 
@@ -19,6 +20,9 @@ constexpr uint32_t kVerifyTtlMs = 5 * 60 * 1000;  // /info is repeated after thi
 constexpr uint32_t kReachTtlMs = 10 * 1000;       // a recent successful answer skips the TCP pre-check
 constexpr uint32_t kPageTimeoutMs = 30000;        // the helpers answer within about 25 s
 constexpr size_t kMaxJson = 2048;
+constexpr uint32_t kSearchTtlMs = 30 * 1000;  // one browse serves both helpers
+constexpr uint32_t kSearchAgainMs = 5 * 60 * 1000;  // per helper: one that is just off must not cost a browse each time
+constexpr uint32_t kSearchWaitMs = 6000;      // a browse takes about 3 s
 
 using AbortFn = std::function<bool()>;
 
@@ -30,6 +34,8 @@ struct Health {
   bool hasOk = false;
   bool authFailed = false;  // the last answer to the stored code was 401
   bool mismatch = false;    // another device answered /info
+  bool searched = false;    // its new address was looked for at searchedAt
+  uint32_t searchedAt = 0;
   uint32_t verifiedAt = 0;
   uint32_t downAt = 0;
   uint32_t lastOkAt = 0;
@@ -37,6 +43,8 @@ struct Health {
 Health g_health[WebProxy::MAX_HELPERS];
 
 std::function<void(const std::string&)> g_progress;
+bool g_searched = false;
+uint32_t g_searchedAt = 0;
 
 Health& healthOf(const int helper) {
   Health& h = g_health[helper];
@@ -105,6 +113,64 @@ void markOk(const int helper) {
   h.lastOkAt = millis();
 }
 
+// Browses the network unless that was done a moment ago. False: no result to read (cancelled, no memory).
+bool searchHelpers(const AbortFn& shouldAbort) {
+  if (g_searched && millis() - g_searchedAt < kSearchTtlMs) return ProxyDiscovery::state() == ProxyDiscovery::State::Done;
+  if (!ProxyDiscovery::start() && ProxyDiscovery::state() != ProxyDiscovery::State::Running) return false;
+  const uint32_t t0 = millis();
+  while (ProxyDiscovery::state() == ProxyDiscovery::State::Running) {
+    if (millis() - t0 >= kSearchWaitMs || !waitMs(50, shouldAbort)) return false;
+  }
+  g_searched = true;
+  g_searchedAt = millis();
+  return true;
+}
+
+// The router can give a helper a new address. It is followed when exactly one helper of its type is found and /info
+// there names the stored helper. Only without a code: anyone on the network can announce a name and type, so a code is
+// never sent to a new address unasked. A typed host name is kept. True: the new address is stored and verified.
+bool relocate(const int helper, const AbortFn& shouldAbort) {
+  const std::string oldAddress = WebProxy::helperAddress(helper);
+  const std::string name = WebProxy::helperName(helper);
+  const std::string type = WebProxy::helperType(helper);
+  std::string host;
+  uint16_t port = 0;
+  IPAddress ip;
+  if (name.empty() || WebProxy::helperHasToken(helper) || !splitHostPort(oldAddress, host, port) ||
+      !ip.fromString(host.c_str()))
+    return false;
+  Health& before = healthOf(helper);
+  if (before.searched && millis() - before.searchedAt < kSearchAgainMs) return false;
+  if (!searchHelpers(shouldAbort)) return false;  // cancelled: may be tried again at once
+  before.searched = true;
+  before.searchedAt = millis();
+
+  ProxyDiscovery::Found found[ProxyDiscovery::kMaxResults];
+  const int count = ProxyDiscovery::results(found, ProxyDiscovery::kMaxResults);
+  std::string address;
+  for (int i = 0; i < count; i++) {
+    if (type != found[i].type) continue;
+    if (!address.empty()) return false;  // two of a kind: the user chooses
+    address = std::string(found[i].host) + ":" + std::to_string(found[i].port);
+  }
+  if (address.empty() || address == oldAddress) return false;
+
+  Info info;
+  std::string error;
+  if (!fetchInfo(address, info, error, shouldAbort)) {
+    if (aborted(shouldAbort)) before.searched = false;  // cancelled: may be tried again at once
+    return false;
+  }
+  if (info.name != name || info.type != type || info.auth) return false;
+  if (!WebProxy::setPairing(address, "", name, type)) return false;
+  LOG_INF("PXC", "helper %s moved: %s -> %s", type.c_str(), oldAddress.c_str(), address.c_str());
+  Health& h = healthOf(helper);  // a new address: starts empty
+  h.verified = true;
+  h.verifiedAt = millis();
+  markOk(helper);
+  return true;
+}
+
 // Reachable (skipped while a recent answer proves it) and really the stored helper (GET /info). The token is not
 // involved.
 Status ensureReady(const int helper, const AbortFn& shouldAbort, std::string& error) {
@@ -118,7 +184,11 @@ Status ensureReady(const int helper, const AbortFn& shouldAbort, std::string& er
   if (!h.hasOk || now - h.lastOkAt >= kReachTtlMs) {
     if (!tcpReachable(hostPort, shouldAbort)) {
       if (aborted(shouldAbort)) return Status::Cancelled;
-      if (WiFi.status() == WL_CONNECTED) markDown(helper);  // no Wi-Fi says nothing about the helper
+      if (WiFi.status() == WL_CONNECTED) {  // no Wi-Fi says nothing about the helper
+        markDown(helper);
+        if (relocate(helper, shouldAbort)) return Status::Ok;
+        if (aborted(shouldAbort)) return Status::Cancelled;
+      }
       error = "helper not reachable: " + hostPort;
       return Status::Unreachable;
     }
@@ -130,12 +200,15 @@ Status ensureReady(const int helper, const AbortFn& shouldAbort, std::string& er
   if (!fetchInfo(hostPort, info, error, shouldAbort)) {
     if (aborted(shouldAbort)) return Status::Cancelled;
     markDown(helper);
-    return Status::Unreachable;
+    if (relocate(helper, shouldAbort)) return Status::Ok;
+    return aborted(shouldAbort) ? Status::Cancelled : Status::Unreachable;
   }
   if (info.name != WebProxy::helperName(helper) || info.type != WebProxy::helperType(helper)) {
     LOG_ERR("PXC", "another device answers: got %s/%s", info.name.c_str(), info.type.c_str());
     error = "another device answers at " + hostPort;
     h.mismatch = true;
+    if (relocate(helper, shouldAbort)) return Status::Ok;
+    if (aborted(shouldAbort)) return Status::Cancelled;
     return Status::Mismatch;
   }
   h.verified = true;
@@ -260,7 +333,7 @@ bool tcpReachable(const std::string& hostPort, const std::function<bool()>& shou
   for (int attempt = 0; attempt < 2; attempt++) {
     if (aborted(shouldAbort) || (attempt > 0 && !waitMs(150, shouldAbort))) return false;
     WiFiClient c;
-    const bool ok = c.connect(ip, port, kConnectTimeoutMs);
+    const bool ok = c.connect(ip, port, kProbeTimeoutMs);
     c.stop();
     if (ok) return true;
   }
@@ -348,7 +421,7 @@ Status fetchLiteAny(const std::string& url, const std::function<bool()>& shouldA
   const AbortFn abort = [&latch] { return latch(); };
   Status last = Status::NotPaired;
   bool authFailed = false;
-  static const char* const kOrder[] = {"android", "ha"};
+  static const char* const kOrder[] = {"ha", "android"};
   for (const char* type : kOrder) {
     const int i = WebProxy::helperIndexOf(type);
     if (i < 0) continue;
@@ -424,6 +497,7 @@ Status fetchImage(const std::string& imageUrl, const int width, const std::funct
 
 void reset() {
   for (Health& h : g_health) h = Health{};
+  g_searched = false;
 }
 
 }  // namespace ProxyClient

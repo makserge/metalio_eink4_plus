@@ -5,6 +5,7 @@
 //   GET /img?u=&w=             X-Token; 16-level grayscale PNG
 // Rules: the token is sent only after GET /info matched the stored helper (name + type). A helper that cannot be
 // reached is marked down for 60 s and skipped meanwhile; a page that took too long does not mark it down.
+// A helper without a code that changed its address is searched for (mDNS) and followed.
 // The helpers are stored by WebProxy. `error` texts of fetchInfo() and checkToken() may be shown on the screen; the
 // others are for the log.
 #include <cstdint>
@@ -14,7 +15,8 @@
 namespace ProxyClient {
 
 constexpr const char* kLiteTmpPath = "/.crosspoint/lite-page.tmp";  // streamed /lite body (caller deletes it)
-constexpr uint32_t kConnectTimeoutMs = 1500;                        // per try, 2 tries
+constexpr uint32_t kConnectTimeoutMs = 1500;                        // connect to a helper (live view)
+constexpr uint32_t kProbeTimeoutMs = 800;                           // "is it there?", per try, 2 tries
 constexpr uint32_t kInfoTimeoutMs = 2500;                           // per try, 2 tries
 constexpr uint32_t kDownMs = 60000;
 constexpr int kLiteWidth = 660;
@@ -44,7 +46,7 @@ struct LiteResult {
   int helper = -1;         // WebProxy index of the helper that answered (it is also selected)
 };
 
-// TCP connect test with the short connect timeout ("host" is an IP or a name, hostPort is "host:port").
+// TCP connect test with the short probe timeout ("host" is an IP or a name, hostPort is "host:port").
 bool tcpReachable(const std::string& hostPort, const std::function<bool()>& shouldAbort = nullptr);
 // Called with a short text before /info is repeated. Pass nullptr to remove. The handler runs on the calling task while
 // the request blocks.
@@ -55,7 +57,7 @@ bool fetchInfo(const std::string& hostPort, Info& out, std::string& error,
 // Checks a token against the helper (no page is fetched). 401 or no answer -> false + error; anything else -> true.
 bool checkToken(const std::string& hostPort, const std::string& token, std::string& error);
 
-// GET /lite: tries "android", then "ha"; helpers that are down are skipped, a refused address is not tried again.
+// GET /lite: tries "ha", then "android"; helpers that are down are skipped, a refused address is not tried again.
 // On Ok the HTML is in kLiteTmpPath on the SD card (never in heap) and the helper that answered is selected.
 Status fetchLiteAny(const std::string& url, const std::function<bool()>& shouldAbort, std::string& error,
                     LiteResult& out);

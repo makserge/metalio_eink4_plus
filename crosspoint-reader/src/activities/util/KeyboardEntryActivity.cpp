@@ -14,6 +14,7 @@
 #include "MappedInputManager.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/SuggestionMatch.h"
 
 namespace fui = freeink::ui;
 
@@ -180,7 +181,37 @@ void KeyboardEntryActivity::onEnter() {
   touchRouter.holdMs = TOUCH_LONG_PRESS_MS - MappedInputManager::TOUCH_DOWN_SELECT_DELAY_MS;
   touchRouter.overrideHoldMs = TOUCH_DEL_LONG_PRESS_MS - MappedInputManager::TOUCH_DOWN_SELECT_DELAY_MS;
   interactionsReady = false;
+  matchSuggestions();
+  matchedText = text;
+  drawnCount = 0;
   requestFullUpdate();
+}
+
+// The entries are in their own order (newest first); those whose address begins with the text come first.
+void KeyboardEntryActivity::matchSuggestions() {
+  if (suggestions.empty() || !mappedInput.hasTouch()) return;
+  int16_t found[MAX_SHOWN];
+  int count = 0;
+  for (int wanted = 2; wanted > 0 && count < MAX_SHOWN; wanted--) {
+    for (size_t i = 0; i < suggestions.size() && count < MAX_SHOWN; i++) {
+      if (SuggestionMatch::rank(suggestions[i].value, suggestions[i].label, text.c_str()) != wanted) continue;
+      bool twice = false;
+      for (int k = 0; k < count; k++)
+        twice = twice || SuggestionMatch::sameAddress(suggestions[found[k]].value, suggestions[i].value);
+      if (!twice) found[count++] = static_cast<int16_t>(i);
+    }
+  }
+  RenderLock lock(*this);
+  std::copy(found, found + count, shown);
+  shownCount = count;
+}
+
+// Rows end right above the keys, so a row does not move while the text above it wraps.
+fui::Rect KeyboardEntryActivity::suggestionRect(const int row) const {
+  const fui::Rect keys = keyboardRect();
+  const int height = renderer.getLineHeight(UI_12_FONT_ID) + renderer.getLineHeight(SMALL_FONT_ID) + 14;
+  const int y = keys.y - 8 - (shownCount - row) * height;
+  return fui::Rect{keys.x, static_cast<int16_t>(y), keys.width, static_cast<int16_t>(height)};
 }
 
 void KeyboardEntryActivity::onExit() {
@@ -596,6 +627,10 @@ bool KeyboardEntryActivity::findPublishedRect(const freeink::ui::ActionId action
 }
 
 void KeyboardEntryActivity::requestFullUpdate() {
+  if (!suggestions.empty() && text != matchedText) {
+    matchedText = text;
+    matchSuggestions();
+  }
   clearKeyPending = false;  // the full pass repaints the pending key clear too
   requestUpdate();
 }
@@ -614,6 +649,23 @@ void KeyboardEntryActivity::loop() {
 
   int tx = 0;
   int ty = 0;
+
+  // Taps on the keys do not wait for the render task: the rows are always above them.
+  if (!suggestions.empty() && mappedInput.wasScreenTapped(tx, ty) && ty < keyboardRect().y) {
+    int entry = -1;
+    {
+      RenderLock lock(*this);
+      for (int row = 0; row < drawnCount; row++) {
+        const fui::Rect& r = drawnRect[row];
+        if (tx >= r.x && tx < r.x + r.width && ty >= r.y && ty < r.y + r.height) entry = drawnEntry[row];
+      }
+    }
+    if (entry >= 0) {
+      haptic_feedback::touchAction();
+      onComplete(suggestions[entry].value);
+      return;
+    }
+  }
 
   size_t touchedCursorPos = 0;
   if (mappedInput.wasScreenTapped(tx, ty) && cursorPositionFromPoint(tx, ty, touchedCursorPos)) {
@@ -949,6 +1001,23 @@ void KeyboardEntryActivity::render(RenderLock&&) {
       inputHeight += lineHeight;
       lineStartIdx = lineEndIdx;
     }
+  }
+
+  drawnCount = 0;
+  for (int row = 0; row < shownCount; row++) {
+    const fui::Rect r = suggestionRect(row);
+    if (r.y < inputStartY + inputHeight + 2 * lineHeight) continue;  // no room under the text
+    drawnEntry[drawnCount] = shown[row];
+    drawnRect[drawnCount++] = r;
+    const Suggestion& s = suggestions[shown[row]];
+    const int x = r.x + 16;
+    const int width = r.width - 32;
+    const char* address = SuggestionMatch::shortAddress(s.value);
+    const char* head = *s.label ? s.label : address;
+    renderer.drawLine(r.x, r.y, r.x + r.width - 1, r.y, true);
+    renderer.drawText(UI_12_FONT_ID, x, r.y + 6, renderer.truncatedText(UI_12_FONT_ID, head, width).c_str());
+    renderer.drawText(SMALL_FONT_ID, x, r.y + 8 + lineHeight,
+                      renderer.truncatedText(SMALL_FONT_ID, address, width).c_str());
   }
 
   const int fieldWidth = (inputHeight > 0) ? maxLineWidth : textWidth;

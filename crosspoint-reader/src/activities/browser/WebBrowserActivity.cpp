@@ -587,7 +587,9 @@ void WebBrowserActivity::setErrorTexts(const WebError kind, const int httpStatus
       text = name + " wants to check that you are a person.";
       if (fullPage) button = ErrorButton::FullPage;
       const int phone = WebProxy::helperIndexOf("android");
-      if (phone >= 0 && ProxyClient::isDown(phone)) hint = "Or switch on the E-Ink Proxy app on your phone.";
+      const int ha = WebProxy::helperIndexOf("ha");  // Home Assistant is asked first: the phone helps only without it
+      if (phone >= 0 && ProxyClient::isDown(phone) && (ha < 0 || ProxyClient::isDown(ha)))
+        hint = "Or switch on the E-Ink Proxy app on your phone.";
       break;
     }
     case WebError::NoText:
@@ -846,7 +848,15 @@ void WebBrowserActivity::askAddress() {
     outOfMemory("keyboard");
     return;
   }
-  startActivityForResult(std::move(keyboard), [this](const ActivityResult& result) {
+  // Visited pages are offered while typing. The list lives as long as the result handler, so as long as the keyboard.
+  std::shared_ptr<WebEntryList> history(new (std::nothrow) WebEntryList());
+  if (history && WebBookmarks::loadHistory(*history)) {
+    std::vector<KeyboardEntryActivity::Suggestion> entries;
+    entries.reserve(history->size());
+    for (const WebEntry& e : history->all()) entries.push_back({e.url, BrowserUi::readableTitle(e.title) ? e.title : ""});
+    keyboard->setSuggestions(std::move(entries));
+  }
+  startActivityForResult(std::move(keyboard), [this, history](const ActivityResult& result) {
     const auto* typed = std::get_if<KeyboardResult>(&result.data);
     const std::string address = result.isCancelled || !typed ? std::string() : normalizeAddress(typed->text);
     if (address.empty())

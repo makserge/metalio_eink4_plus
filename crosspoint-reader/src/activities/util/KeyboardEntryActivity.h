@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "activities/Activity.h"
 #include "util/ButtonNavigator.h"
@@ -33,12 +34,33 @@ class KeyboardEntryActivity : public Activity {
   void render(RenderLock&&) override;
   bool preventAutoSleep() override { return true; }
 
+  // inkbrowser fork: web addresses offered above the keys while typing (touch only); a tap returns `value` (the
+  // address) as the result.
+  // The strings must stay valid while the keyboard exists. Call before the activity starts.
+  struct Suggestion {
+    const char* value;
+    const char* label;  // may be empty
+  };
+  void setSuggestions(std::vector<Suggestion> entries) { suggestions = std::move(entries); }
+
  private:
   std::string title;
   std::string text;
   size_t maxLength;
   InputType inputType;
   bool passwordVisible = false;
+
+  static constexpr int MAX_SHOWN = 3;
+  std::vector<Suggestion> suggestions;
+  int16_t shown[MAX_SHOWN] = {};  // indexes into suggestions, best first
+  int shownCount = 0;
+  std::string matchedText;        // the text that `shown` fits
+  void matchSuggestions();
+  // The rows that are on the screen, written by render(): only these take taps.
+  int16_t drawnEntry[MAX_SHOWN] = {};
+  freeink::ui::Rect drawnRect[MAX_SHOWN] = {};
+  int drawnCount = 0;
+  freeink::ui::Rect suggestionRect(int row) const;
 
   ButtonNavigator buttonNavigator;
 

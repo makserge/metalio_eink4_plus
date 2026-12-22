@@ -31,7 +31,7 @@ void worker(void*) {
   if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) memset(mac, 0x5a, sizeof(mac));
   snprintf(hostname, sizeof(hostname), "reader-%02x%02x%02x", mac[3], mac[4], mac[5]);
 
-  MDNS.end();  // nothing else runs mDNS on this screen; start clean
+  MDNS.end();  // the pairing and browser screens run no other mDNS; start clean
   if (MDNS.begin(hostname)) {
     const int n = MDNS.queryService("einkproxy", "tcp");  // blocks about 3 s
     LOG_INF("PXD", "mDNS query: %d answer(s)", n);

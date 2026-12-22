@@ -61,7 +61,8 @@ Google sometimes asks for a robot check instead of showing results. See "Robot c
 
 ### The address box
 The box at the top shows the site you are on. On the start page it says "Search or type address". Tap it to go
-somewhere else. The field starts empty.
+somewhere else. The field starts empty. Up to three pages from History are shown above the keys; as you type, they change to
+pages whose address or title contains your text. Tap one to open it (not yet tested).
 | You type | What happens |
 |---|---|
 | `example.com` | Opens that site |
@@ -142,9 +143,13 @@ To connect a helper:
    you chose in the add-on options. Normally at home no code is needed.
 5. If the helper is not in the list, tap **Search again**. If that does not help, use **Type helper address**.
 
-After that you do nothing. The reader chooses by itself for each page: (not yet tested with the phone off)
-1. The phone first.
-2. If the phone does not answer: Home Assistant.
+When the router gives a connected helper a new address, the reader looks for it and follows it by itself (not yet
+tested). It does so only for a helper without a code, and only when it finds exactly one helper of that kind and that
+one has the same name. It looks at most once in 5 minutes. A helper with a code must be tapped again.
+
+After that you do nothing. The reader chooses by itself for each page: (not yet tested with Home Assistant off)
+1. Home Assistant first.
+2. If Home Assistant does not answer: the phone.
 3. If no helper answers, or a helper refuses the address: the reader opens the page directly, one time.
 
 - A helper that does not answer is left out for one minute. Then the reader asks it again.
@@ -163,11 +168,9 @@ You see, for example, "Google.com wants to check that you are a person."
 3. Tap **Close**. The reader loads the page again. (not yet tested)
 
 - If the check comes back, wait a while or use another site.
-- For Google the phone is the better helper to try first. In our test on 2026-12-22 a Google search through the phone
-  gave results in 1.1 seconds. Through Home Assistant Google answered with a robot check. This was one test, so it
-  can be different for you.
-- If your phone helper is off, switch it on, go back and open the page again after one minute. The reader reminds you on
-  this screen.
+- The phone is used only when Home Assistant does not answer or is not connected. In our test on 2026-12-22 a Google
+  search through the phone gave results in 1.1 seconds, and through Home Assistant Google answered with a robot check.
+  This was one test, so it can be different for you.
 - Without a helper there is no live page, so you cannot do the check on the reader.
 
 ### The live page

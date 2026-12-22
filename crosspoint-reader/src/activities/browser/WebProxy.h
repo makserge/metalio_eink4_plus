@@ -38,6 +38,7 @@ int helperIndexOf(const std::string& type);  // -1 = no helper of this type
 std::string helperName(int i);
 std::string helperType(int i);
 std::string helperAddress(int i);  // "host:port"
+bool helperHasToken(int i);
 bool forgetHelper(int i);
 // The helper that the functions below refer to. Not stored: 0 after a restart. selected() is -1 without a helper.
 void select(int i);

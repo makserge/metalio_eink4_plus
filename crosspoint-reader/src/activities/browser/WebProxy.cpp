@@ -181,6 +181,7 @@ int helperIndexOf(const std::string& type) {
 std::string helperName(const int i) { return at(i) ? at(i)->name : std::string(); }
 std::string helperType(const int i) { return at(i) ? at(i)->type : std::string(); }
 std::string helperAddress(const int i) { return at(i) ? at(i)->address : std::string(); }
+bool helperHasToken(const int i) { return at(i) && !at(i)->token.empty(); }
 
 void select(const int i) {
   if (!at(i) || i == g_selected) return;
