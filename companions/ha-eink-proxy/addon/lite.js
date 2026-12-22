@@ -77,6 +77,8 @@
   // The text of a small kept form (field captions) is not repeated. A form that wraps page content is read as text too.
   const quiet = new Set(forms.map(x => x.f).filter(f => { const l = clean(innerOf(f)).length; return l < 400 && l <= pageLen / 2 && !has(f, 'h1,h2,h3,p,article,main'); }));
   const boxes = new Set();  // removed dialogs and cookie boxes
+  let feed = false;         // a list of posts: see below
+  const META = /(^|[-_ ])(footer|tags|rating|emotions|toolbar|userinfo|user|author|meta|views|read-?more)([-_ ]|$)/i;
 
   // ---- text: flat list of <h1-6>/<p>/<li> with only <a> and <img> inside
   const render = (root, strict) => {
@@ -128,6 +130,10 @@
       if (cs.position === 'absolute' && parseFloat(cs.width) <= 1 && parseFloat(cs.height) <= 1 && cs.overflowX !== 'visible') return;  // sr-only
       if (at(n, 'aria-hidden') === 'true' && textOf(n).length < 200) return;
       if (n !== root && drop(n, t, cs)) return;
+      // In a feed the author, tag and rating rows of every post only bury the text.
+      if (feed && up(n, 'article') && !has(n, 'h1,h2,h3') && META.test(at(n, 'class')) && textOf(n).length < 300) return;
+      // comment counter: a heading of its own, or a number link next to the title
+      if (feed && (/^H[1-6]$/.test(t) && /^\d*$/.test(clean(textOf(n))) || t === 'A' && /^\d+$/.test(clean(textOf(n))) && up(n, 'h1,h2,h3,h4'))) return;
       if (t === 'IMG') {
         const lazy = [at(n, 'data-src'), at(n, 'data-original'), at(n, 'data-lazy-src')].map(s => s && !/[{}]/.test(s) && http(s)).find(Boolean);
         const src = lazy || [n.currentSrc, at(n, 'src'), (at(n, 'srcset') || at(n, 'data-srcset')).trim().split(/\s+/)[0].replace(/,+$/, '')].map(s => s && http(s)).find(Boolean);
@@ -135,7 +141,10 @@
         const w = parseInt(at(n, 'width'), 10) || real && n.naturalWidth, h = parseInt(at(n, 'height'), 10) || real && n.naturalHeight;
         if (!src || (w && w < 40) || (h && h < 40)) return;
         const tagHtml = '<img src="' + esc(src) + '" alt="' + esc(cut(clean(at(n, 'alt')), 120)) + '">';
-        if (link) cur += SP + tagHtml + SP; else { flush(); out.push(tagHtml); }
+        const shownW = feed && link ? EP.getBoundingClientRect.call(n).width : 0;
+        if (shownW && shownW < 80) return;
+        // Pictures are not loaded here, so their size is often unknown: in a feed every one that is left is a picture.
+        if (link && !feed) cur += SP + tagHtml + SP; else { flush(); out.push(tagHtml); }
         return;
       }
       const head = /^H[1-6]$/.test(t);
@@ -175,7 +184,19 @@
   all$('p').forEach(p => { const e = parentOf(p); byP.set(e, (byP.get(e) || 0) + len(p)); });
   byP.forEach((v, e) => { if (e && e !== body && v > 1000) arts.push(e); });
   const art = arts.filter(usable).reduce((a, e) => !a || len(e) > len(a) ? e : a, null);
-  if (art) { const r = render(art, true); if (r.chars > 500 && r.chars > best.chars * 0.5) { best = r; article = true; } }
+  // In a feed every post is an <article> under a heading that links to the post's own page. The longest post must not
+  // stand for the whole list, so no single article is picked there.
+  const here = url.split('#')[0];
+  const linked = e => [...EP.querySelectorAll.call(e, 'h1 a[href],h2 a[href],h3 a[href]')]
+    .some(a => { const h = http(at(a, 'href')).split('#')[0]; return h && h !== here; });
+  const post = art && up(art, 'article');
+  feed = !!post && linked(post) && all$('article').filter(e =>
+    !NP.contains.call(post, e) && !NP.contains.call(e, post) && usable(e) && linked(e)).length >= 2;
+  if (feed) {  // render again: the first passes did not know that this is a list
+    const wasMain = best !== all;
+    best = render(wasMain ? main : body, true);
+  }
+  if (art && !feed) { const r = render(art, true); if (r.chars > 500 && r.chars > best.chars * 0.5) { best = r; article = true; } }
   if (best.chars < 80 && !forms.length) { const r = render(body, false); if (r.chars > best.chars) best = r; }
   const h1 = article && !/<h1>/.test(best.html) && all$('h1').find(h => shown(h) && clean(innerOf(h)) && ![...boxes].some(b => b.contains(h)));
   const head = h1 ? '<h1>' + esc(clean(innerOf(h1))) + '</h1>\n' : '';

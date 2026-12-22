@@ -33,7 +33,7 @@ from playwright.async_api import async_playwright
 log = logging.getLogger("einkproxy")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-VERSION = "0.3.2"
+VERSION = "0.3.4"
 # Wikimedia and similar sites block browser-like User-Agents from non-browser clients; say who we are.
 IMG_UA = os.environ.get("IMG_USER_AGENT", "einkproxy/0.1 (e-ink reader image proxy; +https://github.com/crosspoint-reader/crosspoint-reader) httpx")
 PORT = int(os.environ.get("PORT", "8099"))

@@ -1,5 +1,5 @@
 name: "E-Ink Browser Proxy"
-version: "0.3.2"
+version: "0.3.4"
 slug: ha_eink_proxy
 description: "Headless Chromium proxy (lite pages, streamed frames, HA dashboard) for a 684x1216 e-ink reader"
 url: "https://example.invalid/ha-eink-proxy"

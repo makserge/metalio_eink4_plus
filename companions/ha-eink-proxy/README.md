@@ -1,6 +1,6 @@
 # E-Ink Browser Proxy (Home Assistant add-on)
 
-Headless Chromium proxy for a 684x1216, 16-gray e-ink reader (version 0.3.2). Modes: `lite` (cleaned
+Headless Chromium proxy for a 684x1216, 16-gray e-ink reader (version 0.3.3). Modes: `lite` (cleaned
 page, images as 16-level PNG), `stream` (frames + touch input), plus the Home Assistant dashboard.
 Announces itself via mDNS as `_einkproxy._tcp` (TXT `type=ha`, `ha_ready`, `v=1`).
 
@@ -39,6 +39,10 @@ may lead back to Home Assistant with an ordinary link (a GET of the whole page, 
 except the login page as Home Assistant itself asks for it), but it cannot call it in the background, send forms to it, show it in a
 frame or redirect into `/api` or `/auth`. Each refusal is written to the add-on log. With an `https` `ha_url` redirects cannot be
 checked (the connection is encrypted end to end); the default `http` address is checked.
+
+## Changes in 0.3.3
+
+- A feed (several posts, each with a linked heading) is shown as a list; the longest post no longer stands for the whole page.
 
 ## Changes in 0.3.2 (security)
 - Requests are accepted only under an IP address, `localhost`, `homeassistant`, a `*.local` name, the machine's host name or the
