@@ -89,11 +89,12 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   const uint32_t timeoutMs = getTimeout();
   if (abortRequested()) return 0;
   // inkbrowser fork: a lost first SYN costs the 3 s TCP retransmit timer (seen 3-9 s per connect).
-  // Give up after 2.5 s and send a fresh SYN instead, up to 3 times.
-  _transport.setConnectionTimeout(timeoutMs < 2500 ? timeoutMs : 2500);
+  // Give up after 1.2 s (first try), then 2.5 s, 2.5 s, and send a fresh SYN each time.
+  const uint32_t retryTimeoutMs = timeoutMs < 2500 ? timeoutMs : 2500;
   _tcpConnected = false;
   bool tcpOk = false;
   for (int attempt = 0; attempt < 3 && !tcpOk && !abortRequested(); attempt++) {
+    _transport.setConnectionTimeout(attempt == 0 && retryTimeoutMs > 1200 ? 1200 : retryTimeoutMs);
     if (attempt) {
       _transport.stop();
       if (Serial) Serial.printf("[SecureClient] TCP connect retry %d (%s) after %lu ms\n", attempt, label,
