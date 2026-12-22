@@ -87,6 +87,10 @@ file in the same family folder takes priority over TTF/OTF/TTC files, so keep
 the two formats in separate folders. If both font roots contain the same family
 name, the copy in `/.fonts/` takes priority.
 
+**Manage Fonts** shows a direct font family as installed when its name matches a
+downloadable family. It does not offer to update it with `.cpfont` files, or to
+delete a loose font file.
+
 Direct fonts offer every whole point size from 8 pt up to a device-dependent
 maximum. The maximum is 22 pt at the standard UI scale and increases on boards
 with a larger UI scale.
