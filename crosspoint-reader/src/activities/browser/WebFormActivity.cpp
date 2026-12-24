@@ -208,7 +208,7 @@ void WebFormActivity::submit(const int fi) {
   const std::string origin = freeink::fetchOrigin(request.url);
   const std::string host = origin.substr(origin.find("://") + 3, origin.rfind(':') - origin.find("://") - 3);
   auto confirm = makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, tr(STR_WEB_PASSWORD_CONFIRM),
-                                                         std::string(tr(STR_WEB_PASSWORD_UNCHECKED)) + host);
+                                                         host + tr(STR_WEB_PASSWORD_UNCHECKED));
   if (!confirm) {
     LOG_ERR("WEBF", "OOM: confirmation");
     request.wipe();

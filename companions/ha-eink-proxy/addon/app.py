@@ -34,7 +34,7 @@ from playwright.async_api import async_playwright
 log = logging.getLogger("einkproxy")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 # Wikimedia and similar sites block browser-like User-Agents from non-browser clients; say who we are.
 IMG_UA = os.environ.get("IMG_USER_AGENT", "einkproxy/0.1 (e-ink reader image proxy; +https://github.com/crosspoint-reader/crosspoint-reader) httpx")
 PORT = int(os.environ.get("PORT", "8099"))
@@ -583,6 +583,7 @@ class Browser:
                 await self.proxy.start()
                 await self.ha_proxy.start()
                 self.browser = await self.pw.chromium.launch(
+                    executable_path=os.environ.get("BROWSER_PATH") or None,   # the add-on drops root there
                     proxy=self.proxy.settings(),   # the strict proxy is the default for every context
                     env={k: v for k, v in os.environ.items() if "TOKEN" not in k},   # web pages need no secrets
                     args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--mute-audio",
