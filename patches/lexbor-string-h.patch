@@ -1,0 +1,13 @@
+diff --git a/source/lexbor/core/base.h b/source/lexbor/core/base.h
+index 4b30ab0..bea74ed 100644
+--- a/source/lexbor/core/base.h
++++ b/source/lexbor/core/base.h
+@@ -18,7 +18,7 @@ extern "C" {
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <stdarg.h>
+-#include <memory.h>
++#include <string.h>  /* inkbrowser: <memory.h> clashes with CrossPoint lib/Memory/Memory.h on case-insensitive file systems */
+ #include <limits.h>
+ #include <string.h>
+ 
