@@ -1,6 +1,7 @@
 #include "RssFever.h"
 
 #include <Arduino.h>
+#include <FetchOrigin.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <MD5Builder.h>
@@ -19,7 +20,9 @@
 #include "CoverCache.h"
 #include "HttpDownloader.h"
 #include "RssParser.h"
+#include "RssRules.h"
 #include "RssStore.h"
+#include "TlsTrust.h"
 
 namespace rss {
 namespace fever {
@@ -113,7 +116,7 @@ bool tlsHeapOk() {
          heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) >= HttpDownloader::MIN_TLS_MAX_ALLOC;
 }
 
-enum class Req : uint8_t { Ok, BadAddress, Net, Http, Auth, NotFound, TooBig, Aborted, Timeout, Memory, Json };
+enum class Req : uint8_t { Ok, BadAddress, Net, Http, Auth, NotFound, TooBig, Aborted, Timeout, Memory, Json, Clock, Tls, Redirect };
 
 struct Ctx {
   freeink::SecureHttpClient& http;
@@ -122,7 +125,17 @@ struct Ctx {
   std::function<bool()> abortFn;
   bool timedOut = false;
   int lastStatus = 0;
+  bool clockOk = false;  // synced for the certificate check
 };
+
+// A redirect the key may follow: the same origin, or the http -> https upgrade of the same host.
+bool sameServer(const std::string& from, const std::string& to) {
+  const std::string a = freeink::fetchOrigin(from);
+  const std::string b = freeink::fetchOrigin(to);
+  if (a == b) return true;
+  return a.rfind("http://", 0) == 0 && a.size() > 10 && a.compare(a.size() - 3, 3, ":80") == 0 &&
+         b == "https://" + a.substr(7, a.size() - 10) + ":443";
+}
 
 std::string md5Hex(const std::string& s) {
   MD5Builder md5;
@@ -147,36 +160,59 @@ uint64_t u64Of(JsonVariantConst v) {
 
 // POST <apiUrl><query> with body api_key=...<extra>; the answer goes into `out` (limit cap).
 Req call(Ctx& c, const char* query, const std::string& extra, PsBuffer& out, const size_t cap) {
-  out.clear();
-  out.setLimit(cap);
-  const std::string url = c.apiUrl + query;
-  if (url.rfind("https://", 0) == 0 && !tlsHeapOk()) {
-    c.http.end();  // a kept-alive session of another host may hold the memory
-    if (!tlsHeapOk()) return Req::Memory;
-  }
-  if (!c.http.begin(url)) return Req::BadAddress;
-  c.http.addHeader("Accept", "application/json");
-  c.http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  std::string url = c.apiUrl + query;
   const std::string body = c.keyBody + extra;
-  bool tooBig = false;
-  const int status = c.http.sendRequest(
-      "POST", reinterpret_cast<const uint8_t*>(body.data()), body.size(),
-      [&](const uint8_t* d, const size_t n) {
-        if (!out.append(reinterpret_cast<const char*>(d), n)) {
-          tooBig = true;
-          return false;
-        }
-        return true;
-      },
-      c.abortFn);
-  c.lastStatus = status < 0 ? 0 : status;
-  if (tooBig) return Req::TooBig;
-  if (status < 0) return c.timedOut ? Req::Timeout : (c.abortFn && c.abortFn() ? Req::Aborted : Req::Net);
-  if (status == 401 || status == 403) return Req::Auth;
-  if (status == 404) return Req::NotFound;
-  if (status < 200 || status >= 300) return Req::Http;
-  if (!c.http.responseComplete()) return c.timedOut ? Req::Timeout : (c.abortFn && c.abortFn() ? Req::Aborted : Req::Net);
-  return Req::Ok;
+  // The client does not follow redirects here: it would replay the key to whatever host is named.
+  for (int hop = 0;; ++hop) {
+    out.clear();
+    out.setLimit(cap);
+    if (url.rfind("https://", 0) == 0 && !tlsHeapOk()) {
+      c.http.end();  // a kept-alive session of another host may hold the memory
+      if (!tlsHeapOk()) return Req::Memory;
+    }
+    const bool verify = tls_trust::needsVerification(url);
+    if (verify && !c.clockOk) {
+      c.clockOk = tls_trust::syncClock();
+      if (!c.clockOk) return Req::Clock;
+    }
+    if (!c.http.begin(url)) return Req::BadAddress;
+    tls_trust::apply(c.http, verify);
+    c.http.addHeader("Accept", "application/json");
+    c.http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+    bool tooBig = false;
+    const int status = c.http.sendRequest(
+        "POST", reinterpret_cast<const uint8_t*>(body.data()), body.size(),
+        [&](const uint8_t* d, const size_t n) {
+          if (!out.append(reinterpret_cast<const char*>(d), n)) {
+            tooBig = true;
+            return false;
+          }
+          return true;
+        },
+        c.abortFn);
+    c.lastStatus = status < 0 ? 0 : status;
+    if (tooBig) return Req::TooBig;
+    if (status < 0) {
+      if (c.timedOut) return Req::Timeout;
+      if (c.abortFn && c.abortFn()) return Req::Aborted;
+      return verify && c.http.tcpConnected() ? Req::Tls : Req::Net;
+    }
+    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+      std::string next;
+      const std::string location = c.http.getHeader("location");
+      if (hop >= 5 || location.empty() || !freeink::SecureHttpClient::resolveUrl(url, location, next) ||
+          !sameServer(url, next))
+        return Req::Redirect;
+      url = next;
+      continue;
+    }
+    if (status == 401 || status == 403) return Req::Auth;
+    if (status == 404) return Req::NotFound;
+    if (status < 200 || status >= 300) return Req::Http;
+    if (!c.http.responseComplete())
+      return c.timedOut ? Req::Timeout : (c.abortFn && c.abortFn() ? Req::Aborted : Req::Net);
+    return Req::Ok;
+  }
 }
 
 const char* reqError(const Req r, const int status, char* buf, const size_t n) {
@@ -193,6 +229,9 @@ const char* reqError(const Req r, const int status, char* buf, const size_t n) {
     case Req::Timeout: return "time limit (partly synced)";
     case Req::Memory: return "not enough memory";
     case Req::Json: return "answer is not Fever JSON";
+    case Req::Clock: return "clock not set: cannot check the certificate";
+    case Req::Tls: return "secure connection failed (certificate?)";
+    case Req::Redirect: return "server redirects elsewhere (address)";
     default: return "failed";
   }
 }
@@ -331,6 +370,19 @@ RssSync::FeedResult sync(freeink::SecureHttpClient& http, const RssSync::Options
   }
   Storage.mkdir(RssPaths::feedDir(r.hash).c_str());
 
+  // The client is shared with the feeds, which are not checked: drop its connection before the key is sent,
+  // and hand it back unverified and following redirects.
+  struct ClientRestore {
+    freeink::SecureHttpClient& http;
+    void now() const {
+      http.setInsecure();
+      http.setFollowRedirects(5);
+    }
+    ~ClientRestore() { now(); }
+  } const restore{http};
+  http.end();
+  http.setFollowRedirects(0);
+
   PsBuffer ans(MAX_SMALL_ANSWER);
 
   // 1. login
@@ -347,15 +399,16 @@ RssSync::FeedResult sync(freeink::SecureHttpClient& http, const RssSync::Options
   size_t marks = 0;
   for (size_t i = 0; i < index.size() && marks < MAX_MARKS_PER_SYNC; i++) {
     RssArticle& a = index.at(i);
-    if (!a.read || a.extSent || a.extId == 0) continue;
+    if (a.extId == 0 || !readMarkPending(a.read, a.extSent)) continue;
     if (c.abortFn()) break;
-    q = call(c, "", "&mark=item&as=read&id=" + u64s(a.extId), ans, 16 * 1024);
+    const char* as = a.read ? "&mark=item&as=read&id=" : "&mark=item&as=unread&id=";
+    q = call(c, "", as + u64s(a.extId), ans, 16 * 1024);
     if (q == Req::Auth || q == Req::NotFound || q == Req::Aborted || q == Req::Timeout || q == Req::Memory) {
       fail(q);
       break;
     }
     if (q != Req::Ok) break;  // network trouble: the rest stays queued (extSent stays false)
-    a.extSent = true;
+    a.extSent = a.read;
     indexDirty = true;
     marks++;
   }
@@ -372,7 +425,7 @@ RssSync::FeedResult sync(freeink::SecureHttpClient& http, const RssSync::Options
     if (parseUnreadIds(ans, unreadIds)) {
       for (size_t i = 0; i < index.size(); i++) {
         RssArticle& a = index.at(i);
-        if (a.extId == 0 || a.read) continue;
+        if (a.extId == 0 || a.read || a.extSent) continue;  // extSent here: "unread" not delivered yet
         if (!std::binary_search(unreadIds.begin(), unreadIds.end(), a.extId)) {
           a.read = true;
           a.extSent = true;
@@ -542,6 +595,15 @@ RssSync::FeedResult sync(freeink::SecureHttpClient& http, const RssSync::Options
     }
     // Advance only after the whole page was handled; the server returns items in ascending id order after since_id.
     if (pageMax > cursor) cursor = pageMax;
+    // The cursor goes to disk only after the articles below it are listed in the saved index.
+    if (indexDirty) {
+      index.trim();
+      if (!index.save()) {
+        r.error = "SD card write failed";
+        break;
+      }
+      indexDirty = false;
+    }
     if (cursor != cfg.sinceId()) {
       cfg.setSinceId(cursor);
       cfg.saveToFile();
@@ -552,6 +614,7 @@ RssSync::FeedResult sync(freeink::SecureHttpClient& http, const RssSync::Options
   (void)pageError;
 
   // 6. pictures (what is left of the time)
+  restore.now();  // no key in these requests, and they may come from any host
   for (const uint32_t h : imageWanted) {
     if (c.abortFn()) break;
     const int i = index.indexOfHash(h);

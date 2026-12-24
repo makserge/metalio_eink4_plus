@@ -7,7 +7,7 @@
 #include <cstring>
 
 namespace {
-constexpr size_t MAX_FILE_BYTES = 96 * 1024;  // 150 entries of the maximum length stay below this
+constexpr size_t MAX_FILE_BYTES = 128 * 1024;  // 100 entries of the maximum length stay below this
 
 // Appends s to out: control characters (tab, newline, ...) become spaces so a line stays one line,
 // the text is cut at maxBytes on a UTF-8 character boundary.
@@ -32,7 +32,7 @@ std::string cleanUrl(const std::string& s) {
   for (char c : s) {  // an address never contains blanks or control characters; drop them
     if (static_cast<unsigned char>(c) > 0x20) out.push_back(c);
   }
-  if (out.size() > WebBookmarks::MAX_URL_BYTES) out.resize(WebBookmarks::MAX_URL_BYTES);
+  if (out.size() > WebBookmarks::MAX_URL_BYTES) out.clear();
   return out;
 }
 
@@ -41,7 +41,11 @@ std::string cleanUrl(const std::string& s) {
 bool rewrite(const char* path, size_t maxEntries, const std::string& addTitle, const std::string& addUrl,
              const std::string& dropUrl) {
   WebEntryList old;
-  old.load(path);  // a missing file is an empty list
+  // A missing file is an empty list; a file that cannot be read is left as it is.
+  if (Storage.exists(path) && !old.load(path)) {
+    LOG_ERR("WBM", "not changed, cannot read: %s", path);
+    return false;
+  }
 
   const std::string tmpPath = std::string(path) + ".tmp";
   Storage.mkdir("/.crosspoint");
@@ -110,8 +114,9 @@ bool WebEntryList::load(const char* path) {
   HalFile file;
   if (!Storage.openFileForRead("WBM", path, file)) return false;
   const size_t size = file.size();
-  if (size == 0 || size > MAX_FILE_BYTES) {
-    if (size > MAX_FILE_BYTES) LOG_ERR("WBM", "file too large (%u): %s", static_cast<unsigned>(size), path);
+  if (size == 0) return true;
+  if (size > MAX_FILE_BYTES) {
+    LOG_ERR("WBM", "file too large (%u): %s", static_cast<unsigned>(size), path);
     return false;
   }
   char* buf = static_cast<char*>(heap_caps_malloc(size + 1, MALLOC_CAP_SPIRAM));
@@ -126,6 +131,11 @@ bool WebEntryList::load(const char* path) {
     const int n = file.read(buf + got, size - got);
     if (n <= 0) break;
     got += static_cast<size_t>(n);
+  }
+  if (got != size) {
+    LOG_ERR("WBM", "short read: %s", path);
+    clear();
+    return false;
   }
   buf[got] = '\0';
 

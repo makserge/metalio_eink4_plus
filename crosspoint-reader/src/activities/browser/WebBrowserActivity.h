@@ -26,7 +26,7 @@ class WebBrowserActivity final : public CatalogActivity {
   // Typed text -> address: "example.com" -> "https://example.com", http(s):// and sd: stay as they are, everything
   // that does not look like an address becomes a Google search.
   static std::string normalizeAddress(const std::string& address);
-  // The "web" entry always starts here; the server url of that entry is ignored.
+  // Local start page: opened when the first page of the browser cannot be loaded.
   static constexpr const char* kDefaultStartPage = "sd:/start.html";
 
   void onEnter() override;
@@ -118,6 +118,10 @@ class WebBrowserActivity final : public CatalogActivity {
   void openForm(size_t index);  // a submit opens the answer as a new page
   void openBookmarkList(bool history);
   void openSavedPages();
+  void confirmClearData();  // cookies, history and cached pages
+  void releasePage();       // drops the page data of a deep level; loop() loads it again on the way back
+  bool restorePending = false;
+  bool released = false;
 
   // Menu.
   enum class MenuAction : uint8_t {
@@ -130,6 +134,7 @@ class WebBrowserActivity final : public CatalogActivity {
     FullPage,
     Form,
     Helper,
+    ClearData,
     StartPage
   };
   struct MenuRow {

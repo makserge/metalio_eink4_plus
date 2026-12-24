@@ -173,7 +173,7 @@ void handleBookmarks(WebServer& server) {
 void handleReadLaterList(WebServer& server) {
   WebReadLater::Queue queue;
   if (!queue.load()) {
-    sendError(server, 503, "out of memory");
+    sendError(server, 503, "cannot read the saved pages list");
     return;
   }
   Stream s(server);
@@ -233,7 +233,7 @@ void handleReadLaterAdd(WebServer& server) {
 
   WebReadLater::Queue queue;
   if (!queue.load()) {
-    sendError(server, 503, "out of memory");
+    sendError(server, 503, "cannot read the saved pages list");
     return;
   }
   switch (queue.add(title, url)) {

@@ -1,6 +1,8 @@
 #include "WebFormActivity.h"
 
+#include <FetchOrigin.h>
 #include <GfxRenderer.h>
+#include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
 
@@ -8,6 +10,7 @@
 
 #include "MappedInputManager.h"
 #include "activities/RenderLock.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 
@@ -194,6 +197,36 @@ void WebFormActivity::submit(const int fi) {
     requestUpdate();
     return;
   }
+  bool hasPassword = false;
+  for (const auto& f : form.fields)
+    if (f.type == WebFieldType::Password && !f.value.empty()) hasPassword = true;
+  if (!hasPassword) {
+    deliver(std::move(request));
+    return;
+  }
+  // The action may be on another host than the page: name the one that gets the password.
+  const std::string origin = freeink::fetchOrigin(request.url);
+  const std::string host = origin.substr(origin.find("://") + 3, origin.rfind(':') - origin.find("://") - 3);
+  auto confirm = makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, tr(STR_WEB_PASSWORD_CONFIRM),
+                                                         std::string(tr(STR_WEB_PASSWORD_UNCHECKED)) + host);
+  if (!confirm) {
+    LOG_ERR("WEBF", "OOM: confirmation");
+    request.wipe();
+    return;
+  }
+  pending = std::move(request);
+  startActivityForResult(std::move(confirm), [this](const ActivityResult& result) {
+    if (result.isCancelled) {
+      pending.wipe();
+      rebuildRows();
+      requestUpdate();
+      return;
+    }
+    deliver(std::move(pending));
+  });
+}
+
+void WebFormActivity::deliver(WebFormRequest request) {
   LOG_INF("WEBF", "form submitted: %s, %u body bytes", request.post ? "POST" : "GET",
           static_cast<unsigned>(request.body.size()));  // never the address or the body (may hold a password)
   if (out) {
@@ -271,20 +304,12 @@ void WebFormActivity::onBackButton() {
 }
 
 void WebFormActivity::buildScreen(UiScreen& screen) {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
-  screen.setContentMarginFromScreen(
-      fui::Insets{static_cast<int16_t>(safe.y + metrics.topPadding + metrics.headerHeight),
-                  static_cast<int16_t>(renderer.getScreenWidth() - (safe.x + safe.width)),
-                  static_cast<int16_t>(renderer.getScreenHeight() - (safe.y + safe.height) + metrics.buttonHintsHeight),
-                  static_cast<int16_t>(safe.x)});
-  screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+  screen.setContentMarginFromScreen(safeAreaContentMargin(renderer));
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = rowItems_.data();
   props.count = static_cast<uint16_t>(rowItems_.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;  // tap activates; buttons stay in loop()
   props.valueInset = 8;
   syncListViewport(screen, props);
   screen.list(props);

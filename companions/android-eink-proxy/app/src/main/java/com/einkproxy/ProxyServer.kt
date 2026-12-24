@@ -174,10 +174,12 @@ class ProxyServer(private val ctx: Context, port: Int) : NanoHTTPD(port) {
         val mode = if (s.parms["mode"] == "settle") "settle" else "fast"
         val bits = if (s.parms["bits"] == "4") 4 else 8
         val f = sess.frame(since, mode, bits)
+        val data = f?.png
             ?: return newFixedLengthResponse(St(304, "Not Modified"), "text/plain", "").also {
                 it.addHeader("X-Frame", since.toString())
+                if (f?.settle == true) it.addHeader("X-Settle", "1")
             }
-        val r = png(f.png)
+        val r = png(data)
         r.addHeader("X-Frame", f.frame.toString())
         r.addHeader("X-Dirty", f.dirty.joinToString(","))
         r.addHeader("X-Mode", mode)

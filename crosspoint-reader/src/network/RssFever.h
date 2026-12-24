@@ -9,15 +9,17 @@
 //   * Fever user name + password: api_key = md5("<user>:<password>"), exactly as the Fever spec says (the
 //     "user" is the e-mail / user name of the Fever account; with Miniflux the Fever user name and its own
 //     Fever password, with FreshRSS the user name and the API password). Both are typed on the device.
-//   * HTTPS is strongly recommended: the api_key is a replayable credential and the wolfSSL client of this
-//     firmware does not verify certificates (setInsecure, same as the rest of the News reader), so on plain
-//     http or an untrusted network anyone can read it. Use a trusted LAN or a VPN at least.
+//   * HTTPS is strongly recommended: the api_key is a replayable credential, readable on plain http.
+//     For a public host name the certificate is checked (TlsTrust.h; needs a synced clock), so a self-signed
+//     or private-CA certificate is refused there. Private IPs, ".local" and single-label names are not checked.
+//     Redirects are followed only on the same origin (or http -> https of the same host).
 //   * Calls used (all HTTP POST, form body "api_key=<md5>[&...]", JSON answers, keep-alive):
 //       ?api                          "auth":1 = login ok
 //       ?api&feeds                    feed titles (id, title)
 //       ?api&unread_item_ids          read state of the server -> local articles marked read
 //       ?api&items[&since_id=<n>]     50 items per call: id, feed_id, title, url, html, created_on_time, is_read
-//       ?api  + mark=item&as=read&id=<id>   read state of local articles -> server
+//       ?api  + mark=item&as=read|unread&id=<id>   read state of local articles -> server
+//                                     ("unread" is a FreshRSS / Miniflux extension of the Fever spec)
 //     Item ids may be 64 bit (FreshRSS); numbers or strings are both accepted.
 //
 // HOW IT FITS THE READER
@@ -27,9 +29,9 @@
 //   article screen needs no change. The Fever feed title of an article is shown in its header line and
 //   in front of its snippet. RssIndex keeps the newest 100 articles; the server cursor (since_id) lives
 //   in the settings file, only UNREAD items are fetched into the index (read ones are skipped).
-//   Reading state: RssArticle::extSent marks "the server knows the read state". At the start of the next
-//   sync every article that is read locally and not extSent is POSTed as mark=item&as=read (max 200 per
-//   sync), then unread_item_ids is fetched and local unread articles the server already has as read are
+//   Reading state: RssArticle::extSent marks "the server was told the article is read". At the start of the
+//   next sync every article whose read flag differs from it is POSTed as mark=item&as=read or as=unread
+//   (max 200 per sync), then unread_item_ids is fetched and local unread articles the server already has as read are
 //   marked read locally. No queue file is needed: the index is the queue.
 //
 // MEMORY: one items answer (50 items with html) is read into a PSRAM PsBuffer (limit 2 MB; larger = error

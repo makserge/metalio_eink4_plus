@@ -320,7 +320,7 @@ void WebTextViewActivity::loop() {
       int ty = 0;
       if (mappedInput.wasScreenTapped(tx, ty) && ty >= area.y && openLinkAt(tx, ty, 24)) return;
     }
-    const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, false, /*reserveReaderMenuTap=*/false);
+    const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput);
     if (touch.prev || touch.next) {
       if (turnPage(touch.next)) haptic_feedback::touchAction();
       return;

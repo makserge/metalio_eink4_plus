@@ -9,6 +9,7 @@
 #include <string>
 
 #include "SdWriteBehind.h"
+#include "TlsTrust.h"
 #include "WifiPowerSaveGuard.h"
 
 extern "C" void wolfSSL_Arduino_Serial_Print(const char* const msg) { LOG_DBG("WOLFSSL", "%s", msg); }
@@ -57,17 +58,28 @@ HttpDownloader::DownloadError runGetSecure(const std::string& url, const std::st
                                            const std::vector<HttpDownloader::Header>& headers,
                                            const freeink::FetchSink& sink, const bool* cancelFlag = nullptr,
                                            size_t* bytesOut = nullptr, const bool downgradeRedirectsToHttp = false,
-                                           freeink::SecureHttpClient** clientOut = nullptr) {
+                                           freeink::SecureHttpClient** clientOut = nullptr,
+                                           const bool verifyTls = false) {
   WifiPowerSaveGuard psGuard;
   freeink::FetchOptions options;
   options.redirectToHttp = downgradeRedirectsToHttp;
   bool answeredBySameOrigin = true;
+  bool insecureHop = false;  // a verified fetch was redirected to plain http: take nothing from it
+  freeink::FetchSink guarded = sink;
+  guarded.write = [&sink, &insecureHop](const uint8_t* data, size_t len) {
+    return !insecureHop && sink.write(data, len);
+  };
   const freeink::FetchResult result = freeink::fetchResumable(
       url, options,
       [&](freeink::SecureHttpClient& http, const bool sameOrigin) {
         if (clientOut) *clientOut = &http;
         answeredBySameOrigin = sameOrigin;
         applyCommonClientSetup(http);
+        if (verifyTls) {
+          tls_trust::apply(http, true);  // every hop, redirects included
+          // Not connected yet, so tcpConnected() is true only for a plain-http URL.
+          if (http.tcpConnected()) insecureHop = true;
+        }
         // Credentials and caller headers stay with the starting origin; a
         // redirect elsewhere (or to plain http) gets neither.
         if (sameOrigin) {
@@ -77,12 +89,16 @@ HttpDownloader::DownloadError runGetSecure(const std::string& url, const std::st
         LOG_DBG("HTTP", "wolfSSL GET: %s (heap %u, max block %u)", url.c_str(), (unsigned)ESP.getFreeHeap(),
                 (unsigned)ESP.getMaxAllocHeap());
       },
-      sink, [cancelFlag] { return cancelFlag && *cancelFlag; });
+      guarded, [cancelFlag, &insecureHop] { return insecureHop || (cancelFlag && *cancelFlag); });
   if (bytesOut) *bytesOut = result.bytes;
   // FetchResult::status is -1 when no response arrived (bad URL, DNS, connect, TLS).
   g_lastStatus = result.status < 0 ? 0 : result.status;
   g_lastRedirected = !answeredBySameOrigin;
 
+  if (insecureHop) {
+    LOG_ERR("HTTP", "verified download redirected to plain http: %s", url.c_str());
+    return HttpDownloader::HTTP_ERROR;
+  }
   if (result.aborted) return HttpDownloader::ABORTED;
   if (result.stopped) return HttpDownloader::FILE_ERROR;
   if (result.status == 401 || result.status == 403) {
@@ -114,6 +130,13 @@ bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData
   freeink::FetchSink sink;
   sink.write = onData;
   return runGetSecure(url, username, password, headers, sink) == OK;
+}
+
+bool HttpDownloader::fetchUrlVerified(const std::string& url, const DataCallback& onData) {
+  LOG_DBG("HTTP", "Fetching (verified): %s", url.c_str());
+  freeink::FetchSink sink;
+  sink.write = onData;
+  return runGetSecure(url, "", "", {}, sink, nullptr, nullptr, false, nullptr, true) == OK;
 }
 
 bool HttpDownloader::fetchUrl(const std::string& url, const DataCallback& onData, const FetchOptions& options) {

@@ -86,8 +86,19 @@ object ImageProxy {
         bmp.recycle()
         val levels = Png.floyd16(Png.gray(px), bw, bh)
         val png = Png.encode(levels, bw, bh, bits)
-        try { f.writeBytes(png); trim(dir) } catch (_: IOException) { }
+        try { store(f, png); trim(dir) } catch (_: IOException) { }
         return png
+    }
+
+    /** Only a complete file gets the cache name: fetch() serves whatever it finds there. */
+    private fun store(f: File, data: ByteArray) {
+        val tmp = File.createTempFile("new", ".tmp", f.parentFile)
+        try {
+            tmp.writeBytes(data)
+            if (!tmp.renameTo(f)) throw IOException("cannot store image")
+        } finally {
+            tmp.delete()  // no-op after a successful rename
+        }
     }
 
     private fun download(start: String, deadline: Long): ByteArray {

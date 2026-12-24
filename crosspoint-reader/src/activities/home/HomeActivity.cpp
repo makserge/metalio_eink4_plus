@@ -187,10 +187,8 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
     }
 
     showLoadingOnce();
-    if (isTextBook) {
-      epub->setupCacheDir();
-      if (Txt::convertCoverImageToBmp(companionCover, thumbPath, UITheme::coverThumbPixels(height))) return;
-    } else if (epub->generateThumbBmpFromSource(UITheme::coverThumbPixels(height)) || hadThumb) {
+    // The same call covers text books: it converts the companion image and marks the thumbnail as gray-less.
+    if (epub->generateThumbBmpFromSource(UITheme::coverThumbPixels(height)) || hadThumb) {
       return;
     }
   } else if (FsHelpers::hasXtcExtension(book.path)) {

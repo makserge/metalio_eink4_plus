@@ -96,16 +96,22 @@ class BufWriter {
 };
 
 // Collects normalized text: whitespace runs become one space, leading/trailing space is dropped, control
-// bytes are dropped. Inline style markers (bytes 1..4) are added with marker().
+// bytes are dropped. Inline style markers (bytes 1..4) are added with marker(). Text past `cap` bytes is dropped,
+// so a crafted book cannot grow the string until an allocation fails.
 struct TextAcc {
+  explicit TextAcc(size_t maxBytes) : cap(maxBytes) {}
+
+  const size_t cap;
   std::string s;
   bool pendingSpace = false;
   bool visible = false;
+  bool full = false;
 
   void clear() {
     s.clear();
     pendingSpace = false;
     visible = false;
+    full = false;
   }
   void put(unsigned char c) {
     if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
@@ -113,6 +119,11 @@ struct TextAcc {
       return;
     }
     if (c < 0x20) return;
+    // Stop only before a lead byte, so a UTF-8 sequence is never cut in half.
+    if (full || (s.size() >= cap && (c & 0xC0) != 0x80)) {
+      full = true;
+      return;
+    }
     if (pendingSpace) {
       s.push_back(' ');
       pendingSpace = false;
@@ -122,6 +133,7 @@ struct TextAcc {
   }
   // The space before an opening marker stays outside the styled run.
   void marker(char m, bool opening) {
+    if (s.size() >= cap) return;
     if (opening && pendingSpace && visible) {
       s.push_back(' ');
       pendingSpace = false;
@@ -332,7 +344,7 @@ class Parser {
 
   // description capture
   Cap cap_ = Cap::None;
-  TextAcc capAcc_;
+  TextAcc capAcc_{kMaxAnnotationBytes};
   std::string authorParts_[4];
   bool seriesDone_ = false;
 
@@ -342,7 +354,7 @@ class Parser {
   Block curBlock_ = Block::Paragraph;
   uint8_t curIndent_ = 0;
   bool curCont_ = false;
-  TextAcc acc_;
+  TextAcc acc_{kMaxRecordText};
   bool bodyNotes_ = false;
   uint32_t bodyStart_ = 0;
   std::string bodyTitle_;
@@ -666,8 +678,9 @@ void Parser::startElement(const char* name, const char** atts) {
       break;
     case E_Sequence:
       if (titleInfo_ > 0 && !seriesDone_) {
-        if (const char* n = attr(atts, "name")) res_.meta.series = n;
-        if (const char* num = attr(atts, "number")) res_.meta.seriesIndex = num;
+        if (const char* n = attr(atts, "name")) res_.meta.series.assign(n, strnlen(n, kMaxAuthorBytes));
+        if (const char* num = attr(atts, "number")) res_.meta.seriesIndex.assign(num, strnlen(num, kMaxTitleBytes));
+        truncateUtf8(res_.meta.series, kMaxTitleBytes);
         seriesDone_ = true;
       }
       break;
@@ -785,7 +798,7 @@ void Parser::startElement(const char* name, const char** atts) {
       if (bodyDepth_ > 0) beginBlock(Block::Paragraph, contextIndent());
       break;
     case E_Td:
-      if (bodyDepth_ > 0 && blockOpen_ && acc_.visible) {
+      if (bodyDepth_ > 0 && blockOpen_ && acc_.visible && acc_.s.size() < acc_.cap) {
         acc_.pendingSpace = false;
         acc_.s += " | ";
       }
@@ -819,9 +832,10 @@ void Parser::endElement() {
           who += authorParts_[k];
         }
         if (who.empty()) who = authorParts_[3];  // nickname
-        if (!who.empty()) {
+        if (!who.empty() && res_.meta.author.size() < kMaxAuthorBytes) {
           if (!res_.meta.author.empty()) res_.meta.author += "; ";
           res_.meta.author += who;
+          truncateUtf8(res_.meta.author, kMaxAuthorBytes);
         }
       }
       break;

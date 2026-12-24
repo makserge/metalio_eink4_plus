@@ -405,20 +405,12 @@ void ProxyPairActivity::onBackButton() {
 }
 
 void ProxyPairActivity::buildScreen(UiScreen& screen) {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
-  screen.setContentMarginFromScreen(
-      fui::Insets{static_cast<int16_t>(safe.y + metrics.topPadding + metrics.headerHeight),
-                  static_cast<int16_t>(renderer.getScreenWidth() - (safe.x + safe.width)),
-                  static_cast<int16_t>(renderer.getScreenHeight() - (safe.y + safe.height) + metrics.buttonHintsHeight),
-                  static_cast<int16_t>(safe.x)});
-  screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+  screen.setContentMarginFromScreen(safeAreaContentMargin(renderer));
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = items_.data();
   props.count = static_cast<uint16_t>(items_.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;
   syncListViewport(screen, props);
   screen.list(props);
 }

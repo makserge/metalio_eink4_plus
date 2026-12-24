@@ -94,7 +94,7 @@ class Fb2Book {
   bool tocEntry(size_t i, fb2::TocEntry& out) const;
 
   // Cover as decoded from the book ("" when none). JPEG or PNG; convert with
-  // Txt::convertCoverImageToBmp(path, bmpPath, thumbHeight, ...) like the other formats.
+  // CoverToBmpConverter::coverFileToBmpFile(path, bmpPath, thumbHeight, ...) like the other formats.
   std::string coverImagePath() const;
   std::string coverBmpPath() const { return cachePath_ + "/cover.bmp"; }
   std::string thumbBmpPath(int height) const { return cachePath_ + "/thumb_" + std::to_string(height) + ".bmp"; }

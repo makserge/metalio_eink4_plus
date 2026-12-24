@@ -11,7 +11,8 @@ import java.util.concurrent.ConcurrentHashMap
 /** The session was closed or evicted while a request for it was waiting. */
 class SessionClosedException : Exception("unknown session")
 
-class FrameResult(val png: ByteArray, val frame: Int, val dirty: IntArray, val settle: Boolean)
+/** png == null: nothing new, only the settle hint (304 with X-Settle). */
+class FrameResult(val png: ByteArray?, val frame: Int, val dirty: IntArray, val settle: Boolean)
 
 class StreamSession(val id: String, val browser: Browser) {
     @Volatile var lastUsed = SystemClock.elapsedRealtime()
@@ -22,6 +23,7 @@ class StreamSession(val id: String, val browser: Browser) {
     private var dirty = intArrayOf(0, 0, VIEW_W, browser.outH)
     private var lastChange = SystemClock.elapsedRealtime()
     private var settleSentFor = -1
+    private var hintedFrame = -1  // frame number for which X-Settle was already signalled
     private var closed = false  // guarded by lock
 
     /** The page crashed: the session is over. */
@@ -58,14 +60,20 @@ class StreamSession(val id: String, val browser: Browser) {
         lastChange = SystemClock.elapsedRealtime()
     }
 
-    /** null = nothing new for this client (304). mode: "fast" (1-bit) or "settle" (16-level). */
+    /** null or a result without png = nothing new for this client (304). mode: "fast" (1-bit) or "settle" (16-level). */
     fun frame(since: Int, mode: String, bits: Int): FrameResult? = synchronized(lock) {
         if (closed) throw SessionClosedException()
         touch()
         refresh()
         val settleMode = mode == "settle"
         val idle = SystemClock.elapsedRealtime() - lastChange >= 1500
-        if (since >= frame && !(settleMode && settleSentFor != frame)) return null
+        if (since == 0 && !settleMode) settleSentFor = -1  // the reader repaints: it may ask for gray again
+        if (since >= frame && !(settleMode && settleSentFor != frame)) {
+            // The page has become idle: tell the reader once that it can ask for the 16-gray frame.
+            if (settleMode || !idle || hintedFrame == frame || settleSentFor == frame) return null
+            hintedFrame = frame
+            return FrameResult(null, frame, dirty.copyOf(), true)
+        }
         val levels: ByteArray
         val outBits: Int
         if (settleMode) {
@@ -77,7 +85,9 @@ class StreamSession(val id: String, val browser: Browser) {
             outBits = 1
         }
         val d = if (since == frame - 1 && !settleMode) dirty.copyOf() else intArrayOf(0, 0, VIEW_W, browser.outH)
-        FrameResult(Png.encode(levels, VIEW_W, browser.outH, outBits), frame, d, idle)
+        val hint = !settleMode && idle && settleSentFor != frame
+        if (hint) hintedFrame = frame
+        FrameResult(Png.encode(levels, VIEW_W, browser.outH, outBits), frame, d, hint)
     }
 
     private fun snapshot(): ByteArray = Png.ordered16(Png.gray(browser.capture()), VIEW_W, browser.outH)
@@ -92,6 +102,7 @@ class StreamSession(val id: String, val browser: Browser) {
     private fun apply(o: JSONObject): Boolean = synchronized(lock) {
         if (closed) throw SessionClosedException()
         touch()
+        hintedFrame = -1  // the reader drops an offered settle on input, so offer it again
         val before = snapshot()
         when (o.optString("type")) {
             "tap" -> {
@@ -109,7 +120,7 @@ class StreamSession(val id: String, val browser: Browser) {
             }
             "scroll" -> {
                 val dy = Math.round(o.optInt("dy", 0) * browser.pxPerOut)
-                browser.onWeb { it.scrollBy(0, dy) }
+                browser.scroll(dy)
             }
             "text" -> {
                 val t = o.optString("text", "")

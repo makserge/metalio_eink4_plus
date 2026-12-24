@@ -53,7 +53,7 @@ struct RssArticle {
   uint32_t bodyBytes = 0; // size of the .xhtml file
   uint32_t pageBytes = 0; // size of the .html page file, 0 = none
   bool read = false;
-  bool extSent = false;   // the read state is known to the Fever server (no mark-as-read pending)
+  bool extSent = false;   // the Fever server was told "read"; differs from `read` = a mark is pending
 };
 
 namespace RssPaths {
@@ -74,7 +74,8 @@ class RssStore {
 
   enum class AddResult : uint8_t { Added, Exists, Full, Invalid, WriteFailed };
 
-  // Missing file = empty list (true). A damaged file is logged and treated as empty (false).
+  // Missing file = empty list (true). A damaged file is logged and treated as empty (false); the next save()
+  // first renames it to feeds.json.bad.
   bool load();
   bool save() const;
   void release();
@@ -113,6 +114,7 @@ class RssStore {
   };
   PsVector<RssFeed> feeds_;
   int seedVersion_ = 0;
+  mutable bool loadFailed_ = false;  // feeds.json exists but was not read
 };
 
 class RssIndex {

@@ -32,6 +32,7 @@ constexpr size_t kTocRecordSize = 12;
 constexpr size_t kMaxTocEntries = 4000;  // keeps toc indices in u16 and the build RAM bounded
 constexpr size_t kMaxTitleBytes = 120;   // titles are cut to this many bytes (UTF-8 safe)
 constexpr size_t kMaxAnnotationBytes = 4000;
+constexpr size_t kMaxAuthorBytes = 512;  // all <author> names together
 
 inline void putU16(uint8_t* p, uint16_t v) {
   p[0] = static_cast<uint8_t>(v);

@@ -2,7 +2,6 @@
 
 #include <FsHelpers.h>
 #include <HalStorage.h>
-#include <HiddenItems.h>
 #include <LibraryBuilder.h>
 #include <Logging.h>
 
@@ -17,6 +16,24 @@ namespace {
 // ESP32 doesn't have real-time clock set by default, so we use a fixed epoch date
 // as a fallback. The date is not critical for WebDAV Class 1 operations.
 const char* FIXED_DATE = "Thu, 01 Jan 2024 00:00:00 GMT";
+
+// The name SdFat would open: "book.epub." and "book.epub" are one file.
+String openedPath(const String& path) {
+  std::string canon;
+  if (!protectedpaths::canonicalize(path.c_str(), canon) || canon.empty()) return path;
+  return canon.c_str();
+}
+
+// Card names ignore case (also outside ASCII), so ask the card: `other` names `path` itself if it vanishes
+// when `path` is renamed. False if the card cannot be asked.
+bool checkSameEntry(const String& path, const String& other, bool& same) {
+  const String probe = path + ".davmove";
+  if (!Storage.rename(path.c_str(), probe.c_str())) return false;
+  same = !Storage.exists(other.c_str());
+  if (Storage.rename(probe.c_str(), path.c_str())) return true;
+  LOG_ERR("DAV", "Left under a temporary name: %s", probe.c_str());
+  return false;
+}
 }  // namespace
 
 // ── RequestHandler interface ─────────────────────────────────────────────────
@@ -51,6 +68,7 @@ void WebDAVHandler::raw(WebServer& server, const String& uri, HTTPRaw& raw) {
   (void)uri;
   if (raw.status == RAW_START) {
     _putPath = getRequestPath(server);
+    _putReceived = true;
     // The body is written before the server's middleware runs.
     if (isProtectedPath(_putPath) || !ReaderApi::requestAllowed(server)) {
       _putOk = false;
@@ -109,6 +127,7 @@ void WebDAVHandler::raw(WebServer& server, const String& uri, HTTPRaw& raw) {
     String tempPath = _putPath + ".davtmp";
     Storage.remove(tempPath.c_str());
     _putOk = false;
+    _putReceived = false;
   }
 }
 
@@ -227,23 +246,11 @@ void WebDAVHandler::handlePropfind(WebServer& s) {
     char name[500];
     while (file) {
       file.getName(name, sizeof(name));
-      String fileName(name);
-
-      // Skip hidden/protected items
-      bool shouldHide = fileName.startsWith(".");
-      if (!shouldHide) {
-        for (const auto* item : FsHelpers::HIDDEN_ITEMS) {
-          if (fileName.equals(item)) {
-            shouldHide = true;
-            break;
-          }
-        }
-      }
-
       String childPath = path;
       if (!childPath.endsWith("/")) childPath += "/";
-      childPath += fileName;
-      if (!shouldHide) shouldHide = protectedpaths::isSensitivePath(childPath.c_str());
+      childPath += name;
+      const bool shouldHide =
+          protectedpaths::isProtectedName(name) || protectedpaths::isSensitivePath(childPath.c_str());
 
       if (!shouldHide) {
         if (file.isDirectory()) {
@@ -393,8 +400,17 @@ void WebDAVHandler::handlePut(WebServer& s) {
   String path = getRequestPath(s);
   LOG_DBG("DAV", "PUT %s", path.c_str());
 
+  // A multipart body never reaches raw(): _putOk then belongs to an earlier request.
+  const bool received = _putReceived;
+  _putReceived = false;
+
   if (isProtectedPath(path)) {
     s.send(403, "text/plain", "Forbidden");
+    return;
+  }
+
+  if (!received) {
+    s.send(415, "text/plain", "Unsupported Media Type");
     return;
   }
 
@@ -531,6 +547,8 @@ void WebDAVHandler::handleMove(WebServer& s) {
     return;
   }
 
+  srcPath = openedPath(srcPath);
+  dstPath = openedPath(dstPath);
   if (srcPath == dstPath) {
     s.send(204);
     return;
@@ -552,12 +570,17 @@ void WebDAVHandler::handleMove(WebServer& s) {
   }
 
   bool dstExists = Storage.exists(dstPath.c_str());
-  if (dstExists && !overwrite) {
+  bool sameEntry = false;  // a rename that changes only the letter case
+  if (dstExists && !checkSameEntry(srcPath, dstPath, sameEntry)) {
+    s.send(500, "text/plain", "Move failed");
+    return;
+  }
+  if (dstExists && !sameEntry && !overwrite) {
     s.send(412, "text/plain", "Destination exists and Overwrite is F");
     return;
   }
 
-  if (dstExists && !removeBookFile(dstPath.c_str())) {
+  if (dstExists && !sameEntry && !removeBookFile(dstPath.c_str())) {
     s.send(500, "text/plain", "Failed to remove destination");
     return;
   }
@@ -570,7 +593,19 @@ void WebDAVHandler::handleMove(WebServer& s) {
 
   clearBookCache(srcPath.c_str());
   file.close();
-  const bool success = ClippingStore::moveBook(srcPath.c_str(), dstPath.c_str());
+  bool success = false;
+  if (sameEntry) {
+    // The destination "exists" as long as the source has its old name, so go through a temporary one.
+    const String tempPath = srcPath + ".davmove";
+    if (ClippingStore::moveBook(srcPath.c_str(), tempPath.c_str())) {
+      success = ClippingStore::moveBook(tempPath.c_str(), dstPath.c_str());
+      if (!success && !ClippingStore::moveBook(tempPath.c_str(), srcPath.c_str())) {
+        LOG_ERR("DAV", "Left under a temporary name: %s", tempPath.c_str());
+      }
+    }
+  } else {
+    success = ClippingStore::moveBook(srcPath.c_str(), dstPath.c_str());
+  }
 
   if (success) {
     if (!dstExists) sleepImageChanged(dstPath.c_str());
@@ -599,6 +634,8 @@ void WebDAVHandler::handleCopy(WebServer& s) {
     return;
   }
 
+  srcPath = openedPath(srcPath);
+  dstPath = openedPath(dstPath);
   if (srcPath == dstPath) {
     s.send(204);
     return;
@@ -606,6 +643,17 @@ void WebDAVHandler::handleCopy(WebServer& s) {
 
   if (!Storage.exists(srcPath.c_str())) {
     s.send(404, "text/plain", "Source not found");
+    return;
+  }
+
+  // Before the source is opened: the probe renames it.
+  bool sameEntry = false;
+  if (Storage.exists(dstPath.c_str()) && !checkSameEntry(srcPath, dstPath, sameEntry)) {
+    s.send(500, "text/plain", "Copy failed");
+    return;
+  }
+  if (sameEntry) {
+    s.send(403, "text/plain", "Source and destination are the same file");
     return;
   }
 
@@ -715,21 +763,8 @@ void WebDAVHandler::handleUnlock(WebServer& s) {
 
 String WebDAVHandler::getRequestPath(WebServer& s) const {
   String uri = s.uri();
-  String decoded = WebServer::urlDecode(uri);
-
-  // Normalize using FsHelpers
-  std::string normalized = FsHelpers::normalisePath(decoded.c_str());
-  String result = normalized.c_str();
-
-  if (result.isEmpty()) return "/";
-  if (!result.startsWith("/")) result = "/" + result;
-
-  // Remove trailing slash unless root
-  if (result.length() > 1 && result.endsWith("/")) {
-    result = result.substring(0, result.length() - 1);
-  }
-
-  return result;
+  uri.replace("+", "%2B");  // urlDecode is for forms; in a path '+' is literal
+  return FsHelpers::normalizeWebPath(WebServer::urlDecode(uri));
 }
 
 String WebDAVHandler::getDestinationPath(WebServer& s) const {
@@ -748,19 +783,8 @@ String WebDAVHandler::getDestinationPath(WebServer& s) const {
     }
   }
 
-  String decoded = WebServer::urlDecode(dest);
-  std::string normalized = FsHelpers::normalisePath(decoded.c_str());
-  String result = normalized.c_str();
-
-  if (result.isEmpty()) return "/";
-  if (!result.startsWith("/")) result = "/" + result;
-
-  // Remove trailing slash unless root
-  if (result.length() > 1 && result.endsWith("/")) {
-    result = result.substring(0, result.length() - 1);
-  }
-
-  return result;
+  dest.replace("+", "%2B");
+  return FsHelpers::normalizeWebPath(WebServer::urlDecode(dest));
 }
 
 void WebDAVHandler::urlEncodePath(const String& path, String& out) const {
@@ -790,39 +814,7 @@ void WebDAVHandler::urlEncodePath(const String& path, String& out) const {
   }
 }
 
-bool WebDAVHandler::isProtectedPath(const String& path) const {
-  // Covers the credential stores' 8.3 aliases, which no segment check can map.
-  if (protectedpaths::isSensitivePath(path.c_str())) return true;
-
-  // Check every segment of the path, not just the last one.
-  // This prevents access to e.g. /.hidden/somefile or /System Volume Information/foo
-  int start = 0;
-  while (start < (int)path.length()) {
-    if (path.charAt(start) == '/') {
-      start++;
-      continue;
-    }
-    int end = path.indexOf('/', start);
-    if (end == -1) end = path.length();
-
-    // SdFat skips leading spaces and drops trailing dots and spaces when it
-    // opens a name, so check the name it would actually open.
-    int first = start;
-    int last = end;
-    while (first < last && path.charAt(first) == ' ') first++;
-    if (path.charAt(first) == '.') return true;
-    while (last > first && (path.charAt(last - 1) == '.' || path.charAt(last - 1) == ' ')) last--;
-    String segment = path.substring(first, last);
-
-    for (const auto* item : FsHelpers::HIDDEN_ITEMS) {
-      if (segment.equals(item)) return true;
-    }
-
-    start = end + 1;
-  }
-
-  return false;
-}
+bool WebDAVHandler::isProtectedPath(const String& path) { return protectedpaths::isProtectedPath(path.c_str()); }
 
 int WebDAVHandler::getDepth(WebServer& s) const {
   String depth = s.header("Depth");

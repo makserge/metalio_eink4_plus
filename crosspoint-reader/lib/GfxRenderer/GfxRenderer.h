@@ -76,7 +76,10 @@ class GfxRenderer {
   size_t hiResIconCount_ = 0;
   const HiResIcon* hiResIcon(const uint8_t* bits, int size) const;
 #endif
-  mutable bool uiScaleActive_ = false;
+  bool uiScaleEnabled_ = false;  // set once in begin()
+  // Set by PhysicalScope. Per task: loop() measures and hit-tests while the render task draws.
+  static inline thread_local bool physicalUnits_ = false;
+  bool uiScaleActive() const { return uiScaleEnabled_ && !physicalUnits_; }
   int sp(const int v) const { return static_cast<int>(lroundf(static_cast<float>(v) * uiScale_)); }
   int lp(const int v) const { return static_cast<int>(lroundf(static_cast<float>(v) / uiScale_)); }
   // Line widths never scale below one physical pixel.
@@ -223,8 +226,6 @@ class GfxRenderer {
   // fonts.
   void ensureSdGlyphsResident(int fontId, const char* text, EpdFontFamily::Style style, bool metadataOnly) const;
 
-  void renderChar(const EpdFontFamily& fontFamily, uint32_t cp, int* x, int* y, bool pixelState,
-                  EpdFontFamily::Style style) const;
   void freeBwBufferChunks();
   template <Color color>
   void drawPixelDither(int x, int y) const;
@@ -283,7 +284,6 @@ class GfxRenderer {
   bool isFontCacheScanning() const;
   const std::map<int, EpdFontFamily>& getFontMap() const { return fontMap; }
   void registerSdCardFont(int fontId, SdCardFont* font) { sdCardFonts_[fontId] = font; }
-  void clearSdCardFonts() { sdCardFonts_.clear(); }
   const std::map<int, SdCardFont*>& getSdCardFonts() const { return sdCardFonts_; }
   bool isSdCardFont(int fontId) const { return sdCardFonts_.count(fontId) > 0; }
   // TTF (vector) fonts rendered via TtfEpdFont/FreeInkFont. Registered like an
@@ -414,13 +414,13 @@ class GfxRenderer {
   // Drawing
   // UI drawing clip in logical coordinates; independent of panel orientation.
   std::array<int, 4> getClipRect() const {
-    if (uiScaleActive_) {
+    if (uiScaleActive()) {
       return {lp(clipLeft_), lp(clipTop_), lp(clipRight_ - clipLeft_), lp(clipBottom_ - clipTop_)};
     }
     return {clipLeft_, clipTop_, clipRight_ - clipLeft_, clipBottom_ - clipTop_};
   }
   void setClipRect(int x, int y, int width, int height) const {
-    if (uiScaleActive_) spRect(x, y, width, height);
+    if (uiScaleActive()) spRect(x, y, width, height);
     clipLeft_ = x;
     clipTop_ = y;
     clipRight_ = x + width;
@@ -471,22 +471,21 @@ class GfxRenderer {
   // Converts a rect in the caller's units to physical pixels (unchanged when
   // no UI scale is active).
   void physicalRect(int& x, int& y, int& width, int& height) const {
-    if (uiScaleActive_) spRect(x, y, width, height);
+    if (uiScaleActive()) spRect(x, y, width, height);
   }
   // While alive, drawing calls take and return physical pixels. Scaled public
   // calls use it so their implementation is not scaled again; callers use it
   // for content that already is panel pixels: book images, XTC pages, sleep
-  // and BMP images.
+  // and BMP images. Affects only the calling task.
   struct PhysicalScope {
-    const GfxRenderer& renderer;
     bool previous;
-    explicit PhysicalScope(const GfxRenderer& r) : renderer(r), previous(r.uiScaleActive_) { r.uiScaleActive_ = false; }
-    ~PhysicalScope() { renderer.uiScaleActive_ = previous; }
+    explicit PhysicalScope(const GfxRenderer&) : previous(physicalUnits_) { physicalUnits_ = true; }
+    ~PhysicalScope() { physicalUnits_ = previous; }
   };
   // A bitmap's size in the caller's units: its pixels are physical, so under
   // UI scale it covers fewer logical units.
-  int bitmapWidth(const Bitmap& bitmap) const { return uiScaleActive_ ? lp(bitmap.getWidth()) : bitmap.getWidth(); }
-  int bitmapHeight(const Bitmap& bitmap) const { return uiScaleActive_ ? lp(bitmap.getHeight()) : bitmap.getHeight(); }
+  int bitmapWidth(const Bitmap& bitmap) const { return uiScaleActive() ? lp(bitmap.getWidth()) : bitmap.getWidth(); }
+  int bitmapHeight(const Bitmap& bitmap) const { return uiScaleActive() ? lp(bitmap.getHeight()) : bitmap.getHeight(); }
   bool drawBitmap(const Bitmap& bitmap, int x, int y, int maxWidth, int maxHeight, float cropX = 0, float cropY = 0,
                   bool whiteAsTransparent = false) const;
   bool drawBitmap1Bit(const Bitmap& bitmap, int x, int y, int maxWidth, int maxHeight) const;

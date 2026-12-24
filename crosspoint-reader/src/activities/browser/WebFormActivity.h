@@ -7,6 +7,7 @@
 // Internal field names are never shown: a field without a label is called "Text", "Password", ...
 // Submit builds the request (WebForm::buildRequest). On success the request is stored in `out` (valid = true) and
 // the screen finishes; the caller then loads it. Back (or a refused form) leaves `out->valid` false.
+// A form with a filled password asks for confirmation first: the browser does not check server certificates.
 // Password values are wiped from RAM when the screen closes; nothing is logged.
 #include <memory>
 #include <string>
@@ -28,7 +29,10 @@ class WebFormActivity final : public UiListActivity {
  public:
   WebFormActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, WebForm form,
                   std::shared_ptr<WebFormSubmission> out);
-  ~WebFormActivity() override { form.wipe(); }
+  ~WebFormActivity() override {
+    form.wipe();
+    pending.wipe();
+  }
 
   void onEnter() override;
   void onExit() override;
@@ -45,6 +49,7 @@ class WebFormActivity final : public UiListActivity {
   std::shared_ptr<WebFormSubmission> out;
   Mode mode = Mode::Fields;
   int pickField = -1;                       // select field whose options are listed
+  WebFormRequest pending;                   // holds a password while the confirmation is shown
   std::string errorText;                    // short message in the header, cleared on the next action
   std::vector<Row> rowInfo;
   std::vector<std::string> rowLabels;       // owned text; rowItems_ point into these
@@ -60,5 +65,6 @@ class WebFormActivity final : public UiListActivity {
   void rebuildRows();
   void editText(int fieldIndex);
   void submit(int fieldIndex);
+  void deliver(WebFormRequest request);  // hands the request to the caller and closes
   void cancel();
 };

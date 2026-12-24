@@ -17,7 +17,7 @@ struct WebEntry {
 // A loaded file. Entries stay valid until the list is cleared, reloaded or destroyed.
 class WebEntryList {
  public:
-  bool load(const char* path);  // false (and an empty list) when the file is missing
+  bool load(const char* path);  // false (and an empty list) when the file is missing or cannot be read completely
   void clear();
   size_t size() const { return entries.size(); }
   const WebEntry& operator[](size_t i) const { return entries[i]; }
@@ -35,7 +35,7 @@ namespace WebBookmarks {
 constexpr size_t MAX_BOOKMARKS = 100;
 constexpr size_t MAX_HISTORY = 50;
 constexpr size_t MAX_TITLE_BYTES = 100;
-constexpr size_t MAX_URL_BYTES = 400;
+constexpr size_t MAX_URL_BYTES = 1024;  // a longer address is refused: cut, it would be another address
 constexpr const char* BOOKMARKS_PATH = "/.crosspoint/web-bookmarks.txt";
 constexpr const char* HISTORY_PATH = "/.crosspoint/web-history.txt";
 

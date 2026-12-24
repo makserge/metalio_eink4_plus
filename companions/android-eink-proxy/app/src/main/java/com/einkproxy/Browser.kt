@@ -46,7 +46,8 @@ class Browser private constructor(
     /** Height of the Stream picture in output px (the reader asks for less when it draws its own bar). */
     val outH: Int
 ) {
-    val web: WebView = WebView(ctx)
+    private val page = PageView(ctx)
+    val web: WebView = page
     private val host = FrameLayout(ctx)
     // WebView lays out in CSS px = view px / density, so size the view in device px = CSS px * density.
     // CSS size: VIEW / zoom for Stream, LITE_W x LITE_H for Lite. Stream at zoom 1 stays uncorrected (overview mode).
@@ -175,12 +176,17 @@ class Browser private constructor(
     /** Run f with the WebView on the main thread; the caller gets [SessionClosedException] when the page crashed. */
     fun <T> onWeb(f: (WebView) -> T): T = Main.call { if (dead) throw SessionClosedException() else f(web) }
 
+    /** Scroll by view px, never past the ends of the page (View.scrollBy does not stop there). */
+    fun scroll(dy: Int) = onWeb { page.scrollTo(page.scrollX, (page.scrollY + dy).coerceIn(0, page.maxScrollY())) }
+
     /** Render the current view to ARGB pixels (VIEW_W x outH). */
     fun capture(): IntArray = onWeb { web ->
         val bmp = Bitmap.createBitmap(VIEW_W, outH, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         c.drawColor(Color.WHITE)
         if (zoom != 1.0f) c.scale(VIEW_W.toFloat() / layoutW, outH.toFloat() / layoutH)
+        // View.draw renders in content coordinates: the scroll offset is the caller's job.
+        c.translate(-web.scrollX.toFloat(), -web.scrollY.toFloat())
         web.draw(c)
         val px = IntArray(VIEW_W * outH)
         bmp.getPixels(px, 0, VIEW_W, 0, 0, VIEW_W, outH)
@@ -197,6 +203,10 @@ class Browser private constructor(
             host.removeAllViews()
             web.destroy()
         }
+    }
+
+    private class PageView(ctx: Context) : WebView(ctx) {
+        fun maxScrollY() = maxOf(0, computeVerticalScrollRange() - computeVerticalScrollExtent())
     }
 
     companion object {

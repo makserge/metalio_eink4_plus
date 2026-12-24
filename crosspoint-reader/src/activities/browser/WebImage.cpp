@@ -121,8 +121,10 @@ bool download(const std::string& url, const std::string& raw, const int maxTries
     size_t total = 0;
     bool tooBig = false, writeFail = false;
     int status = 0;
+    bool complete = false;
     HttpDownloader::FetchOptions opt;
     opt.statusOut = &status;
+    opt.completeOut = &complete;  // a cut-off picture is a failed try
     opt.shouldAbort = shouldAbort;
     opt.timeoutMs = 12000;
     opt.accept = "image/jpeg,image/png,image/gif;q=0.9,*/*;q=0.1";  // no WebP/AVIF: servers often honour this
@@ -142,7 +144,7 @@ bool download(const std::string& url, const std::string& raw, const int maxTries
         },
         opt);
     out.close();
-    if (ok && total > 0 && !tooBig && !writeFail) {
+    if (ok && complete && total > 0 && !tooBig && !writeFail) {
       LOG_INF(TAG, "downloaded %u B in %lu ms: %s", (unsigned)total, (unsigned long)(millis() - start),
               logName(url).c_str());
       return true;

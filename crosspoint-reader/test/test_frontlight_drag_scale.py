@@ -17,13 +17,13 @@ public:
   enum Orientation { Portrait, PortraitInverted, LandscapeClockwise, LandscapeCounterClockwise };
   int panelWidth=1216, panelHeight=684;
   float uiScale_=1.6f;
-  mutable bool uiScaleActive_=true;
+  static inline thread_local bool physicalUnits_=false;
   Orientation orientation=Portrait;
   int lp(int v) const { return static_cast<int>(lroundf(v/uiScale_)); }
   struct PhysicalScope {
-    const GfxRenderer& renderer; bool previous;
-    PhysicalScope(const GfxRenderer& r):renderer(r),previous(r.uiScaleActive_) { r.uiScaleActive_=false; }
-    ~PhysicalScope() { renderer.uiScaleActive_=previous; }
+    bool previous;
+    explicit PhysicalScope(const GfxRenderer&):previous(physicalUnits_) { physicalUnits_=true; }
+    ~PhysicalScope() { physicalUnits_=previous; }
   };
   void tapToLogical(float,float,int&,int&) const;
 };
@@ -47,9 +47,9 @@ int main() {
     const int value=drag();
     if(value!=733) std::fprintf(stderr,"Same finger: expected 733 permille, got %d during rendering\n",value);
     assert(value==733);
-    assert(!renderer.uiScaleActive_);
+    assert(GfxRenderer::physicalUnits_);
   }
-  assert(drag()==733 && renderer.uiScaleActive_);
+  assert(drag()==733 && !GfxRenderer::physicalUnits_);
   InputSnapshot release;
   release.touchReleased=true; release.touchX=release.touchY=-1;
   assert(slider.route(release).dragPermille==733);
@@ -66,7 +66,7 @@ int main() {
     renderer.tapToLogical(.25f,.25f,x,y); assert(x==190 && y==107);
   }
   // Unscaled boards and input clamping keep their existing behavior.
-  renderer.uiScale_=1; renderer.uiScaleActive_=false; renderer.orientation=GfxRenderer::Portrait;
+  renderer.uiScale_=1; renderer.orientation=GfxRenderer::Portrait;
   renderer.tapToLogical(.25f,.25f,x,y); assert(x==512 && y==304);
   renderer.tapToLogical(-1,2,x,y); assert(x==0 && y==0);
 }

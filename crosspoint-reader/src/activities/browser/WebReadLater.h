@@ -54,7 +54,8 @@ class Queue {
   Queue& operator=(const Queue&) = delete;
 
   void release();  // frees the PSRAM block (the queue is empty afterwards; load() reads it again)
-  bool load();  // a missing file is an empty queue; false only when memory is short
+  // A missing file is an empty queue; false when memory is short or the file cannot be read or has another format.
+  bool load();
   size_t size() const { return count; }
   Entry& at(size_t i) { return items[i]; }
   const Entry& at(size_t i) const { return items[i]; }
@@ -99,8 +100,10 @@ bool savePage(uint32_t id, const std::string& title, const std::string& url, con
 
 // Reads a page file back. Fills `stats` like WebPageProbe::run does for the viewer: title, links
 // (linkList + linkArena, PSRAM), links, readableBytes, ok. `readable` receives the XHTML. No network.
-// `url` (optional) receives the address the page was saved from.
-bool loadPage(uint32_t id, WebPageStats& stats, std::string& readable, std::string* url = nullptr);
+// `url` (optional) receives the address the page was saved from. `damaged` (optional) is set when the file is gone
+// or wrong; false after a failure that may pass (card, memory).
+bool loadPage(uint32_t id, WebPageStats& stats, std::string& readable, std::string* url = nullptr,
+              bool* damaged = nullptr);
 
 // ---- fetch runner -------------------------------------------------------------------------------
 

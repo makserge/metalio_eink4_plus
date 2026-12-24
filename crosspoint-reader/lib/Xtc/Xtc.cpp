@@ -8,6 +8,7 @@
 #include "Xtc.h"
 
 #include <Bitmap.h>
+#include <BitmapHelpers.h>
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -22,37 +23,11 @@ void yieldDuringThumbnail(uint8_t& rowsSinceYield) {
 }
 
 #if CROSSPOINT_GRAY_UI_FULL_TONE
-void putLe32(uint8_t* p, const uint32_t v) {
-  p[0] = static_cast<uint8_t>(v);
-  p[1] = static_cast<uint8_t>(v >> 8);
-  p[2] = static_cast<uint8_t>(v >> 16);
-  p[3] = static_cast<uint8_t>(v >> 24);
-}
-
 // Append an 8-bit grayscale BMP (top-down, gray palette) holding `gray`,
 // width * height bytes, after the 1-bit thumbnail already written to `out`.
 void appendGrayCopy(HalFile& out, const uint8_t* gray, const uint16_t width, const uint16_t height) {
   const uint32_t rowBytes = (static_cast<uint32_t>(width) + 3) / 4 * 4;
-  const uint32_t pixelOffset = 14 + 40 + 256 * 4;
-  uint8_t header[54] = {};
-  header[0] = 'B';
-  header[1] = 'M';
-  putLe32(header + 2, pixelOffset + rowBytes * height);
-  putLe32(header + 10, pixelOffset);
-  putLe32(header + 14, 40);
-  putLe32(header + 18, width);
-  putLe32(header + 22, static_cast<uint32_t>(-static_cast<int32_t>(height)));  // negative: top-down
-  header[26] = 1;                                                              // planes
-  header[28] = 8;                                                              // bits per pixel
-  putLe32(header + 34, rowBytes * height);
-  putLe32(header + 46, 256);  // colors used
-  out.write(header, sizeof(header));
-  uint8_t palette[256 * 4];
-  for (int i = 0; i < 256; ++i) {
-    palette[i * 4] = palette[i * 4 + 1] = palette[i * 4 + 2] = static_cast<uint8_t>(i);
-    palette[i * 4 + 3] = 0;
-  }
-  out.write(palette, sizeof(palette));
+  if (!writeBmpHeader(out, width, height, 8, BmpRowOrder::TopDown)) return;
   const uint8_t padding[3] = {};
   for (uint16_t y = 0; y < height; ++y) {
     out.write(gray + static_cast<size_t>(y) * width, width);
@@ -84,21 +59,6 @@ bool Xtc::load() {
 
   loaded = true;
   LOG_DBG("XTC", "Loaded XTC: %s (%lu pages)", filepath.c_str(), parser->getPageCount());
-  return true;
-}
-
-bool Xtc::clearCache() const {
-  if (!Storage.exists(cachePath.c_str())) {
-    LOG_DBG("XTC", "Cache does not exist, no action needed");
-    return true;
-  }
-
-  if (!Storage.removeDir(cachePath.c_str())) {
-    LOG_ERR("XTC", "Failed to clear cache");
-    return false;
-  }
-
-  LOG_DBG("XTC", "Cache cleared successfully");
   return true;
 }
 
@@ -242,25 +202,7 @@ bool Xtc::generateCoverBmp() const {
     // - First plane: Bit1, Second plane: Bit2
     // - Pixel value = (bit1 << 1) | bit2: 0=white, 1=dark gray,
     //   2=light gray, 3=black
-    // 70-byte 2-bit BMP header (14 file + 40 DIB + 4-entry gray palette),
-    // top-down rows. Only the size and dimension fields vary; patch them in.
-    // clang-format off
-    uint8_t hdr[70] = {
-        'B', 'M', 0, 0, 0, 0, 0, 0, 0, 0, 70, 0, 0, 0,            // file header
-        40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0,          // DIB: w/h patched
-        0, 0, 0, 0, 0, 0, 0, 0, 0x13, 0x0B, 0, 0, 0x13, 0x0B, 0, 0,  // 0, 2835 DPI
-        4, 0, 0, 0, 4, 0, 0, 0,                                   // 4 palette colors
-        0x00, 0x00, 0x00, 0x00, 0x55, 0x55, 0x55, 0x00,           // black, dark gray
-        0xAA, 0xAA, 0xAA, 0x00, 0xFF, 0xFF, 0xFF, 0x00};          // light gray, white
-    // clang-format on
-    const uint32_t imageSize = rowSize2 * pageInfo.height;
-    const uint32_t fileSize = sizeof(hdr) + imageSize;
-    const int32_t topDownHeight = -static_cast<int32_t>(pageInfo.height);
-    memcpy(hdr + 2, &fileSize, 4);
-    memcpy(hdr + 18, &pageInfo.width, 2);  // biWidth (upper bytes stay 0)
-    memcpy(hdr + 22, &topDownHeight, 4);   // negative biHeight = top-down
-    memcpy(hdr + 34, &imageSize, 4);
-    coverBmp.write(hdr, sizeof(hdr));
+    writeBmpHeader(coverBmp, pageInfo.width, pageInfo.height, 2, BmpRowOrder::TopDown);
 
     const size_t colBytes = (pageInfo.height + 7) / 8;  // Bytes per column
     const size_t planeSize = static_cast<size_t>(pageInfo.width) * colBytes;
@@ -292,10 +234,7 @@ bool Xtc::generateCoverBmp() const {
     }
 
   } else {
-    // Write 1-bit BMP header (top-down row order)
-    BmpHeader bmpHeader;
-    createBmpHeader(&bmpHeader, pageInfo.width, pageInfo.height, BmpRowOrder::TopDown);
-    coverBmp.write(reinterpret_cast<const uint8_t*>(&bmpHeader), sizeof(bmpHeader));
+    writeBmpHeader(coverBmp, pageInfo.width, pageInfo.height, 1, BmpRowOrder::TopDown);
 
     const uint32_t rowSize = ((pageInfo.width + 31) / 32) * 4;
     // 1-bit source: write directly with proper padding
@@ -422,10 +361,7 @@ bool Xtc::generateThumbBmp(int height) const {
     return false;
   }
 
-  // Write 1-bit BMP header (top-down row order)
-  BmpHeader bmpHeader;
-  createBmpHeader(&bmpHeader, thumbWidth, thumbHeight, BmpRowOrder::TopDown);
-  thumbBmp.write(reinterpret_cast<const uint8_t*>(&bmpHeader), sizeof(bmpHeader));
+  writeBmpHeader(thumbBmp, thumbWidth, thumbHeight, 1, BmpRowOrder::TopDown);
 
 #if CROSSPOINT_GRAY_UI_FULL_TONE
   // The averaged gray of every thumbnail pixel, kept to store after the 1-bit rows.

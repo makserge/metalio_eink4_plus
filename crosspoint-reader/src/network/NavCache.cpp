@@ -22,6 +22,8 @@
 #include <ctime>
 #include <new>
 
+#include "NavCacheName.h"
+
 namespace NavCache {
 
 // Gives the implementation access to Entry's private buffer.
@@ -693,7 +695,7 @@ void scanL2() {
       }
       for (HalFile f = dir.openNextFile(); f; f = dir.openNextFile()) {
         char name[32];
-        if (f.isDirectory() || f.getName(name, sizeof(name)) == 0) continue;
+        if (f.isDirectory() || f.getName(name, sizeof(name)) == 0 || !isOwnFileName(name)) continue;
         uint64_t hash = 0;
         DiskHeader h;
         const bool good = parseHexName(name, hash) && f.read(&h, sizeof(h)) == static_cast<int>(sizeof(h)) &&
@@ -704,7 +706,7 @@ void scanL2() {
           indexPut(ns, hash, static_cast<uint32_t>(f.fileSize()), h.seq);
           if (h.seq > maxSeq) maxSeq = h.seq;
         } else if (doomed && doomedN < kMaxRemove && strlen(name) < 24) {
-          strcpy(doomed[doomedN++], name);  // .tmp leftovers, foreign or broken files
+          strcpy(doomed[doomedN++], name);  // .tmp leftovers and broken files
         }
       }
     }
@@ -746,7 +748,7 @@ void clearNsWorker(uint8_t ns) {
         HalFile dir = Storage.open(dirPath);
         if (!dir || !dir.isDirectory()) break;
         for (HalFile f = dir.openNextFile(); f && n < kBatch; f = dir.openNextFile())
-          if (!f.isDirectory() && f.getName(names[n], 32) > 0) n++;
+          if (!f.isDirectory() && f.getName(names[n], 32) > 0 && isOwnFileName(names[n])) n++;
       }
       if (n == 0) break;
       for (size_t i = 0; i < n; i++) {

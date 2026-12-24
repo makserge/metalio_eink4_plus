@@ -18,6 +18,7 @@
 #include "StreamBrowserActivity.h"
 #include "WebBookmarks.h"
 #include "WebBookmarksActivity.h"
+#include "WebCookies.h"
 #include "WebFormActivity.h"
 #include "WebImageActivity.h"
 #include "WebProxy.h"
@@ -25,6 +26,7 @@
 #include "WebReadLaterActivity.h"
 #include "WebStartPage.h"
 #include "WebTextViewActivity.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "network/NavCache.h"
@@ -177,7 +179,7 @@ bool isBookmarked(const std::string& address) {
   std::string key;  // the same cleaning as WebBookmarks does before it stores an address
   for (const char c : address)
     if (static_cast<unsigned char>(c) > 0x20) key.push_back(c);
-  if (key.size() > WebBookmarks::MAX_URL_BYTES) key.resize(WebBookmarks::MAX_URL_BYTES);
+  if (key.size() > WebBookmarks::MAX_URL_BYTES) return false;  // never stored
   WebEntryList list;
   if (!WebBookmarks::loadBookmarks(list)) return false;
   return std::any_of(list.all().begin(), list.all().end(), [&key](const WebEntry& e) { return key == e.url; });
@@ -220,6 +222,8 @@ std::string WebBrowserActivity::normalizeAddress(const std::string& address) {
 // Wi-Fi join makes the first loads slow or fail (measured 16-32 s, against 0.6 s within one Wi-Fi
 // session). Leaving the last page starts the Wi-Fi grace period (CatalogActivity::onExit, main.cpp).
 static int openWebPages = 0;
+// Pages beyond this depth do not keep their text while another page is on top of them.
+static constexpr int kMaxKeptPages = 8;
 bool WebBrowserActivity::keepWifi = false;
 
 void WebBrowserActivity::onExit() {
@@ -796,7 +800,24 @@ void WebBrowserActivity::openPage(const std::string& address, std::shared_ptr<We
   }
   LOG_INF("WEB", "open link: %s", logUrl(address).c_str());
   saveViewState();
-  startActivityForResult(std::move(next), [this](const ActivityResult&) { openViewer(); });
+  // The answer to a form cannot be loaded again, so it stays.
+  if (openWebPages >= kMaxKeptPages && hasPage && !isPost()) releasePage();
+  startActivityForResult(std::move(next), [this](const ActivityResult&) {
+    if (released) {
+      released = false;
+      restorePending = true;  // loaded from loop(), from the cache when it still has the page
+    } else {
+      openViewer();
+    }
+  });
+}
+
+void WebBrowserActivity::releasePage() {
+  RenderLock lock;
+  stats = WebPageStats{};
+  std::string().swap(readable);
+  hasPage = false;
+  released = true;
 }
 
 void WebBrowserActivity::openImage(const WebImageRef& image) {
@@ -973,7 +994,8 @@ void WebBrowserActivity::showMenu() {
     if (isBookmarked(address))
       add(MenuAction::Bookmark, "Remove bookmark", "This page is in Bookmarks", "Saved");
     else
-      add(MenuAction::Bookmark, "Add bookmark", "Keep this page in Bookmarks");
+      add(MenuAction::Bookmark, "Add bookmark", "Keep this page in Bookmarks",
+          address.size() > WebBookmarks::MAX_URL_BYTES ? tr(STR_WEB_ADDRESS_TOO_LONG) : nullptr);
     add(MenuAction::SaveForLater, "Save for later", "Read this page without Wi-Fi",
         saveNote ? saveNote : (saved ? "Saved" : nullptr));
   }
@@ -993,6 +1015,7 @@ void WebBrowserActivity::showMenu() {
     formRows++;
   }
   add(MenuAction::Helper, "Helper for big pages", helperStatusText());
+  add(MenuAction::ClearData, tr(STR_WEB_CLEAR_DATA), tr(STR_WEB_CLEAR_DATA_HINT));
   if (url != kDefaultStartPage) add(MenuAction::StartPage, "Start page", "Begin again");
 
   RenderLock lock;
@@ -1057,6 +1080,9 @@ void WebBrowserActivity::activateIndex(const int index) {
     case MenuAction::Helper:
       openHelperScreen();
       break;
+    case MenuAction::ClearData:
+      confirmClearData();
+      break;
     default:
       activityManager.goToWebBrowser();  // replaces all open pages, which frees their memory
       break;
@@ -1108,6 +1134,32 @@ void WebBrowserActivity::openBookmarkList(const bool history) {
   });
 }
 
+void WebBrowserActivity::confirmClearData() {
+  auto child = makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, tr(STR_WEB_CLEAR_DATA),
+                                                       tr(STR_WEB_CLEAR_DATA_CONFIRM));
+  if (!child) {
+    outOfMemory("confirmation");
+    return;
+  }
+  startActivityForResult(std::move(child), [this](const ActivityResult& result) {
+    if (result.isCancelled) {
+      showMenu();
+      return;
+    }
+    WebCookies::jar().clear();
+    bool ok = WebCookies::jar().save();  // removes the file: nothing persistent is left
+    ok = WebBookmarks::clearHistory() && ok;
+    if (NavCache::init()) NavCache::clearNamespace(NavCache::Ns::Web);
+    if (!ok) {
+      LOG_ERR("WEB", "browsing data not fully cleared");
+      showMenu();
+      return;
+    }
+    cacheKey.clear();
+    activityManager.goToWebBrowser();  // closes the open pages, which may show a signed-in session
+  });
+}
+
 void WebBrowserActivity::openSavedPages() {
   auto child = makeUniqueNoThrow<WebReadLaterActivity>(renderer, mappedInput);
   if (!child) {
@@ -1131,6 +1183,11 @@ void WebBrowserActivity::loop() {
     reloadPending = false;
     bypassCache = true;
     retryBrowse();
+    return;
+  }
+  if (restorePending) {
+    restorePending = false;
+    connect();
     return;
   }
   if (state == State::BROWSING && !menuOpen) {  // nothing to show here: not expected, the page view is on top
@@ -1210,11 +1267,10 @@ void WebBrowserActivity::buildMessage(UiScreen& screen, const char* heading, con
 void WebBrowserActivity::buildScreen(UiScreen& screen) {
   if (state == State::BROWSING) {
     screenHeader(screen, "Menu");
-    fui::ListProps props;
+    fui::ListProps props = makeListProps();
     props.items = menuItems.data();
     props.count = static_cast<uint16_t>(menuItems.size());
     props.action = ACTION_ROW;
-    props.inputMask = fui::InputTouch;
     props.valueInset = 8;
     syncListViewport(screen, props);
     screen.list(props);

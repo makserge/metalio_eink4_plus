@@ -14,6 +14,10 @@ const val PROTO_VERSION = "1"
 object Prefs {
     @Volatile private var sp: SharedPreferences? = null
 
+    /** Encrypted storage failed: the settings come from a separate plain file. */
+    @Volatile var fallback = false
+        private set
+
     fun init(ctx: Context) {
         if (sp != null) return
         synchronized(this) {
@@ -28,6 +32,7 @@ object Prefs {
                     EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
                 )
             } catch (e: Exception) {
+                fallback = true
                 app.getSharedPreferences("einkproxy", Context.MODE_PRIVATE)
             }
         }
@@ -60,8 +65,11 @@ object Prefs {
         return t
     }
 
-    /** Home network mode (default off): when off, pages/images/streams need no token (a wrong one is still rejected). */
+    /**
+     * Home network mode (default off): when off, pages/images/streams need no token (a wrong one is still rejected).
+     * In the [fallback] store the user's choice is unknown, so a token is required until it is switched off there.
+     */
     var requireToken: Boolean
-        get() = p().getBoolean("require_token", false)
+        get() = p().getBoolean("require_token", fallback)
         set(v) { p().edit().putBoolean("require_token", v).apply() }
 }

@@ -17,7 +17,8 @@ No Gradle wrapper jar is included.
 2. The screen shows `host:port` (prefers wlan0 / ap0, so it works while the phone is on the same Wi-Fi or on its
    own hotspot). The reader finds it by itself (Web browser > menu > Helper for big pages). Home network mode (no token for
    pages, images and Stream) is on by default (switch "Require token" off) and is the same as in the add-on; token mode needs a token
-   that you type on the reader yourself. The service is also advertised as `_einkproxy._tcp`
+   that you type on the reader yourself. If the phone's secure storage fails, the app says so, uses a separate set of
+   settings and requires a token until you switch that off. The service is also advertised as `_einkproxy._tcp`
    (TXT: `type=android`, `ha_ready=0`, `v=1`) via NsdManager.
 
 Stream zoom (setting 'Stream zoom' in the app; 1.0 to 3.0, default 2.0): Stream pages are laid out at 684/zoom x 1216/zoom px and

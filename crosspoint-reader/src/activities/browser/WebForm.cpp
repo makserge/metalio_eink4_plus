@@ -60,6 +60,50 @@ size_t splitTabs(const char* b, const char* e, std::string* parts, size_t maxPar
 
 int toInt(const std::string& s) { return atoi(s.c_str()); }
 
+// Tab and newline separate the parts of a packed record: hidden and textarea values are escaped to keep them.
+std::string escapeValue(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (const char c : s) {
+    if (c == '\\')
+      out += "\\\\";
+    else if (c == '\t')
+      out += "\\t";
+    else if (c == '\n')
+      out += "\\n";
+    else if (c == '\r')
+      out += "\\r";
+    else
+      out += c;
+  }
+  return out;
+}
+
+std::string unescapeValue(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); i++) {
+    char c = s[i];
+    if (c == '\\' && i + 1 < s.size()) {
+      c = s[++i];
+      c = c == 't' ? '\t' : c == 'n' ? '\n' : c == 'r' ? '\r' : c;
+    }
+    out += c;
+  }
+  return out;
+}
+
+bool keepsLines(const WebFieldType type) { return type == WebFieldType::Hidden || type == WebFieldType::Textarea; }
+
+// s cut at maxBytes on a UTF-8 boundary.
+std::string cutText(const std::string& s, size_t maxBytes) {
+  size_t n = s.size();
+  if (n <= maxBytes) return s;
+  n = maxBytes;
+  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) n--;
+  return s.substr(0, n);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -186,6 +230,10 @@ std::string WebForm::displayValue(size_t i) const {
 bool WebForm::buildRequest(int submitIndex, WebFormRequest& out, std::string& error) const {
   error.clear();
   out = WebFormRequest{};
+  if (incomplete) {
+    error = "Form incomplete";  // sending it would drop or cut values
+    return false;
+  }
   if (action.empty()) {
     error = "No form address";
     return false;
@@ -266,10 +314,10 @@ void WebForm::wipe() {
 
 // ---------------------------------------------------------------------------------------------
 // WebFormSet: forms packed as text records.
-//   F <tab> post <tab> action <tab> title
+//   F <tab> post <tab> action <tab> title <tab> incomplete
 //   f <tab> type <tab> checked <tab> selected <tab> maxLength <tab> name <tab> label <tab> value
 //   o <tab> value <tab> label                      (option of the preceding select field)
-// Every string went through cleanText(), so it holds no tab or newline.
+// No string holds a tab or newline: cleanText() removes them, hidden and textarea values are escaped instead.
 
 namespace {
 void putLine(std::string& out, const char tag, std::initializer_list<std::string> parts) {
@@ -288,21 +336,36 @@ WebFormSet WebFormSet::pack(const std::vector<WebForm>& forms) {
   for (size_t fi = 0; fi < forms.size() && fi < WebForm::MAX_FORMS; fi++) {
     const WebForm& f = forms[fi];
     set.starts.push_back(static_cast<uint32_t>(text.size()));
-    putLine(text, 'F', {f.post ? "1" : "0", WebFormCodec::cleanText(f.action, 1024), WebFormCodec::cleanText(f.title, WebForm::MAX_LABEL_BYTES)});
+    bool incomplete =
+        f.incomplete || f.fields.size() > WebForm::MAX_FIELDS || f.action.size() > WebForm::MAX_ACTION_BYTES;
+    std::string records;
     for (size_t i = 0; i < f.fields.size() && i < WebForm::MAX_FIELDS; i++) {
       const WebFormField& x = f.fields[i];
-      const size_t cap = x.type == WebFieldType::Textarea ? WebForm::MAX_TEXTAREA_BYTES : WebForm::MAX_TEXT_BYTES;
+      const size_t cap = x.type == WebFieldType::Textarea ? WebForm::MAX_TEXTAREA_BYTES
+                         : x.type == WebFieldType::Hidden ? WebForm::MAX_BODY_BYTES
+                                                          : WebForm::MAX_TEXT_BYTES;
       // A password value from the page is never taken over.
-      const std::string value = x.type == WebFieldType::Password ? std::string() : WebFormCodec::cleanText(x.value, cap);
-      putLine(text, 'f',
+      std::string value;
+      if (x.type != WebFieldType::Password) {
+        incomplete = incomplete || x.value.size() > cap;
+        value = keepsLines(x.type) ? escapeValue(cutText(x.value, cap)) : WebFormCodec::cleanText(x.value, cap);
+      }
+      incomplete = incomplete || x.name.size() > 200 || x.options.size() > WebForm::MAX_OPTIONS;
+      putLine(records, 'f',
               {std::to_string(static_cast<int>(x.type)), x.checked ? "1" : "0", std::to_string(x.selected),
                std::to_string(x.maxLength), WebFormCodec::cleanText(x.name, 200),
                WebFormCodec::cleanText(x.label, WebForm::MAX_LABEL_BYTES), value});
-      for (size_t o = 0; o < x.options.size() && o < WebForm::MAX_OPTIONS; o++)
-        putLine(text, 'o',
-                {WebFormCodec::cleanText(x.options[o].value, 300),
+      for (size_t o = 0; o < x.options.size() && o < WebForm::MAX_OPTIONS; o++) {
+        incomplete = incomplete || x.options[o].value.size() > WebForm::MAX_TEXT_BYTES;
+        putLine(records, 'o',
+                {WebFormCodec::cleanText(x.options[o].value, WebForm::MAX_TEXT_BYTES),
                  WebFormCodec::cleanText(x.options[o].label, WebForm::MAX_LABEL_BYTES)});
+      }
     }
+    putLine(text, 'F',
+            {f.post ? "1" : "0", WebFormCodec::cleanText(f.action, WebForm::MAX_ACTION_BYTES),
+             WebFormCodec::cleanText(f.title, WebForm::MAX_LABEL_BYTES), incomplete ? "1" : "0"});
+    text += records;
   }
   if (set.starts.empty()) return set;
   char* block = allocBlock(text.size() + 1);
@@ -340,6 +403,7 @@ bool WebFormSet::get(size_t index, WebForm& out) const {
         out.post = p[0] == "1";
         out.action = p[1];
         out.title = p[2];
+        out.incomplete = n >= 4 && p[3] == "1";
         sawHeader = true;
       } else if (tag == 'f' && n >= 7) {
         WebFormField f;
@@ -349,7 +413,7 @@ bool WebFormSet::get(size_t index, WebForm& out) const {
         f.maxLength = static_cast<uint16_t>(toInt(p[3]));
         f.name = p[4];
         f.label = p[5];
-        f.value = p[6];
+        f.value = keepsLines(f.type) ? unescapeValue(p[6]) : p[6];
         out.fields.push_back(std::move(f));
       } else if (tag == 'o' && n >= 2 && !out.fields.empty()) {
         out.fields.back().options.push_back({p[0], p[1]});

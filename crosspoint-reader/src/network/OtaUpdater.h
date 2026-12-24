@@ -22,6 +22,8 @@ class OtaUpdater {
     INTERNAL_UPDATE_ERROR,
     OOM_ERROR,
     WRONG_DEVICE_ERROR,
+    CLOCK_ERROR,    // no trusted time: certificates cannot be checked
+    CONNECT_ERROR,  // no answer, or the certificate was not accepted
   };
 
   size_t getProcessedSize() const { return processedSize; }

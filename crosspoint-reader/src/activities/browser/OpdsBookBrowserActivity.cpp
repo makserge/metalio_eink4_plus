@@ -541,7 +541,7 @@ void OpdsBookBrowserActivity::buildBrowsingScreen(UiScreen& screen) {
 
   // rowItems is built whenever entries changes (see rebuildRowItems(), called
   // from fetchFeed()/releaseEntries()) and reused here on every repaint.
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = rowItems.data();
   props.count = static_cast<uint16_t>(rowItems.size());
   props.action = ACTION_ROW;
@@ -687,6 +687,8 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   // The first requests after a Wi-Fi join stall or end early (see phase1-status.md), which shows
   // up as a failed fetch or a truncated feed. Try again a few times before giving up.
   auto status = freeink::opds::OpdsClient::FetchStatus::FetchFailed;
+  bool cancelled = false;
+  bool goHome = false;
   {
     CoverCachePause coverPause;  // the cover worker closes its TLS session while the feed loads
     status = opdsClient.fetchFeed(url, parser);
@@ -694,10 +696,13 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
                                       status == freeink::opds::OpdsClient::FetchStatus::FetchFailed);
          retry++) {
       LOG_INF("OPDS", "feed failed (%d), retry %d", static_cast<int>(status), retry + 1);
-      for (int i = 0; i < 60; i++) {  // 3 s pause; Back cancels
-        if (mappedInput.isPressed(MappedInputManager::Button::Back)) break;
+      for (int i = 0; i < 60 && !cancelled; i++) {  // 3 s pause; Back or Home cancels
         delay(50);
+        mappedInput.update(true);  // nothing else samples input while this blocks
+        goHome = mappedInput.wasHomeGesture();
+        cancelled = goHome || mappedInput.wasReleased(MappedInputManager::Button::Back);
       }
+      if (cancelled) break;
       parser.reset();
       status = opdsClient.fetchFeed(url, parser);
     }
@@ -711,6 +716,10 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
   if (authHandshake) {
     persistTokens();
     updateCoverAuth();  // covers use the renewed credentials
+  }
+  if (goHome) {
+    onGoHome();
+    return;
   }
   if (status != freeink::opds::OpdsClient::FetchStatus::Ok) {
     switch (status) {

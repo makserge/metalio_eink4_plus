@@ -471,7 +471,7 @@ bool WebCookieJar::save() {
   size_t count = 0;
   for (const auto& c : cookies) count += c.expires != 0;
   if (count == 0) {  // nothing persistent: remove the file
-    if (Storage.exists(PERSIST_PATH)) Storage.remove(PERSIST_PATH);
+    if (Storage.exists(PERSIST_PATH) && !Storage.remove(PERSIST_PATH)) return false;
     dirty = false;
     return true;
   }

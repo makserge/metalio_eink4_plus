@@ -8,9 +8,8 @@
 #include <vector>
 
 /**
- * HTTP client utility for fetching content and downloading files. Built on
- * esp_http_client: https is verified against the CA bundle, plain http is
- * used for local servers (transport is chosen from the URL scheme).
+ * HTTP client utility for fetching content and downloading files, over
+ * wolfSSL. https certificates are NOT checked, except by fetchUrlVerified().
  */
 class HttpDownloader {
  public:
@@ -63,6 +62,12 @@ class HttpDownloader {
    */
   static bool fetchUrl(const std::string& url, const DataCallback& onData, const std::string& username = "",
                        const std::string& password = "", const std::vector<Header>& headers = {});
+
+  /**
+   * Like fetchUrl(), but every hop's certificate chain and host name are
+   * checked against the shipped roots (TlsRoots.h). The clock must be set.
+   */
+  static bool fetchUrlVerified(const std::string& url, const DataCallback& onData);
 
   /**
    * Authentication and response inspection options for fetchUrl/postForm.

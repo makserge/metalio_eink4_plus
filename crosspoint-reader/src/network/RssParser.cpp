@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "Fb2Encoding.h"
+
 namespace rss {
 
 namespace {
@@ -108,6 +110,7 @@ RssParser::RssParser(ItemCallback onItem, const size_t maxItems) : onItem_(std::
   XML_SetElementHandler(parser_, onStart, onEnd);
   XML_SetCharacterDataHandler(parser_, onText);
   XML_SetSkippedEntityHandler(parser_, onSkippedEntity);
+  XML_SetUnknownEncodingHandler(parser_, fb2::fb2UnknownEncoding, nullptr);  // cp1251, KOI8-R, cp1252
 }
 
 RssParser::~RssParser() {

@@ -1,6 +1,6 @@
 # E-Ink Browser Proxy (Home Assistant add-on)
 
-Headless Chromium proxy for a 684x1216, 16-gray e-ink reader (version 0.3.3). Modes: `lite` (cleaned
+Headless Chromium proxy for a 684x1216, 16-gray e-ink reader (version 0.3.5). Modes: `lite` (cleaned
 page, images as 16-level PNG), `stream` (frames + touch input), plus the Home Assistant dashboard.
 Announces itself via mDNS as `_einkproxy._tcp` (TXT `type=ha`, `ha_ready`, `v=1`).
 
@@ -15,10 +15,10 @@ Build notes: plain Debian base image (the new Supervisor no longer passes `BUILD
 ## Options
 | option | meaning |
 |---|---|
-| `require_token` | off by default (home network mode: no token for pages, images and Stream). On = every request needs the token. |
-| `access_token` | the token for `require_token`; if set, it is also required for the dashboard (empty = dashboard open to the home network). You type it on the reader yourself. |
+| `require_token` | off by default (home network mode: no token for pages, images and Stream). On = every request needs the token; set `access_token` too, a generated one is not shown anywhere. |
+| `access_token` | the token for `require_token`; if set, it is also required for the dashboard (empty = dashboard open to the home network), and the reader asks for it when you connect it. |
 | `stream_zoom` | Stream zoom, 1.0 to 3.0, default 2.0. Pages lay out at (width / zoom) CSS px and are scaled up, so text is large. Applies to new Stream sessions. |
-| `ha_url` | address that works from the add-on, e.g. `http://192.168.x.y`. Default in the add-on config `http://127.0.0.1`. Scheme, host and port must be exactly those of Home Assistant: other ports of that host, and a redirect to another port or to https, are refused |
+| `ha_url` | address that works from the add-on, e.g. `http://192.168.x.y`. Default in the add-on config `http://127.0.0.1` (port 80): for a standard installation set `http://127.0.0.1:8123`. Scheme, host and port must be exactly those of Home Assistant: other ports of that host, and a redirect to another port or to https, are refused |
 | `ha_trusted_login` | default on. Dashboard login without a token through the HA auth provider `trusted_networks` on loopback (127.0.0.1, ::1), pinned to the owner user. The add-on side is in the code (0.2.3); the Home Assistant `trusted_networks` setup was not verified. With no `access_token` set, the dashboard is open to the home network. |
 | `ha_long_lived_token` | only for the dashboard: create it under your HA profile (not needed with trusted login). |
 | `ha_dashboard_path` | default `/lovelace/0` |
@@ -40,6 +40,14 @@ except the login page as Home Assistant itself asks for it), but it cannot call 
 frame or redirect into `/api` or `/auth`. Each refusal is written to the add-on log. With an `https` `ha_url` redirects cannot be
 checked (the connection is encrypted end to end); the default `http` address is checked.
 
+## Changes in 0.3.5
+
+- With `access_token` set, `/info` says `auth: true`: the reader asks for the code while connecting (a reader connected without it: tap the helper again). Such a reader does not follow the add-on to a new address by itself.
+- Stream: a tab or popup opened by a tap or key is shown; other new tabs are closed. Frames have exactly the asked size at every `stream_zoom`. A slow screenshot no longer ends the view.
+- Images: up to 16 megapixels after decoding (a JPEG is decoded at a reduced size); 2 are converted at the same time.
+- The add-on no longer asks for the Home Assistant API, and Chromium gets no tokens in its environment.
+- The mDNS announcement follows a change of the IP address.
+
 ## Changes in 0.3.3
 
 - A feed (several posts, each with a linked heading) is shown as a list; the longest post no longer stands for the whole page.
@@ -52,7 +60,7 @@ checked (the connection is encrypted end to end); the default `http` address is 
 - `/lite`: the cleaner runs isolated from the page's scripts, its result is filtered by an allowlist, and the answer carries a
   `Content-Security-Policy` (forms do not submit in a desktop browser) and `Referrer-Policy: no-referrer`.
 - IPv6 addresses of the home network count as private. Images are downloaded through the checking proxy. WebRTC may not bypass it.
-- Limits: images up to 40 megapixels, 4 images and 2 page openings at the same time (503 when busy).
+- Limits: images up to 40 megapixels (16 since 0.3.5), 4 images and 2 page openings at the same time (503 when busy).
 - Home Assistant in a dashboard session: stricter rules (above); the `Referer` exception of 0.3.1 is removed.
 
 Cookies: every page starts without cookies. Exception: when you answer a consent page or pass a robot check yourself in Stream, the cookies

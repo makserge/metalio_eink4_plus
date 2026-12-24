@@ -11,6 +11,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -33,7 +34,7 @@ from playwright.async_api import async_playwright
 log = logging.getLogger("einkproxy")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 # Wikimedia and similar sites block browser-like User-Agents from non-browser clients; say who we are.
 IMG_UA = os.environ.get("IMG_USER_AGENT", "einkproxy/0.1 (e-ink reader image proxy; +https://github.com/crosspoint-reader/crosspoint-reader) httpx")
 PORT = int(os.environ.get("PORT", "8099"))
@@ -45,8 +46,9 @@ NAV_TIMEOUT_MS = 25000
 STREAM_NAV_MS = 20000     # page load part of /stream/open and /ha-dashboard (the reader gives up at 30 s)
 IMG_MAX_BYTES = 8 * 1024 * 1024
 IMG_CACHE_MAX_BYTES = 200 * 1024 * 1024
-IMG_MAX_PIXELS = 40_000_000
+IMG_MAX_PIXELS = 16_000_000   # as decoded: a large JPEG is decoded at a reduced size
 IMG_CONCURRENCY = 4       # downloads and conversions at the same time
+DITHER_CONCURRENCY = 2    # ... of which conversions, which need the memory
 IMG_WAIT_S = 20
 IMG_TOTAL_S = 30          # one download, however slowly it trickles
 OPEN_CONCURRENCY = 2      # /stream/open and /ha-dashboard at the same time
@@ -55,6 +57,12 @@ BODY_MAX_BYTES = 64 * 1024
 LITE_MAX_HTML = 1_500_000
 MAX_SESSIONS = 3
 SESSION_IDLE_S = 300
+HA_RECHECK_S = 300        # Home Assistant state for mDNS when nobody asks /info
+POPUP_AFTER_INPUT_S = 5   # a new tab this soon after a tap or key is shown
+POPUPS_MAX = 3
+FRAME_SHOT_S = 8          # the reader gives a frame poll 10 s
+INPUT_SHOT_S = 10
+SHOT_ERRORS_MAX = 8       # so many failed screenshots in a row: the page is dead
 SETTLE_IDLE_S = 1.5       # page idle time after which the device should request a settle frame
 RATE_LIMIT = 300          # requests ...
 RATE_WINDOW_S = 60        # ... per IP per window
@@ -109,7 +117,6 @@ HA_HOST = host_of(HA_URL)
 HA_ORIGIN = origin_of(HA_URL)
 HA_PORT = urlparse(HA_ORIGIN).port or (443 if HA_ORIGIN.startswith("https:") else 80)
 HA_DASH_PATH = OPT.get("ha_dashboard_path") or "/lovelace/0"
-SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 # Secrets: kept only in these module globals; never logged or returned.
 HA_TOKEN = OPT.get("ha_long_lived_token") or ""
 TOKEN = OPT.get("access_token") or ""
@@ -129,6 +136,8 @@ def ensure_access_token():
         log.info("home network mode: no token needed (the HA dashboard is open to the home network)")
         return
     if not TOKEN:
+        log.warning("require_token is on but access_token is empty: set access_token in the add-on options, "
+                    "otherwise there is no code to type on the reader")
         try:
             with open(path, encoding="utf-8") as f:
                 TOKEN = f.read().strip()
@@ -431,10 +440,6 @@ class GuardProxy:
 HA_TRUSTED = bool(OPT.get("ha_trusted_login", True))
 
 
-def ha_bearer():
-    return HA_TOKEN or SUPERVISOR_TOKEN
-
-
 def ha_browser_bearer():
     """Token injected into the HA page. Only a real long-lived token logs a browser in; the Supervisor token does not."""
     return HA_TOKEN
@@ -579,6 +584,7 @@ class Browser:
                 await self.ha_proxy.start()
                 self.browser = await self.pw.chromium.launch(
                     proxy=self.proxy.settings(),   # the strict proxy is the default for every context
+                    env={k: v for k, v in os.environ.items() if "TOKEN" not in k},   # web pages need no secrets
                     args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--mute-audio",
                           "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
             return self.browser
@@ -588,7 +594,7 @@ class Browser:
         b = await self.get()
         extra = {"proxy": self.ha_proxy.settings()} if ha else {}
         ctx = await b.new_context(
-            viewport={"width": round(w / zoom), "height": round(h / zoom)}, color_scheme="light", reduced_motion="reduce",
+            viewport={"width": math.ceil(w / zoom), "height": math.ceil(h / zoom)}, color_scheme="light", reduced_motion="reduce",
             service_workers="block", accept_downloads=False, locale="en-US", device_scale_factor=zoom, **extra)
         ctx.set_default_timeout(NAV_TIMEOUT_MS)
         script = ha_init_script() if ha else None
@@ -663,6 +669,7 @@ async def close_context(ctx):
 BROWSER = Browser()
 LITE_SEM = asyncio.Semaphore(LITE_CONCURRENCY)
 IMG_SEM = asyncio.Semaphore(IMG_CONCURRENCY)
+DITHER_SEM = asyncio.Semaphore(DITHER_CONCURRENCY)
 OPEN_SEM = asyncio.Semaphore(OPEN_CONCURRENCY)
 
 # ---------------------------------------------------------------- /lite
@@ -926,6 +933,8 @@ async def render_lite(url, w, request):
 # ---------------------------------------------------------------- /img
 def dither16(raw, max_w):
     im = Image.open(io.BytesIO(raw))
+    if im.width > max_w:   # JPEG only: decode at 1/2, 1/4 or 1/8 size, never below the wanted width
+        im.draft(None, (max_w, max(1, round(im.height * max_w / im.width))))
     if im.width * im.height > IMG_MAX_PIXELS:   # known from the header, before anything is decoded
         raise ApiError(413, "image too large")
     im.load()
@@ -1008,7 +1017,8 @@ async def get_img(u, w):
             log.warning("image download failed (%s)", type(e).__name__)
             raise ApiError(502, "image download failed")
         try:
-            png = await asyncio.to_thread(dither16, raw, w)
+            async with DITHER_SEM:
+                png = await asyncio.to_thread(dither16, raw, w)
         except ApiError:
             raise
         except Exception:
@@ -1036,9 +1046,12 @@ STREAM_INIT = ("document.addEventListener('DOMContentLoaded',()=>{const s=docume
 
 
 class Session:
-    def __init__(self, ctx, page, ip, ha=False):
+    def __init__(self, ctx, page, ip, ha=False, size=(SCREEN_W, SCREEN_H)):
         self.id = uuid.uuid4().hex[:16]
-        self.ctx, self.page, self.ip = ctx, page, ip
+        self.ctx, self.first_page, self.ip = ctx, page, ip
+        self.size = size             # frame size the reader asked for
+        self.input_at = 0.0          # last tap or key
+        self.shot_errors = 0         # screenshots that failed in a row
         self.last_used = time.time()
         self.frame = 0
         self.gray = None       # index image (mode L, values 0..15) of the latest frame
@@ -1055,8 +1068,29 @@ class Session:
         self.acted = False           # a person tapped or typed
         self.seen = {}               # answer cookies from before the first tap
 
+    @property
+    def page(self):
+        """What the reader sees and controls: the newest tab or popup that shows a web page."""
+        for p in reversed(self.ctx.pages):
+            if p.url.startswith(("http:", "https:")):
+                return p
+        return self.first_page
+
+    def new_page_opened(self, page):
+        """A tab that nobody asked for (no tap or key just before) is closed; so are old ones beyond a few."""
+        unwanted = [page] if time.time() - self.input_at > POPUP_AFTER_INPUT_S else self.ctx.pages[1:-POPUPS_MAX]
+        for p in unwanted:
+            spawn(close_page(p))
+
 
 SESSIONS = {}
+
+
+async def close_page(page):
+    try:
+        await asyncio.wait_for(page.close(), 10)
+    except Exception:
+        pass
 
 
 async def before_input(s):
@@ -1114,8 +1148,12 @@ async def evict_sessions(limit, but=None):
         await drop_session(min((x for x in SESSIONS.values() if x is not but), key=lambda x: x.last_used))
 
 
-def quantize_frame(png_bytes, prev):
+def quantize_frame(png_bytes, prev, size):
     im = Image.open(io.BytesIO(png_bytes)).convert("L")
+    if im.size != size:   # a fractional zoom does not divide the frame; the reader takes only the size it asked for
+        frame = Image.new("L", size, 255)
+        frame.paste(im)
+        im = frame
     idx = im.point(LEVELS)
     bbox = None if prev is None or prev.size != idx.size else ImageChops.difference(prev, idx).getbbox()
     changed = prev is None or prev.size != idx.size or bbox is not None
@@ -1135,13 +1173,14 @@ def make_fast(luma):
     return out.getvalue()
 
 
-async def refresh_frame(s):
+async def refresh_frame(s, timeout=15):
     """Take a screenshot; bump the frame number if pixels changed. Returns True if changed."""
     async with s.lock:
         if s.closed:
             raise ApiError(404, "unknown or expired session")
-        shot = await asyncio.wait_for(s.page.screenshot(type="png"), 15)
-        luma, idx, bbox, changed, out = await asyncio.to_thread(quantize_frame, shot, s.gray)
+        shot = await asyncio.wait_for(s.page.screenshot(type="png"), timeout)
+        luma, idx, bbox, changed, out = await asyncio.to_thread(quantize_frame, shot, s.gray, s.size)
+        s.shot_errors = 0
         if not changed:
             return False
         first = s.gray is None
@@ -1151,6 +1190,20 @@ async def refresh_frame(s):
         s.dirty = (0, 0, idx.width, idx.height) if first or bbox is None else (
             bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
         return True
+
+
+async def try_refresh(s, timeout):
+    """refresh_frame for an open session: one slow or failed screenshot keeps the last frame."""
+    try:
+        return await refresh_frame(s, timeout)
+    except ApiError:
+        raise
+    except Exception as e:
+        s.shot_errors += 1
+        log.warning("screenshot failed (%s)", type(e).__name__)
+        if s.shot_errors >= SHOT_ERRORS_MAX:
+            raise ApiError(502, "page stopped answering")
+        return False
 
 
 async def open_session(url, w, h, ip, ha=False):
@@ -1190,7 +1243,10 @@ async def _open_session(url, w, h, ip, ha):
         if not await page_allowed(page, ha):
             raise ApiError(403, "page leads to a private address")
         await asyncio.sleep(0.5)
-        new = Session(ctx, page, ip, ha)
+        for extra in ctx.pages[1:]:   # tabs the page opened by itself while loading
+            await close_page(extra)
+        new = Session(ctx, page, ip, ha, (w, h))
+        ctx.on("page", new.new_page_opened)
         await refresh_frame(new)
         s = new
     except ApiError:
@@ -1223,6 +1279,10 @@ async def janitor():
         for s in list(SESSIONS.values()):
             if now - s.last_used > SESSION_IDLE_S:
                 await drop_session(s)
+        try:
+            await refresh_mdns()
+        except Exception as e:
+            log.warning("mDNS refresh failed (%s)", type(e).__name__)
 
 
 # ---------------------------------------------------------------- mDNS
@@ -1253,11 +1313,32 @@ async def start_mdns(ready):
     try:
         from zeroconf.asyncio import AsyncZeroconf
         _zc["azc"] = AsyncZeroconf()
-        _zc["info"] = mdns_info(ready)
-        await _zc["azc"].async_register_service(_zc["info"])
+        info = mdns_info(ready)
+        await _zc["azc"].async_register_service(info)
+        _zc["info"] = info   # set only when registered: otherwise refresh_mdns tries again
         log.info("mDNS: advertising _einkproxy._tcp on port %d", PORT)
     except Exception:
         log.exception("mDNS registration failed (continuing without)")
+
+
+async def stop_mdns():
+    azc, _zc["azc"], _zc["info"] = _zc["azc"], None, None
+    if azc:
+        try:
+            await azc.async_unregister_all_services()
+            await azc.async_close()
+        except Exception:
+            pass
+
+
+async def refresh_mdns():
+    """Keep the announcement true: a new DHCP address, a network that came up late, Home Assistant up or down."""
+    ip = local_ip()   # 127.x = no network now: nothing better to announce
+    if not ip.startswith("127.") and (_zc["info"] is None or _zc["info"].addresses != [socket.inet_aton(ip)]):
+        await stop_mdns()      # its sockets belong to the old interfaces
+        await start_mdns(ha_state["ready"])
+    if time.time() - ha_state["checked"] > HA_RECHECK_S:   # /info checks more often; a bad token is not retried fast
+        await ha_ready_cached()
 
 
 async def update_mdns(ready):
@@ -1288,18 +1369,15 @@ async def ha_ready_cached():
 async def lifespan(app):
     ha_state["ready"] = await check_ha_ready()
     ha_state["checked"] = time.time()
+    if not ha_state["ready"]:
+        log.warning("Home Assistant does not answer at ha_url: check the option (its standard port is 8123)")
     await start_mdns(ha_state["ready"])
     task = asyncio.create_task(janitor())
     yield
     task.cancel()
     for s in list(SESSIONS.values()):
         await close_session(s)
-    if _zc["azc"]:
-        try:
-            await _zc["azc"].async_unregister_all_services()
-            await _zc["azc"].async_close()
-        except Exception:
-            pass
+    await stop_mdns()
     await BROWSER.close()
 
 
@@ -1403,7 +1481,8 @@ async def guard_requests(request: Request, call_next):
 async def info():
     return {"name": "HA E-Ink Proxy", "type": "ha", "version": VERSION,
             "ha_ready": await ha_ready_cached(), "modes": ["lite", "stream"],
-            "auth": bool(REQUIRE_TOKEN), "dashboard_auth": bool(TOKEN),
+            # "auth" makes the reader ask for the code while pairing; it has no other way to get one for the dashboard
+            "auth": bool(TOKEN), "dashboard_auth": bool(TOKEN),
             "w": SCREEN_W, "h": SCREEN_H}
 
 
@@ -1460,7 +1539,7 @@ async def stream_frame(request: Request, session: str, since: int = -1, mode: st
     if not s.png:
         await refresh_frame(s)
     elif since == s.frame:
-        await refresh_frame(s)   # device is current; look for live page changes
+        await try_refresh(s, FRAME_SHOT_S)   # device is current; look for live page changes
     await keep_answer(s)
     idle = time.time() - s.last_change >= SETTLE_IDLE_S
     hdr = {"X-Frame": str(s.frame), "Cache-Control": "no-store"}
@@ -1517,6 +1596,8 @@ async def stream_input(request: Request):
     before = s.frame
     if kind in ("tap", "text", "key"):
         await before_input(s)
+    if kind in ("tap", "key"):
+        s.input_at = time.time()
     try:
         if kind == "tap":
             await page.mouse.click(float(body.get("x", 0)) / STREAM_ZOOM, float(body.get("y", 0)) / STREAM_ZOOM)
@@ -1541,6 +1622,6 @@ async def stream_input(request: Request):
             raise ApiError(404, "unknown or expired session")
         raise ApiError(502, "input failed")
     await asyncio.sleep(0.4)
-    await refresh_frame(s)
+    await try_refresh(s, INPUT_SHOT_S)   # the input is done: a failed screenshot must not report it as failed
     await keep_answer(s)
     return {"changed": s.frame != before}

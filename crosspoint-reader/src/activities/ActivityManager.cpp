@@ -66,7 +66,7 @@ void ActivityManager::begin() {
   // about 8KB on Xtensa boards and is unmeasured on RISC-V, where frames run
   // deeper. 16KB keeps headroom over both; measure the vector chain on this
   // architecture before trimming.
-  constexpr uint32_t renderTaskStackBytes = 10240;
+  constexpr uint32_t renderTaskStackBytes = 16384;
 #else
   constexpr uint32_t renderTaskStackBytes = 8192;
 #endif
@@ -380,9 +380,7 @@ void ActivityManager::goToLibrary() {
 void ActivityManager::goToBrowser() {
   const auto& servers = OPDS_STORE.getServers();
   // Skip the server picker when there's only one server configured
-  // inkbrowser fork: an old "web" entry (the browser used to live here) is not an OPDS catalog,
-  // so it is never opened directly; the picker lists it but ignores it.
-  if (servers.size() == 1 && servers[0].name != "web") {
+  if (servers.size() == 1) {
     replaceActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInput, servers[0]));
   } else {
     replaceActivity(std::make_unique<OpdsServerListActivity>(renderer, mappedInput, true));

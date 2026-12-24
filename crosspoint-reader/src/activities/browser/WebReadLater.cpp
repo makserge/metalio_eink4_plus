@@ -113,20 +113,30 @@ bool Queue::ensureStorage() {
 }
 
 bool Queue::load() {
+  if (!ensureStorage()) return false;
+  // A file that is there but cannot be read, or has another format, is a failure: it must not be saved over.
+  std::string text;
+  if (Storage.exists(QUEUE_PATH) && !Storage.readFileToString("WRL", QUEUE_PATH, MAX_QUEUE_FILE_BYTES, text)) {
+    HalFile file;  // an empty file is an empty queue
+    if (!Storage.openFileForRead("WRL", QUEUE_PATH, file) || file.fileSize() != 0) {
+      LOG_ERR("WRL", "queue file cannot be read");
+      return false;
+    }
+    text.clear();
+  }
+  size_t pos = 0;
+  if (!text.empty()) {
+    pos = text.find('\n');
+    const size_t headerEnd = pos != std::string::npos && pos > 0 && text[pos - 1] == '\r' ? pos - 1 : pos;
+    if (pos == std::string::npos || text.compare(0, headerEnd, "WRLQ1") != 0) {
+      LOG_ERR("WRL", "queue file has an unknown format");
+      return false;
+    }
+    pos++;
+  }
   count = 0;
   nextId = 1;
   nextSeq = 1;
-  if (!ensureStorage()) return false;
-  std::string text;
-  if (!Storage.exists(QUEUE_PATH) || !Storage.readFileToString("WRL", QUEUE_PATH, MAX_QUEUE_FILE_BYTES, text)) {
-    return true;  // no queue yet
-  }
-  size_t pos = text.find('\n');
-  if (pos == std::string::npos || text.compare(0, pos, "WRLQ1") != 0) {
-    LOG_ERR("WRL", "queue file has an unknown format, ignored");
-    return true;
-  }
-  pos++;
   while (pos < text.size() && count < MAX_ENTRIES) {
     size_t end = text.find('\n', pos);
     if (end == std::string::npos) end = text.size();
@@ -463,19 +473,28 @@ bool savePage(uint32_t id, const std::string& title, const std::string& url, con
   return true;
 }
 
-bool loadPage(uint32_t id, WebPageStats& stats, std::string& readable, std::string* urlOut) {
+bool loadPage(uint32_t id, WebPageStats& stats, std::string& readable, std::string* urlOut, bool* damaged) {
   stats = WebPageStats{};
   readable.clear();
+  if (damaged) *damaged = false;
+  const auto bad = [damaged] {  // proven: the file is gone or its content is wrong
+    if (damaged) *damaged = true;
+    return false;
+  };
   HalFile file;
-  if (!Storage.openFileForRead("WRL", pagePath(id), file)) return false;
+  if (!Storage.openFileForRead("WRL", pagePath(id), file)) {
+    // Gone only when the card still answers for the folder.
+    if (!Storage.exists(pagePath(id).c_str()) && Storage.exists(PAGE_DIR)) return bad();
+    return false;
+  }
   const size_t fileSize = file.fileSize();
-  if (fileSize < 16 || fileSize > MAX_PAGE_BYTES) return false;
+  if (fileSize < 16 || fileSize > MAX_PAGE_BYTES) return bad();
 
   char header[96] = {};
   const int got = file.read(header, sizeof(header) - 1);
   if (got <= 0) return false;
   char* nl = static_cast<char*>(std::memchr(header, '\n', static_cast<size_t>(got)));
-  if (!nl || std::strncmp(header, "WRL1 ", 5) != 0) return false;
+  if (!nl || std::strncmp(header, "WRL1 ", 5) != 0) return bad();
   const size_t headerLen = static_cast<size_t>(nl - header) + 1;
   *nl = '\0';
   char* p = header + 5;
@@ -483,13 +502,13 @@ bool loadPage(uint32_t id, WebPageStats& stats, std::string& readable, std::stri
   for (int i = 0; i < 5; i++) {
     char* endp = nullptr;
     v[i] = std::strtoul(p, &endp, 10);
-    if (endp == p) return false;
+    if (endp == p) return bad();
     p = endp;
   }
   const unsigned long storedHash = std::strtoul(p, nullptr, 16);
   const size_t titleLen = v[0], urlLen = v[1], linkBytes = v[2], linkCount = v[3], readableLen = v[4];
-  if (titleLen > 400 || urlLen > MAX_URL_BYTES || linkBytes > MAX_LINK_BYTES) return false;
-  if (headerLen + titleLen + urlLen + linkBytes + readableLen != fileSize) return false;  // cut or damaged
+  if (titleLen > 400 || urlLen > MAX_URL_BYTES || linkBytes > MAX_LINK_BYTES) return bad();
+  if (headerLen + titleLen + urlLen + linkBytes + readableLen != fileSize) return bad();  // cut or damaged
   if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < readableLen + 4096) return false;
 
   // title + url + links in one small PSRAM block (it becomes the link arena of the page).
@@ -509,7 +528,7 @@ bool loadPage(uint32_t id, WebPageStats& stats, std::string& readable, std::stri
   if (hash != static_cast<uint32_t>(storedHash)) {
     LOG_ERR("WRL", "page %u: checksum mismatch", (unsigned)id);
     readable.clear();
-    return false;
+    return bad();
   }
 
   // Links: linkCount pairs "text\0url\0" inside [links, links+linkBytes).

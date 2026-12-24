@@ -114,9 +114,13 @@ std::string RssStore::normalizeUrl(const std::string& in) {
 bool RssStore::load() {
   release();
   seedVersion_ = 0;
+  loadFailed_ = false;
   PsBuffer buf;
   if (!readFileToPs("RSS", RssPaths::FEEDS, MAX_FILE_BYTES, buf)) {
-    if (Storage.exists(RssPaths::FEEDS)) return false;
+    if (Storage.exists(RssPaths::FEEDS)) {
+      loadFailed_ = true;
+      return false;
+    }
     // First load ever (no feeds.json): seed the default feeds once. The seed version in feeds.json keeps
     // them from coming back after the user removes them.
     addMissingSeeds();
@@ -129,6 +133,7 @@ bool RssStore::load() {
   buf.release();
   if (err) {
     LOG_ERR("RSS", "feeds.json unreadable: %s", err.c_str());
+    loadFailed_ = true;
     return false;
   }
   // "seeded": integer version; the old boolean true means version 1.
@@ -210,6 +215,16 @@ bool RssStore::save() const {
     return false;
   }
   Storage.mkdir(RssPaths::ROOT);
+  if (loadFailed_ && Storage.exists(RssPaths::FEEDS)) {
+    // Keep the list that could not be read: it is the only copy.
+    const std::string bad = std::string(RssPaths::FEEDS) + ".bad";
+    if (Storage.exists(bad.c_str())) Storage.remove(bad.c_str());
+    if (!Storage.rename(RssPaths::FEEDS, bad.c_str())) {
+      LOG_ERR("RSS", "cannot back up the unreadable feeds.json");
+      return false;
+    }
+  }
+  loadFailed_ = false;
   return writeFileAtomic("RSS", RssPaths::FEEDS, out.data(), out.size());
 }
 

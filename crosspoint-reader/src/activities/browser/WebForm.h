@@ -52,12 +52,15 @@ struct WebForm {
   static constexpr size_t MAX_TEXT_BYTES = 1024;       // text, search, email, ...
   static constexpr size_t MAX_TEXTAREA_BYTES = 4096;
   static constexpr size_t MAX_LABEL_BYTES = 60;
-  static constexpr size_t MAX_BODY_BYTES = 16 * 1024;  // whole request body / query
+  static constexpr size_t MAX_BODY_BYTES = 16 * 1024;  // whole request body / query; also one hidden value
+  static constexpr size_t MAX_ACTION_BYTES = 2048;
 
   std::string action;  // absolute http(s) address
   bool post = false;
   std::string title;   // short name for lists ("login", first heading of the form, id, ...)
   std::vector<WebFormField> fields;
+  // Fields, options or parts of a value of the page were left out: buildRequest() refuses the form.
+  bool incomplete = false;
 
   bool hasPassword() const;
   size_t limitFor(size_t fieldIndex) const;  // max bytes for typing into this field

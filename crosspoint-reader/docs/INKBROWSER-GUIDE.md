@@ -140,7 +140,8 @@ To connect a helper:
 2. On the reader choose menu > **Helper for big pages**.
 3. Tap the helper in the list ("Tap to connect"). It then says "Connected".
 4. If the reader asks for a code, type it. The phone app shows it as "Access token". For Home Assistant it is the code
-   you chose in the add-on options. Normally at home no code is needed.
+   you chose in the add-on options: once `access_token` is set, the reader asks for it when you connect. Without a
+   code set, none is needed.
 5. If the helper is not in the list, tap **Search again**. If that does not help, use **Type helper address**.
 
 When the router gives a connected helper a new address, the reader looks for it and follows it by itself (not yet
@@ -208,6 +209,8 @@ Home Assistant helper is connected.
 - The back arrow leaves the form without sending.
 - Text in a password field is not shown. It is wiped from memory after sending.
 - A form that sends your data is never sent twice by itself.
+- Before a form with a password is sent, the reader asks **Send the password?** and names the server. The browser
+  does not check server certificates, so on an untrusted network the password could be read. (not yet tested)
 
 ### The 15-minute page copy
 - The reader keeps a copy of a loaded page. If you open the same address within 15 minutes, you see the copy at once,
@@ -290,8 +293,11 @@ What the server needs:
      The address is `https://<host>/api/fever.php`.
    - Miniflux: Settings > Integrations > Fever. The address is `https://<host>/fever/`.
 2. A Fever user name and password (for FreshRSS the user name and the API password).
-3. HTTPS is strongly recommended. The reader does not check the server's certificate, and the Fever key is
-   sent with every call. On plain http or an untrusted network, someone could read it.
+3. HTTPS is strongly recommended: the Fever key is sent with every call. For a public server name the reader
+   checks the certificate, so a self-signed or private-CA certificate is refused (the list of trusted roots is
+   short, see src/network/TlsRoots.h). The clock must be set, so the internet time server must be reachable if the
+   clock was never set. Addresses in your home network (private IP, `.local`, a name without a dot) are not
+   checked. (not yet tested on the device)
 
 On the reader:
 1. Choose **Add server**.
@@ -321,8 +327,8 @@ For downloading books from an OPDS catalog (Calibre, and so on).
    and password if needed). Up to 8 servers (from USER_GUIDE.md).
 2. The Home entry **OPDS Browser** then appears. With exactly one server it opens that catalog. With several,
    it shows the server list first.
-3. An old entry named "web" can still be in the list. It does nothing now (it is not a catalog). Delete it if
-   you like.
+3. An old entry named "web" (left from earlier builds) opens like any other catalog and probably shows a feed
+   error. Delete it.
 
 To delete a server:
 1. Settings > Connectivity > **OPDS Servers**. Choose the server, then **Delete Server**.
@@ -431,10 +437,10 @@ dashboard. Install it as a local add-on:
 
 | Option | Meaning |
 |---|---|
-| `require_token` | Off by default: no code is needed at home. On: every request needs the code. |
-| `access_token` | The code. You choose it and type it on the reader yourself. If it is empty, everyone in your home network can open the dashboard through the helper. |
+| `require_token` | Off by default. On: every request needs the code. |
+| `access_token` | The code. You choose it and type it on the reader yourself; once it is set, the reader asks for it when pairing. If it is empty, everyone in your home network can open the dashboard through the helper. |
 | `stream_zoom` | Text size of the live page, 1.0 to 3.0, default 2.0 |
-| `ha_url` | Address of Home Assistant as the add-on sees it, default `http://127.0.0.1` |
+| `ha_url` | Address of Home Assistant as the add-on sees it, default `http://127.0.0.1`; a standard installation needs `http://127.0.0.1:8123` |
 | `ha_trusted_login` | On by default: the dashboard opens without a login. Home Assistant must be set up for this too (`trusted_networks`). |
 | `ha_long_lived_token` | Only for the dashboard, when the trusted login is off |
 | `ha_dashboard_path` | Which dashboard page opens |
@@ -545,8 +551,9 @@ In the code a helper is called "proxy". Helpers announce themselves with mDNS (`
 Private, loopback and link-local addresses are blocked. Home Assistant is reachable only through `/ha-dashboard`.
 
 ### Serial test commands
-Only in builds with `CROSSPOINT_SERIAL_TEST_HOOKS` (the metalio_eink4_plus env sets it, marked "DEV ONLY" in
-platformio.ini). Send a line over serial at 115200:
+Only in builds with `CROSSPOINT_SERIAL_TEST_HOOKS`. For this board that is the env `metalio_eink4_plus_dev`
+(`python -m platformio run -e metalio_eink4_plus_dev`); `metalio_eink4_plus` does not have them. Send a line over
+serial at 115200:
 | Command | Effect |
 |---|---|
 | `CMD:KEY BACK` / `CONFIRM` / `HOME` / `NEXT` / `PREV` | One button click. Answers KEY_OK or KEY_ERR. |

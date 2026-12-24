@@ -13,6 +13,22 @@
 #include "fontIds.h"
 #include "network/OtaUpdater.h"
 
+namespace {
+// Second line of the failure screen, nullptr = none.
+const char* failureDetail(const OtaUpdater::OtaUpdaterError error) {
+  switch (error) {
+    case OtaUpdater::WRONG_DEVICE_ERROR:
+      return tr(STR_FIRMWARE_WRONG_DEVICE);
+    case OtaUpdater::CLOCK_ERROR:
+      return tr(STR_TLS_CLOCK_NOT_SET);
+    case OtaUpdater::CONNECT_ERROR:
+      return tr(STR_TLS_CONNECT_FAILED);
+    default:
+      return nullptr;
+  }
+}
+}  // namespace
+
 void OtaUpdateActivity::onWifiSelectionComplete(const bool success) {
   if (!success) {
     LOG_ERR("OTA", "WiFi connection failed, exiting");
@@ -43,6 +59,7 @@ void OtaUpdateActivity::onWifiSelectionComplete(const bool success) {
     LOG_DBG("OTA", "Update check failed: %d", res);
     {
       RenderLock lock(*this);
+      failedDetail = failureDetail(res);
       state = FAILED;
     }
     return;
@@ -206,7 +223,7 @@ void OtaUpdateActivity::runUpdateInstall() {
     LOG_DBG("OTA", "Update failed: %d", res);
     {
       RenderLock lock(*this);
-      failedDetail = res == OtaUpdater::WRONG_DEVICE_ERROR ? tr(STR_FIRMWARE_WRONG_DEVICE) : nullptr;
+      failedDetail = failureDetail(res);
       state = FAILED;
     }
     requestUpdate();

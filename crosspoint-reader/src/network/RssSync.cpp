@@ -25,6 +25,7 @@
 #include "HttpDownloader.h"
 #include "RssFever.h"
 #include "RssParser.h"
+#include "RssRules.h"
 #include "RssStore.h"
 #include "WifiPowerSaveGuard.h"
 
@@ -63,7 +64,7 @@ void setLabel(Progress& p, const char* s) {
 
 void configure(freeink::SecureHttpClient& http, const Options& opt) {
   http.setTimeout(opt.requestTimeoutMs);
-  http.setInsecure();  // as HttpDownloader / CoverCache: wolfSSL has no CA bundle wired (see SecureHttpClient.h)
+  http.setInsecure();  // feeds, pages, pictures: not checked (fever::sync checks its server, see TlsTrust.h)
   http.setUserAgent("CrossPoint-ESP32-" CROSSPOINT_VERSION);
   http.setFollowRedirects(5);
   http.setReuse(true);
@@ -325,13 +326,24 @@ FeedResult syncFeed(FeedContext& c) {
   bool writeFailed = false;
   bool capHit = false;  // more new articles than maxNewItemsPerFeed: keep no validators, fetch the rest next time
 
+  size_t position = 0;  // of the item in the feed
   const auto onItem = [&](const RssItem& it) -> bool {
+    const size_t pos = position++;
+    const uint32_t h = it.identityHash();
+    if (h == 0 || index.contains(h)) return true;
+    // Older than everything a full index keeps: it would be saved, trimmed and fetched again next time.
+    uint32_t cutoff = 0;
+    if (index.size() >= RssIndex::MAX_ITEMS) {
+      const RssArticle& last = index.at(RssIndex::MAX_ITEMS - 1);
+      cutoff = last.published ? last.published : last.fetched;
+    }
+    if (beyondIndexLimit(it.published, pos, index.size(), it.published ? it.published : nowUnix(), cutoff,
+                         RssIndex::MAX_ITEMS))
+      return true;
     if (r.newItems >= c.opt.maxNewItemsPerFeed) {
       capHit = true;
       return false;  // feeds list newest first: the rest is older
     }
-    const uint32_t h = it.identityHash();
-    if (h == 0 || index.contains(h)) return true;
 
     RssArticle a;
     a.hash = h;
@@ -555,6 +567,7 @@ Jobs jobsFrom(const RssStore& store) {
   jobs.reserve(store.size());
   for (size_t i = 0; i < store.size(); i++) {
     const RssFeed& f = store.at(i);
+    if (f.isServer()) continue;  // synced by fever::sync, not as an RSS address
     FeedJob j;
     j.url = f.url;
     j.etag = f.etag;

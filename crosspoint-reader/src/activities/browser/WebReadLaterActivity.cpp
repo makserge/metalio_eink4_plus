@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <GfxRenderer.h>
+#include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <WiFi.h>
@@ -37,8 +38,8 @@ void WebReadLaterActivity::onEnter() {
   app.on(ACTION_STOP, &WebReadLaterActivity::onStopEvent, this);
   wifiGraceScreenEnter();  // inkbrowser fork: reuses a live connection; cancels the grace timer
   if (!queue.load()) {
-    LOG_ERR("WRL", "OOM: queue");
-    notice = LOW_MEMORY;
+    LOG_ERR("WRL", "queue not loaded");
+    notice = tr(STR_WEB_SAVED_UNREADABLE);
   }
   buildListRows();
   autoFetchPending = autoFetch;
@@ -135,9 +136,14 @@ void WebReadLaterActivity::openEntry(const int entry) {
   }
   WebPageStats stats;
   std::string text;
-  if (!RL::loadPage(e.id, stats, text)) {
-    LOG_ERR("WRL", "page %u cannot be read", (unsigned)e.id);
-    queue.requeue(static_cast<size_t>(entry));  // the file is damaged or gone
+  bool damaged = false;
+  if (!RL::loadPage(e.id, stats, text, nullptr, &damaged)) {
+    LOG_ERR("WRL", "page %u cannot be read (damaged %d)", (unsigned)e.id, (int)damaged);
+    if (!damaged) {  // the file is kept: it may be the only copy while offline
+      showNotice(tr(STR_WEB_PAGE_OPEN_FAILED));
+      return;
+    }
+    queue.requeue(static_cast<size_t>(entry));
     showNotice("This page must be downloaded again.");
     return;
   }
@@ -163,7 +169,7 @@ void WebReadLaterActivity::openEntry(const int entry) {
   releaseRows();
   startActivityForResult(std::move(viewer), [this](const ActivityResult&) {
     // The browser may have saved more pages meanwhile.
-    if (!queue.load()) notice = LOW_MEMORY;
+    if (!queue.load()) notice = tr(STR_WEB_SAVED_UNREADABLE);
     buildListRows();
     requestUpdate();
   });
@@ -309,7 +315,7 @@ void WebReadLaterActivity::runFetchStep() {
     current = -1;
     // Pick up links added meanwhile (companion API); they join this batch and the list.
     if (!queue.load()) {
-      finishFetch(LOW_MEMORY);
+      finishFetch(tr(STR_WEB_SAVED_UNREADABLE));
       return;
     }
     size_t untried = 0;
@@ -415,15 +421,7 @@ void WebReadLaterActivity::drawFooter() {
 }
 
 void WebReadLaterActivity::buildScreen(UiScreen& screen) {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  // Content below the header band GUI.drawHeader paints, above the button hints.
-  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
-  screen.setContentMarginFromScreen(
-      fui::Insets{static_cast<int16_t>(safe.y + metrics.topPadding + metrics.headerHeight),
-                  static_cast<int16_t>(renderer.getScreenWidth() - (safe.x + safe.width)),
-                  static_cast<int16_t>(renderer.getScreenHeight() - (safe.y + safe.height) + metrics.buttonHintsHeight),
-                  static_cast<int16_t>(safe.x)});
-  screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
+  screen.setContentMarginFromScreen(safeAreaContentMargin(renderer));
 
   if (mode == Mode::Fetching) {
     const auto& theme = screen.theme();
@@ -446,7 +444,7 @@ void WebReadLaterActivity::buildScreen(UiScreen& screen) {
     catalogCenteredBlock(screen, {{"No saved pages yet."}});
     return;
   }
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = rows.data();
   props.count = static_cast<uint16_t>(rows.size());
   props.action = ACTION_ROW;

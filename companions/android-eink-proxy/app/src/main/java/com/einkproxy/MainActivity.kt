@@ -39,6 +39,8 @@ class MainActivity : AppCompatActivity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
 
+        // The switch follows ProxyState only: a restored "on" would start a proxy the user has stopped.
+        b.switchRun.isSaveEnabled = false
         b.switchRun.setOnCheckedChangeListener { _, on -> if (on) startProxy() else stopProxy() }
         b.btnRegen.setOnClickListener { Prefs.regenerateToken(); render(); restartIfRunning() }
         b.btnCopyToken.setOnClickListener { copy("token", Prefs.token) }
@@ -136,6 +138,9 @@ class MainActivity : AppCompatActivity() {
             error != null -> "Off. $error\nTap the switch to start."
             else -> "Off. Tap the switch to start."
         }
+        if (Prefs.fallback) b.textStatus.append(
+            "\nSecure storage failed: other settings and token are in use. Check them and the reader."
+        )
     }
 
     private fun copy(label: String, text: String) {

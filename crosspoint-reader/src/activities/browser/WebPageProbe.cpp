@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <Utf8.h>
 #include <esp_heap_caps.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -430,6 +431,7 @@ void addImage(lxb_dom_element_t* el, Extract& ex) {
 }
 
 std::string textOf(lxb_dom_node_t* firstChild, size_t maxBytes = 160);
+bool isWrapperForm(lxb_dom_node_t* form);
 
 // Some sites wrap the whole page in one <form>: its text is page text. A small form is only controls and captions; the
 // browser offers it separately (WebPageStats::forms).
@@ -510,8 +512,7 @@ void walk(lxb_dom_node_t* n, Extract& ex, bool single = false) {
         ex.spacePending = true;
       } else if (nameIs(name, len, "img")) {
         if (ex.images) addImage(el, ex);
-      } else if (!nameIs(name, len, "form") ||
-                 textOf(lxb_dom_node_first_child(n), MIN_WRAPPER_FORM_TEXT + 1).size() >= MIN_WRAPPER_FORM_TEXT) {
+      } else if (!nameIs(name, len, "form") || isWrapperForm(n)) {
         enter = true;
         std::string target;
         if (hrefAttr && ex.list && ex.linkDepth == 0)
@@ -609,11 +610,18 @@ void formText(lxb_dom_node_t* n, std::string& out, size_t maxBytes) {
   }
 }
 
+// A form around the page itself (ASP.NET) rather than a few controls. Counts bytes, nothing is trimmed.
+bool isWrapperForm(lxb_dom_node_t* form) {
+  std::string s;
+  formText(lxb_dom_node_first_child(form), s, MIN_WRAPPER_FORM_TEXT);
+  return s.size() >= MIN_WRAPPER_FORM_TEXT;
+}
+
 std::string textOf(lxb_dom_node_t* firstChild, size_t maxBytes) {
   std::string s;
   formText(firstChild, s, maxBytes);
-  if (s.size() >= maxBytes)  // may end inside a UTF-8 character: drop the multi-byte tail
-    while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0x80)) s.pop_back();
+  if (s.size() >= maxBytes)  // may end inside a UTF-8 character: drop only that one
+    s.resize(utf8SafeTruncateBuffer(s.data(), static_cast<int>(s.size())));
   while (!s.empty() && s.back() == ' ') s.pop_back();
   size_t a = 0;
   while (a < s.size() && s[a] == ' ') a++;
@@ -701,11 +709,20 @@ void collectOptions(lxb_dom_node_t* n, WebFormField& f, int depth) {
     if (n->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
     if (tagName(n) == "option") {
       auto* el = lxb_dom_interface_element(n);
-      if (hasAttr(el, "disabled") || f.options.size() >= WebForm::MAX_OPTIONS) continue;
+      const bool selected = hasAttr(el, "selected");
+      const bool full = f.options.size() >= WebForm::MAX_OPTIONS;
+      if (hasAttr(el, "disabled") || (full && !selected)) continue;
       WebFormOption o;
       o.label = textOf(lxb_dom_node_first_child(n), 80);
-      o.value = hasAttr(el, "value") ? attrOf(el, "value") : o.label;
-      if (hasAttr(el, "selected")) f.selected = static_cast<int>(f.options.size());
+      // Without a value attribute the whole text is what gets sent (one byte over the cap: the form is refused).
+      o.value = hasAttr(el, "value") ? attrOf(el, "value")
+                                     : textOf(lxb_dom_node_first_child(n), WebForm::MAX_TEXT_BYTES + 2);
+      if (full) {  // the page's choice is kept: it takes the place of the last listed one
+        f.options.back() = std::move(o);
+        f.selected = static_cast<int>(f.options.size()) - 1;
+        continue;
+      }
+      if (selected) f.selected = static_cast<int>(f.options.size());
       f.options.push_back(std::move(o));
     } else if (depth < 6) {  // optgroup
       collectOptions(lxb_dom_node_first_child(n), f, depth + 1);
@@ -770,7 +787,6 @@ void collectControls(lxb_dom_node_t* n, WebForm& form, const FormBuild& fb) {
     while (!wraps.empty() && wraps.back().first >= depth) wraps.pop_back();
     bool descend = false;
     if (n->type == LXB_DOM_NODE_TYPE_ELEMENT) {
-      if (form.fields.size() >= WebForm::MAX_FIELDS) return;
       const std::string& wrap = wraps.empty() ? kNoWrap : wraps.back().second;
       const std::string t = tagName(n);
       auto* el = lxb_dom_interface_element(n);
@@ -787,6 +803,11 @@ void collectControls(lxb_dom_node_t* n, WebForm& form, const FormBuild& fb) {
         addButton(n, form);
       } else if (t != "script" && t != "style" && t != "template" && t != "noscript" && t != "form") {
         descend = depth < 60;
+      }
+      if (form.fields.size() > WebForm::MAX_FIELDS) {  // one too many: the form would be sent without it
+        form.fields.pop_back();
+        form.incomplete = true;
+        return;
       }
     }
     n = nextNode(n, depth, descend);
@@ -820,7 +841,8 @@ void collectForms(lxb_dom_node_t* n, const std::string& base, std::vector<WebFor
         form.action = base.substr(0, base.find('#'));
         ok = baseIsHttp;
       } else if (baseIsHttp) {
-        ok = freeink::SecureHttpClient::resolveUrl(base, action, form.action);
+        form.action = absoluteLink(base, action);  // also "?query": that keeps the file name of the page
+        ok = !form.action.empty();
       } else {
         form.action = action;  // page from the SD card: only an absolute action can work
         ok = lowerOf(action.substr(0, 4)) == "http";
@@ -985,7 +1007,10 @@ ProxyOutcome runViaProxy(const std::string& url, WebPageStats& out, std::string*
       form.action = static_cast<const char*>(f["action"] | "");
       form.title = static_cast<const char*>(f["title"] | "");
       for (JsonObject jf : f["fields"].as<JsonArray>()) {
-        if (form.fields.size() >= WebForm::MAX_FIELDS) break;
+        if (form.fields.size() >= WebForm::MAX_FIELDS) {
+          form.incomplete = true;
+          break;
+        }
         WebFormField ff;
         ff.type = proxyFieldType(jf["type"] | "text");
         ff.name = static_cast<const char*>(jf["name"] | "");
@@ -996,12 +1021,20 @@ ProxyOutcome runViaProxy(const std::string& url, WebPageStats& out, std::string*
         const int ml = jf["maxlength"] | 0;
         ff.maxLength = ml > 0 && ml < 65535 ? static_cast<uint16_t>(ml) : 0;
         if (ff.type == WebFieldType::Password) ff.value.clear();
+        int index = -1;
         for (JsonObject jo : jf["options"].as<JsonArray>()) {
-          if (ff.options.size() >= WebForm::MAX_OPTIONS) break;
+          index++;
+          const bool full = ff.options.size() >= WebForm::MAX_OPTIONS;
+          if (full && index != ff.selected) continue;
           WebFormOption opt;
           opt.value = static_cast<const char*>(jo["value"] | "");
           opt.label = static_cast<const char*>(jo["label"] | "");
-          ff.options.push_back(std::move(opt));
+          if (full) {  // the page's choice is kept
+            ff.options.back() = std::move(opt);
+            ff.selected = static_cast<int>(ff.options.size()) - 1;
+          } else {
+            ff.options.push_back(std::move(opt));
+          }
         }
         form.fields.push_back(std::move(ff));
       }
@@ -1288,6 +1321,7 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
   out.internalFreeBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
   const uint32_t t0 = millis();
   bool fetched = false;
+  bool cutOff = false;  // 2xx (or an error page), but the connection broke inside the body
   int status = 0;
   std::string contentType;
   out.finalUrl = url;
@@ -1383,8 +1417,12 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     }
     LOG_INF("WEB", "request %s %s (body %u bytes)", opt.method.empty() ? "GET" : opt.method.c_str(),
             logUrl(url).c_str(), (unsigned)opt.body.size());
+    bool complete = false;
+    opt.completeOut = &complete;
     fetched = HttpDownloader::fetchUrl(url, [&](const uint8_t* d, size_t n) { return append(d, n); }, opt);
     WebFormCodec::secureClear(opt.body);
+    cutOff = fetched && !complete;
+    if (cutOff) fetched = false;  // part of a page is never shown, cached or saved
     if (WebCookies::jar().needsSave()) WebCookies::jar().save();  // only persistent cookies make it dirty
   }
   out.fetchMs = millis() - t0;
@@ -1400,12 +1438,16 @@ bool WebPageProbe::run(const std::string& url, WebPageStats& out, std::string* r
     if (abortNow()) return failed(WebError::None, "cancelled");
     WebError kind = tooBig      ? WebError::TooBig
                     : allocFail ? WebError::Memory
+                    : cutOff    ? WebError::Network
                     : fetched   ? WebError::NoText  // an empty answer
                     : isPost    ? WebError::Form
                                 : errorOfStatus(status);
     if (helperAuth && (kind == WebError::Network || kind == WebError::TooBig || kind == WebError::Memory))
       kind = WebError::HelperAuth;  // the page needs the helper, and the helper needs its code again
-    std::string why = tooBig ? "page larger than 2 MB" : allocFail ? "out of memory" : "fetch failed";
+    std::string why = tooBig      ? "page larger than 2 MB"
+                      : allocFail ? "out of memory"
+                      : cutOff    ? "answer cut off"
+                                  : "fetch failed";
     if (status) why += " (HTTP " + std::to_string(status) + ")";
     return failed(kind, why);
   }
@@ -1505,7 +1547,7 @@ bool WebPageProbe::readerMode() { return WebReadability::enabled(); }
 // WebFormSet::get, packed again on restore), readable XHTML. Little-endian, this firmware only.
 namespace {
 constexpr uint8_t kCacheMagic = 0x57;  // 'W'
-constexpr uint8_t kCacheVersion = 2;   // bump on any layout change, also of the readable text
+constexpr uint8_t kCacheVersion = 3;   // bump on any layout change, also of the readable text
 
 struct StrRef {
   const char* p;
@@ -1560,6 +1602,7 @@ bool WebPageProbe::packForCache(const WebPageStats& s, const std::string& readab
     w.str(f.action);
     w.u8(f.post ? 1 : 0);
     w.str(f.title);
+    w.u8(f.incomplete ? 1 : 0);
     u(f.fields.size());
     for (const auto& ff : f.fields) {
       w.u8(static_cast<uint8_t>(ff.type));
@@ -1673,6 +1716,7 @@ bool WebPageProbe::unpackFromCache(const uint8_t* data, const size_t size, WebPa
       r.str(f.action);
       f.post = r.u8() != 0;
       r.str(f.title);
+      f.incomplete = r.u8() != 0;
       const uint32_t fieldCount = r.u32();
       if (!r.ok() || fieldCount > WebForm::MAX_FIELDS) return fail();
       for (uint32_t k = 0; k < fieldCount && r.ok(); k++) {
